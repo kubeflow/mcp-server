@@ -45,6 +45,7 @@ from kubeflow_mcp.core.security import (
     truncate_log_output,
     validate_k8s_name,
 )
+from kubeflow_mcp.trainer.api.kueue import get_trainjob_queue_status
 from kubeflow_mcp.trainer.api.pod_diagnostics import get_training_pod_diagnostics
 
 logger = logging.getLogger(__name__)
@@ -602,6 +603,26 @@ def _normalize_target_statuses(target_statuses: list[str] | str) -> set[str] | T
     return status_set
 
 
+def _format_queue_timeout_hint(queue_status: dict[str, Any]) -> str | None:
+    """Format contextual timeout hint based on Kueue queue status."""
+    state = queue_status.get("state")
+    q_name = queue_status.get("queue_name")
+    q_reason = queue_status.get("reason")
+    if state == "queued":
+        return (
+            f"Job is still queued in '{q_name}' waiting for quota. "
+            "Extend timeout_seconds or check queue capacity. Read trainer://guides/queue-states"
+        )
+    if state == "inadmissible":
+        return (
+            f"Job cannot be admitted by queue '{q_name}'. "
+            "Check queue configuration (see trainer://guides/queue-states)"
+        )
+    if state == "evicted":
+        return f"Job was evicted ({q_reason}) from queue '{q_name}'. Read trainer://guides/queue-states"
+    return None
+
+
 def wait_for_training(
     name: str,
     target_statuses: list[str] | str = "Complete",
@@ -717,16 +738,28 @@ def wait_for_training(
             )
         else:
             hint = "Use get_training_events to check for scheduling issues"
-        return ToolResponse(
-            data={
-                "job": name,
-                "status": last_status,
-                "reached": False,
-                "message": f"Timeout after {timeout_seconds}s",
-                "hint": hint,
-                **diagnostics,
-            }
-        ).model_dump()
+        effective_ns = namespace or str(
+            getattr(getattr(client, "backend", None), "namespace", None) or "default"
+        )
+        queue_status = None
+        try:
+            queue_status = get_trainjob_queue_status(name=name, namespace=effective_ns)
+        except Exception as e:
+            logger.debug("Failed to resolve Kueue status for %s on timeout: %s", name, e)
+        data: dict[str, Any] = {
+            "job": name,
+            "status": last_status,
+            "reached": False,
+            "message": f"Timeout after {timeout_seconds}s",
+            "hint": hint,
+            **diagnostics,
+        }
+        if queue_status is not None:
+            data["queue_status"] = queue_status
+            queue_hint = _format_queue_timeout_hint(queue_status)
+            if queue_hint:
+                data["hint"] = queue_hint
+        return ToolResponse(data=data).model_dump()
     except Exception as e:
         if isinstance(e, RuntimeError) and str(e) == f"TrainJob {name} is Failed":
             return ToolResponse(

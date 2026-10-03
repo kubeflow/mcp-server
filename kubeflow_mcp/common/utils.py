@@ -548,3 +548,6 @@ def reset_clients() -> None:
         _spark_ns_client_cache.clear()
     with _pipelines_client_lock:
         _pipelines_client_cache.clear()
+    from kubeflow_mcp.trainer.api.kueue import reset_kueue_cache
+
+    reset_kueue_cache()
