@@ -678,6 +678,7 @@ def wait_for_training(
         job.status = last_status
         stop_when_complete(job)
 
+    client: Any = None
     try:
         if timeout_seconds < 1:
             return ToolError(
@@ -738,10 +739,14 @@ def wait_for_training(
             )
         else:
             hint = "Use get_training_events to check for scheduling issues"
-        effective_ns = get_trainer_effective_namespace(namespace)
         queue_status = None
         try:
-            queue_status = get_trainjob_queue_status(name=name, namespace=effective_ns)
+            effective_ns = (
+                namespace
+                or getattr(getattr(client, "backend", None), "namespace", None)
+                or get_trainer_effective_namespace(namespace)
+            )
+            queue_status = get_trainjob_queue_status(name=name, namespace=str(effective_ns))
         except Exception as e:
             logger.debug("Failed to resolve Kueue status for %s on timeout: %s", name, e)
         data: dict[str, Any] = {
