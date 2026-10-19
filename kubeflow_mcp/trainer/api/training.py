@@ -50,6 +50,7 @@ from kubeflow_mcp.common.types import (
     ToolResponse,
     is_k8s_forbidden,
     is_k8s_not_found,
+    k8s_conflict_reason,
 )
 from kubeflow_mcp.common.utils import (
     MCP_MANAGED_LABEL,
@@ -468,6 +469,19 @@ def _sdk_error(e: Exception, hint: str | None = None) -> dict[str, Any]:
             hint=(
                 "The cluster denied this request. Check that you may create TrainJobs in "
                 "this namespace and use the requested service_account_name."
+            ),
+        ).model_dump()
+    # A 409 on submit means a TrainJob with this name already exists. Report it as a
+    # conflict the caller can fix, not as a transient SDK failure.
+    conflict = k8s_conflict_reason(e)
+    if conflict:
+        return ToolError(
+            error=str(e),
+            error_code=ErrorCode.CONFLICT,
+            details={**(details or {}), "reason": conflict},
+            hint=(
+                "A TrainJob with this name already exists in the namespace. "
+                "Pick another name, or inspect the existing job with get_training_job."
             ),
         ).model_dump()
     return ToolError(

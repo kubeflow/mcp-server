@@ -16,8 +16,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from typing import TYPE_CHECKING
 from unittest.mock import patch
+
+if TYPE_CHECKING:
+    from kubernetes.client.exceptions import ApiException
 
 from kubeflow_mcp.common.types import (
     PreviewResponse,
@@ -27,6 +32,7 @@ from kubeflow_mcp.common.types import (
     has_k8s_status,
     is_k8s_forbidden,
     is_k8s_not_found,
+    k8s_conflict_reason,
 )
 
 
@@ -122,6 +128,47 @@ class TestHasK8sStatus:
 
         assert has_k8s_status(ApiException(status=409), 403, 409) is True
         assert has_k8s_status(ApiException(status=500), 403, 409) is False
+
+
+def _api_409(reason: str | None = None) -> ApiException:
+    from kubernetes.client.exceptions import ApiException
+
+    exc = ApiException(status=409, reason="Conflict")
+    if reason is not None:
+        exc.body = json.dumps({"kind": "Status", "reason": reason, "code": 409})
+    return exc
+
+
+class TestK8sConflictReason:
+    def test_already_exists(self) -> None:
+        assert k8s_conflict_reason(_api_409("AlreadyExists")) == "AlreadyExists"
+
+    def test_resource_version_conflict(self) -> None:
+        assert k8s_conflict_reason(_api_409("Conflict")) == "Conflict"
+
+    def test_409_without_status_body_is_conflict(self) -> None:
+        assert k8s_conflict_reason(_api_409()) == "Conflict"
+
+    def test_409_with_non_json_body_is_conflict(self) -> None:
+        exc = _api_409()
+        exc.body = "not json"
+        assert k8s_conflict_reason(exc) == "Conflict"
+
+    def test_409_wrapped_by_sdk(self) -> None:
+        try:
+            try:
+                raise _api_409("AlreadyExists")
+            except Exception as e:
+                raise RuntimeError("Failed to create TrainJob") from e
+        except RuntimeError as wrapped:
+            assert k8s_conflict_reason(wrapped) == "AlreadyExists"
+
+    def test_other_errors_are_not_conflicts(self) -> None:
+        from kubernetes.client.exceptions import ApiException
+
+        assert k8s_conflict_reason(ApiException(status=404)) is None
+        assert k8s_conflict_reason(ApiException(status=500)) is None
+        assert k8s_conflict_reason(RuntimeError("409 conflict")) is None
 
 
 class TestExceptionDetails:
