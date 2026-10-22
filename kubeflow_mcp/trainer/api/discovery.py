@@ -49,7 +49,7 @@ from kubeflow_mcp.core.security import (
     validate_k8s_name,
     validate_runtime_name,
 )
-from kubeflow_mcp.trainer.api.kueue import get_trainjob_queue_status
+from kubeflow_mcp.trainer.api.kueue import get_trainjob_queue_status, queue_hint
 from kubeflow_mcp.trainer.api.pod_diagnostics import get_training_pod_diagnostics
 
 logger = logging.getLogger(__name__)
@@ -338,32 +338,16 @@ def get_training_job(name: str, namespace: str | None = None) -> dict[str, Any]:
 
         queue_status = None
         if status not in ("Complete", "Failed"):
-            effective_ns = namespace or str(
-                getattr(getattr(client, "backend", None), "namespace", None) or "default"
-            )
             queue_status = get_trainjob_queue_status(
-                name=name, namespace=effective_ns, job_status=status
+                name=name,
+                namespace=get_trainer_effective_namespace(namespace),
+                job_status=status,
             )
         if queue_status is not None:
             data["queue_status"] = queue_status
-            state = queue_status.get("state")
-            q_name = queue_status.get("queue_name")
-            q_reason = queue_status.get("reason")
-            if state == "inadmissible":
-                next_steps.insert(
-                    0,
-                    f"Job is inadmissible in queue '{q_name}'. Check queue configuration (see trainer://guides/queue-states)",
-                )
-            elif state == "queued":
-                next_steps.insert(
-                    0,
-                    f"Job is queued waiting for quota in '{q_name}'. Read trainer://guides/queue-states",
-                )
-            elif state == "evicted":
-                next_steps.insert(
-                    0,
-                    f"Job was evicted ({q_reason}) from queue '{q_name}'. Read trainer://guides/queue-states",
-                )
+            hint = queue_hint(queue_status)
+            if hint:
+                next_steps.insert(0, hint)
 
         if next_steps:
             data["next_steps"] = next_steps

@@ -1143,7 +1143,7 @@ class TestWaitForTraining:
         assert result["success"] is True
         assert result["data"]["reached"] is False
         assert result["data"]["queue_status"] == queue_status
-        assert "Job is still queued in 'gpu-pool'" in result["data"]["hint"]
+        assert "Job is queued waiting for quota in 'gpu-pool'" in result["data"]["hint"]
         assert "trainer://guides/queue-states" in result["data"]["hint"]
 
     @patch(PATCH_NS_CHECK, return_value=None)
@@ -1166,7 +1166,7 @@ class TestWaitForTraining:
         assert result["success"] is True
         assert result["data"]["reached"] is False
         assert result["data"]["queue_status"] == queue_status
-        assert "Job cannot be admitted by queue 'wrong-queue'" in result["data"]["hint"]
+        assert "Job is inadmissible in queue 'wrong-queue'" in result["data"]["hint"]
         assert "trainer://guides/queue-states" in result["data"]["hint"]
 
     @patch(PATCH_NS_CHECK, return_value=None)
@@ -1191,6 +1191,33 @@ class TestWaitForTraining:
         assert "Job was evicted (Preempted) from queue 'gpu-pool'" in result["data"]["hint"]
         assert "trainer://guides/queue-states" in result["data"]["hint"]
 
+    @pytest.mark.parametrize(
+        ("state", "expected_hint"),
+        [("evicted", "Job was evicted"), ("admitted", "Pods report blocking_reasons")],
+    )
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_timeout_combines_queue_status_with_pod_diagnostics(
+        self, mock_client_fn, _ns, state, expected_hint
+    ):
+        mock_client_fn.return_value.wait_for_job_status.side_effect = TimeoutError("timed out")
+        queue_status = {"queue_name": "gpu-pool", "state": state, "reason": "Test"}
+        diagnostics = {"pods": [{"name": "node-0"}], "blocking_reasons": ["Unschedulable"]}
+        with (
+            patch(
+                "kubeflow_mcp.trainer.api.monitoring.get_trainjob_queue_status",
+                return_value=queue_status,
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.monitoring.get_training_pod_diagnostics",
+                return_value=diagnostics,
+            ),
+        ):
+            data = wait_for_training("my-job", timeout_seconds=10)["data"]
+        assert data["queue_status"] == queue_status
+        assert data["blocking_reasons"] == ["Unschedulable"]
+        assert data["hint"].startswith(expected_hint)
+
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_timeout_when_kueue_status_resolution_raises_fails_open(self, mock_client_fn, _ns):
@@ -1208,9 +1235,11 @@ class TestWaitForTraining:
         assert "queue_status" not in result["data"]
         assert result["data"]["hint"] == "Use get_training_events to check for scheduling issues"
 
+    @patch("kubeflow_mcp.trainer.api.monitoring.get_trainjob_queue_status", return_value=None)
+    @patch("kubeflow_mcp.trainer.api.monitoring.get_trainer_effective_namespace", return_value="ns")
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT, side_effect=TimeoutError())
-    def test_timeout_before_client_is_bound(self, _client_fn, _ns):
+    def test_timeout_before_client_is_bound(self, _client_fn, _ns, _eff, _queue):
         # get_trainer_client_for_namespace raises TimeoutError before `client` is ever
         # assigned; the handler must not NameError/UnboundLocalError on client.backend.
         result = wait_for_training("job-a", timeout_seconds=5)
