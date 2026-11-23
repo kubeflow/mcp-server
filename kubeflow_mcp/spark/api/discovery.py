@@ -27,7 +27,7 @@ from kubeflow_mcp.common.types import (
 )
 from kubeflow_mcp.common.utils import get_spark_client_for_namespace
 from kubeflow_mcp.core.security import check_namespace_allowed, validate_k8s_name
-from kubeflow_mcp.spark.types import job_to_dict, session_info_to_dict
+from kubeflow_mcp.spark.types import job_hint_args, job_to_dict, session_info_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -295,13 +295,14 @@ def get_spark_job(name: str, namespace: str | None = None) -> dict[str, Any]:
         data = job_to_dict(client.get_job(name))
 
         status = (data.get("status") or "").lower()
+        args = job_hint_args(name, namespace)
         if status == "failed":
             data["next_steps"] = [
-                f"get_spark_job_logs(name='{name}') to read the driver output for the failure",
+                f"get_spark_job_logs({args}) to read the driver output for the failure",
             ]
         elif status in ("created", "running"):
             data["next_steps"] = [
-                f"get_spark_job(name='{name}') to poll until status is Completed or Failed",
+                f"get_spark_job({args}) to poll until status is Completed or Failed",
             ]
 
         return ToolResponse(data=data).model_dump()
