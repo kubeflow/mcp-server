@@ -63,6 +63,14 @@ def test_clamp_limit_rejects_non_positive(bad):
     assert err.error_code == "VALIDATION_ERROR"
 
 
+@pytest.mark.parametrize("bad", [True, False, 1.5, "10"])
+def test_clamp_limit_rejects_non_integer_values(bad):
+    value, err = clamp_limit(bad)
+    assert value == 0
+    assert err is not None
+    assert err.error_code == "VALIDATION_ERROR"
+
+
 # ─── every collection tool bounds its response ─────────────────────────────
 
 

@@ -636,6 +636,17 @@ def test_list_training_jobs_reports_truncation_metadata():
     assert [job["name"] for job in result["data"]["jobs"]] == ["job-a", "job-b"]
 
 
+@pytest.mark.parametrize("limit", [True, False, 1.5, "10"])
+def test_list_training_jobs_rejects_non_integer_limit_before_client_call(limit):
+    with patch(
+        "kubeflow_mcp.trainer.api.discovery.get_trainer_client_for_namespace"
+    ) as mock_client:
+        result = list_training_jobs(limit=limit)
+
+    verify_tool_error(result, error_code=ErrorCode.VALIDATION_ERROR)
+    mock_client.assert_not_called()
+
+
 def test_list_training_jobs_sdk_error_wrapped_as_tool_error():
     client = MagicMock()
     client.list_jobs.side_effect = RuntimeError("cluster unreachable")
