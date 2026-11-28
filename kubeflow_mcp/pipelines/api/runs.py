@@ -61,7 +61,7 @@ def _validate_params(params: dict[str, Any] | None) -> ToolError | None:
             error_code=ErrorCode.VALIDATION_ERROR,
         )
     try:
-        size = len(json.dumps(params))
+        size = len(json.dumps(params, allow_nan=False))
     except (TypeError, ValueError):
         return ToolError(
             error="params values must be JSON values (string, number, bool, list or object)",
