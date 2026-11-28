@@ -55,6 +55,10 @@ class TestRedactDict:
         result = _redact_dict({"steps": [{"password": "hunter2"}, {"name": "ok"}]})
         assert result == {"steps": [{"password": "***"}, {"name": "ok"}]}
 
+    def test_redacts_dict_inside_nested_lists(self):
+        result = _redact_dict({"items": [[{"api_key": "secret-value"}]]})
+        assert result == {"items": [[{"api_key": "***"}]]}
+
     def test_redacts_non_string_sensitive_values(self):
         # Sensitive keys should be redacted regardless of value type.
         result = _redact_dict({"token": 12345, "secret": None})
@@ -169,6 +173,15 @@ class TestStructuredFormatterRedaction:
 
         assert output["parameters"]["api_key"] == "***"
         assert output["parameters"]["limit"] == 10
+
+    def test_parameters_extra_redacts_sensitive_values_in_nested_lists(self):
+        formatter = StructuredFormatter()
+        record = self._make_record(parameters={"items": [[{"api_key": "secret-value"}]]})
+
+        output = formatter.format(record)
+
+        assert "secret-value" not in output
+        assert '"api_key": "***"' in output
 
     def test_non_dict_extra_passes_through_unmodified(self):
         formatter = StructuredFormatter()

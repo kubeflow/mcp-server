@@ -548,20 +548,20 @@ def is_sensitive_key(key: str) -> bool:
     )
 
 
+def _mask_value(value: Any) -> Any:
+    """Recursively mask sensitive dictionary keys in nested containers."""
+    if isinstance(value, dict):
+        return {
+            key: "***" if is_sensitive_key(key) else _mask_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_mask_value(item) for item in value)
+    return value
+
+
 def mask_sensitive_data(data: dict[str, Any]) -> dict[str, Any]:
-    """Mask sensitive fields in data for logging."""
-    result: dict[str, Any] = {}
-
-    for k, v in data.items():
-        if k.lower() in _SAFE_KEYS:
-            result[k] = v
-        elif is_sensitive_key(k):
-            result[k] = "***"
-        elif isinstance(v, dict):
-            result[k] = mask_sensitive_data(v)
-        elif isinstance(v, list):
-            result[k] = [mask_sensitive_data(i) if isinstance(i, dict) else i for i in v]
-        else:
-            result[k] = v
-
-    return result
+    """Mask sensitive fields for logging, including in nested containers."""
+    return _mask_value(data)

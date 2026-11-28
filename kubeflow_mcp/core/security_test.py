@@ -511,6 +511,26 @@ def test_mask_sensitive_data_recurses_into_lists():
     assert result["items"][1]["model"] == "y"
 
 
+def test_mask_sensitive_data_recurses_into_nested_lists():
+    result = mask_sensitive_data({"items": [[{"api_key": "secret-value"}]]})
+    assert result == {"items": [[{"api_key": "***"}]]}
+
+
+def test_mask_sensitive_data_recurses_through_mixed_containers():
+    data = {
+        "items": ([{"api_key": "secret-value", "model": "safe"}],),
+        "public_key": ("public", [{"keyword": "search", "token": "secret-token"}]),
+    }
+
+    result = mask_sensitive_data(data)
+
+    assert isinstance(result["items"], tuple)
+    assert isinstance(result["items"][0], list)
+    assert result["items"][0][0] == {"api_key": "***", "model": "safe"}
+    assert isinstance(result["public_key"], tuple)
+    assert result["public_key"] == ("public", [{"keyword": "search", "token": "***"}])
+
+
 def test_mask_sensitive_data_masks_sensitive_exact_fields() -> None:
     """Regression from main: bare token / api_token / S3 secret keys must mask."""
     data = {
