@@ -14,10 +14,12 @@ import builtins
 import inspect
 import textwrap
 from dataclasses import fields
+from types import SimpleNamespace
 from typing import get_type_hints
 
 import pytest
 from kubeflow.trainer import TrainerClient
+from kubeflow.trainer.constants import constants as trainer_constants
 from kubeflow.trainer.types import types as sdk_types
 
 
@@ -293,6 +295,38 @@ class TestSDKAPISignatures:
         assert "status" in params
         assert "timeout" in params
         assert "polling_interval" in params
+        assert "callbacks" in params
+
+    def test_wait_callback_updates_status_before_the_sdk_checks_the_target(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Monitoring reconciles resumed jobs through this SDK callback ordering."""
+        from kubeflow.trainer.backends.kubernetes import backend as sdk_backend
+
+        job = SimpleNamespace(status="Created")
+        calls: list[str] = []
+
+        def get_job(name: str) -> SimpleNamespace:
+            calls.append(name)
+            return job
+
+        def reconcile(observed: SimpleNamespace) -> None:
+            observed.status = "Running"
+
+        def unexpected_sleep(_seconds: int) -> None:
+            pytest.fail("SDK did not recognize the callback's status on the first poll")
+
+        monkeypatch.setattr(sdk_backend.time, "sleep", unexpected_sleep)
+        result = sdk_backend.KubernetesBackend.wait_for_job_status(
+            SimpleNamespace(get_job=get_job),
+            name="resumed-job",
+            status={"Running"},
+            timeout=2,
+            polling_interval=1,
+            callbacks=[reconcile],
+        )
+        assert result is job
+        assert calls == ["resumed-job"]
 
     def test_trainer_client_delete_job_signature(self):
         """Verify delete_job() signature."""
@@ -1000,6 +1034,8 @@ class TestMCPToolSignatures:
             patch("kubeflow_mcp.trainer.api.training._get_client", return_value=mock_client),
             patch("kubeflow_mcp.trainer.api.training.check_namespace_allowed", return_value=None),
             patch("kubeflow_mcp.trainer.api.training._check_gpu_available", return_value=None),
+            patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources", return_value={}),
+            patch("kubeflow_mcp.trainer.api.training._fine_tune_resource_preview", return_value={}),
         ):
             resp = fine_tune(
                 model="hf://google/gemma-2b",
@@ -1116,8 +1152,9 @@ class TestMCPToolSignatures:
         mock_pod = MagicMock()
         mock_pod.metadata.name = "crashed-node-0"
         mock_pod.metadata.labels = {
-            "jobset.sigs.k8s.io/replicatedjob-name": "node",
-            "jobset.sigs.k8s.io/job-index": "0",
+            trainer_constants.JOBSET_NAME_LABEL: "crashed-job",
+            trainer_constants.JOBSET_RJOB_NAME_LABEL: trainer_constants.NODE,
+            trainer_constants.JOB_INDEX_LABEL: "0",
         }
 
         mock_v1 = MagicMock()
@@ -1144,8 +1181,17 @@ class TestMCPToolSignatures:
         )
         assert "CUDA out of memory" in resp["data"]["logs"]
         assert resp["data"]["failure_hint"]["category"] == "OOM"
+        # Pods are found with the same selector the SDK uses to build TrainJob steps.
+        mock_v1.list_namespaced_pod.assert_called_once_with(
+            namespace="test-ns",
+            label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name="crashed-job"),
+        )
         mock_v1.read_namespaced_pod_log.assert_called_once_with(
-            name="crashed-node-0", namespace="test-ns", previous=True, tail_lines=1000
+            name="crashed-node-0",
+            namespace="test-ns",
+            container=trainer_constants.NODE,
+            previous=True,
+            tail_lines=1000,
         )
 
     def test_get_training_logs_fallback_scopes_to_requested_step(self):
@@ -1159,15 +1205,18 @@ class TestMCPToolSignatures:
 
         node_0 = MagicMock()
         node_0.metadata.name = "crashed-node-0"
+        # All nodes share one ReplicatedJob: the node number is the completion index.
         node_0.metadata.labels = {
-            "jobset.sigs.k8s.io/replicatedjob-name": "node",
+            trainer_constants.JOBSET_RJOB_NAME_LABEL: trainer_constants.NODE,
             "jobset.sigs.k8s.io/job-index": "0",
+            trainer_constants.JOB_INDEX_LABEL: "0",
         }
         node_1 = MagicMock()
         node_1.metadata.name = "crashed-node-1"
         node_1.metadata.labels = {
-            "jobset.sigs.k8s.io/replicatedjob-name": "node",
-            "jobset.sigs.k8s.io/job-index": "1",
+            trainer_constants.JOBSET_RJOB_NAME_LABEL: trainer_constants.NODE,
+            "jobset.sigs.k8s.io/job-index": "0",
+            trainer_constants.JOB_INDEX_LABEL: "1",
         }
 
         mock_v1 = MagicMock()
@@ -1190,7 +1239,15 @@ class TestMCPToolSignatures:
 
         assert resp["data"]["logs"] == "node-0 crash"
         mock_v1.read_namespaced_pod_log.assert_has_calls(
-            [call(name="crashed-node-0", namespace="test-ns", previous=True, tail_lines=1000)]
+            [
+                call(
+                    name="crashed-node-0",
+                    namespace="test-ns",
+                    container=trainer_constants.NODE,
+                    previous=True,
+                    tail_lines=1000,
+                )
+            ]
         )
         assert mock_v1.read_namespaced_pod_log.call_count == 1
 

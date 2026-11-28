@@ -103,8 +103,8 @@ class AuthConfig(BaseModel):
 
     Supports two modes:
     - **API key**: set ``auth_token`` for simple bearer token auth (dev/staging).
-    - **JWT**: set ``jwks_uri`` (+ optional ``issuer``, ``audience``) for
-      production JWT verification via FastMCP's ``JWTVerifier``.
+    - **JWT**: set ``jwks_uri``, ``issuer`` and ``audience`` (all three are
+      required) for production JWT verification via FastMCP's ``JWTVerifier``.
 
     Ignored when ``transport=stdio`` (stdio inherits OS-level security).
     """
@@ -137,10 +137,12 @@ class SecurityConfig(BaseModel):
 class ResilienceConfig(BaseModel):
     """Rate limiter and circuit breaker tuning."""
 
-    rate_limit: float = Field(default=10.0, description="Requests/second refill rate")
-    rate_capacity: float = Field(default=20.0, description="Max burst capacity")
-    cb_failure_threshold: int = Field(default=5, description="Failures before circuit opens")
-    cb_recovery_timeout: float = Field(default=30.0, description="Seconds before half-open retry")
+    rate_limit: float = Field(default=10.0, gt=0, description="Requests/second refill rate")
+    rate_capacity: float = Field(default=20.0, gt=0, description="Max burst capacity")
+    cb_failure_threshold: int = Field(default=5, gt=0, description="Failures before circuit opens")
+    cb_recovery_timeout: float = Field(
+        default=30.0, ge=0, description="Seconds before half-open retry"
+    )
 
 
 class OptimizerConfig(BaseModel):
@@ -185,26 +187,38 @@ def _find_config_file() -> Path | None:
 
 
 def _load_yaml_config(path: Path) -> dict[str, Any]:
-    """Load config from YAML file."""
+    """Load config from YAML file.
+
+    An empty YAML document is treated as an empty configuration. Invalid YAML,
+    unreadable files, and non-mapping roots raise an error so startup cannot
+    silently proceed with defaults when a selected file is broken.
+    """
     try:
         import yaml
+    except ImportError as exc:
+        raise RuntimeError("PyYAML is required to load a configuration file") from exc
 
-        with open(path) as f:
-            data = yaml.safe_load(f)
-            if data is None:
-                return {}
-            if not isinstance(data, dict):
-                logger.warning(
-                    "Config root must be a mapping; ignoring %s (got %s)", path, type(data).__name__
-                )
-                return {}
-            return data
-    except ImportError:
-        logger.warning("PyYAML not installed, skipping config file")
+    try:
+        with path.open(encoding="utf-8") as f:
+            content = f.read()
+        data = yaml.safe_load(content)
+        if data is None and yaml.compose(content) is not None:
+            raise ValueError(
+                f"Invalid configuration file '{path}': root must be a mapping, got NoneType"
+            )
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Failed to load configuration file '{path}': {exc}") from exc
+
+    if data is None:
         return {}
-    except Exception as e:
-        logger.warning("Failed to load config from %s: %s", path, e)
-        return {}
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Invalid configuration file '{path}': root must be a mapping, "
+            f"got {type(data).__name__}"
+        )
+    return data
 
 
 def load_config(config_path: Path | None = None) -> Config:
@@ -222,29 +236,32 @@ def load_config(config_path: Path | None = None) -> Config:
     Returns:
         Merged configuration
     """
-    # Start with defaults
     file_config: dict[str, Any] = {}
 
     # Load from file
-    if config_path and config_path.exists():
-        file_config = _load_yaml_config(config_path)
-        logger.debug(f"Loaded config from {config_path}")
+    if config_path is not None:
+        if config_path.exists():
+            file_config = _load_yaml_config(config_path)
+            logger.debug(f"Loaded config from {config_path}")
+        else:
+            raise FileNotFoundError(f"Configuration file not found: {config_path}")
     else:
         default_path = _find_config_file()
-        if default_path:
+        if default_path is not None:
             file_config = _load_yaml_config(default_path)
             logger.debug(f"Loaded config from {default_path}")
 
-    # Build server config with env overrides
     server_file = file_config.get("server", {})
+    raw_clients = os.getenv(
+        "KUBEFLOW_MCP_CLIENTS",
+        ",".join(server_file.get("clients", ["trainer"])),
+    )
+    clients = [c.strip() for c in raw_clients.split(",") if c.strip()]
+    if raw_clients.strip() and not clients:
+        raise ValueError("at least one client must be specified")
+
     server = ServerConfig(
-        clients=[
-            c.strip()
-            for c in os.getenv(
-                "KUBEFLOW_MCP_CLIENTS",
-                ",".join(server_file.get("clients", ["trainer"])),
-            ).split(",")
-        ],
+        clients=clients,
         persona=os.getenv(
             "KUBEFLOW_MCP_PERSONA",
             server_file.get("persona", "readonly"),
@@ -259,7 +276,6 @@ def load_config(config_path: Path | None = None) -> Config:
         ),
     )
 
-    # Build logging config with env overrides
     logging_file = file_config.get("logging", {})
     logging_config = LoggingConfig(
         level=os.getenv("LOG_LEVEL", logging_file.get("level", "INFO")),
@@ -274,7 +290,6 @@ def load_config(config_path: Path | None = None) -> Config:
         )
     )
 
-    # Build client-specific configs
     trainer_file = file_config.get("trainer", {})
     trainer = TrainerConfig(
         default_runtime=trainer_file.get("default_runtime"),

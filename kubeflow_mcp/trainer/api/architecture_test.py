@@ -15,6 +15,7 @@
 """Tests for the plugin architecture: instruction composition, resource loading,
 persona gating, tool metadata consistency, and tier derivation."""
 
+import inspect
 from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
@@ -93,6 +94,57 @@ class TestToolMetadataConsistency:
             "delete_runtime",
         }
         assert platform_tools.issubset(tool_names)
+
+
+# ─── Namespace validation ──────────────────────────────────────────────────
+
+# Arguments each tool needs, besides namespace, to get as far as its namespace check.
+_NAMESPACE_TOOL_ARGS = {
+    "fine_tune": {"model": "hf://google/gemma-2b", "dataset": "hf://tatsu-lab/alpaca"},
+    "run_container_training": {"image": "busybox:1.36"},
+    "run_custom_training": {"script": "print('hi')"},
+    "update_training_job": {"name": "job-a", "action": "suspend"},
+}
+_NAMESPACE_TOOLS = [t for t in TOOLS if "namespace" in inspect.signature(t).parameters]
+
+
+@pytest.mark.parametrize("tool", _NAMESPACE_TOOLS, ids=lambda t: t.__name__)
+def test_malformed_namespace_is_rejected_before_any_api_request(tool):
+    """A tool that takes a namespace must not send a malformed one to the API."""
+    params = inspect.signature(tool).parameters
+    args = _NAMESPACE_TOOL_ARGS.get(tool.__name__, {"name": "job-a"} if "name" in params else {})
+
+    with (
+        patch("kubernetes.config.load_kube_config"),
+        patch("kubernetes.config.load_incluster_config"),
+        patch("kubernetes.client.ApiClient.call_api") as call_api,
+    ):
+        result = tool(**args, namespace="Bad_NS!")
+
+    assert result["error_code"] == "VALIDATION_ERROR", result
+    assert "namespace" in result["error"]
+    call_api.assert_not_called()
+
+
+def test_no_tool_name_is_exported_by_two_clients():
+    """Every client shares one flat MCP tool namespace.
+
+    FastMCP's default on a duplicate name is to log a warning and replace the
+    earlier tool, so a clash (a pipelines client's ``list_hpo_experiments`` next to
+    the optimizer's, say) would silently shadow a tool instead of failing.
+    """
+    import importlib
+    from collections import defaultdict
+
+    from kubeflow_mcp.core.server import CLIENT_MODULES
+
+    owners: dict[str, list[str]] = defaultdict(list)
+    for client, path in CLIENT_MODULES.items():
+        for tool in getattr(importlib.import_module(path), "TOOLS", []):
+            owners[tool.__name__].append(client)
+
+    clashes = {name: clients for name, clients in owners.items() if len(clients) > 1}
+    assert not clashes, f"tool names exported by more than one client: {clashes}"
 
 
 # ─── Persona gating ────────────────────────────────────────────────────────
@@ -351,6 +403,21 @@ class TestInstructionComposition:
         minimal = _build_server_instructions(modules, "platform-admin", "minimal")
         assert len(minimal) < len(full) * 0.3
 
+    @pytest.mark.parametrize("persona", ["readonly", "data-scientist", "ml-engineer"])
+    def test_build_instructions_minimal_lists_only_allowed_tools(self, persona):
+        import importlib
+
+        modules = {"trainer": importlib.import_module("kubeflow_mcp.trainer")}
+        minimal = _build_server_instructions(modules, persona, "minimal")
+        listed = {
+            name
+            for line in minimal.splitlines()
+            if line.startswith("Tools: ")
+            for name in line.removeprefix("Tools: ").split(", ")
+        }
+        assert listed
+        assert listed <= get_allowed_tools(persona)
+
 
 # ─── Resource loading ──────────────────────────────────────────────────────
 
@@ -413,8 +480,31 @@ class TestResourceLoading:
 
 class TestPhaseToSection:
     def test_all_phases_mapped(self):
-        for phase in TOOL_PHASES:
+        # Each client module owns and maps its own phases (the server merges every
+        # module's PHASE_TO_SECTION). Verify the trainer module covers the phases its
+        # own tools use; phases from other modules (e.g. spark_*, pipelines_*) are
+        # mapped by those modules, not here.
+        trainer_phases = {TOOL_TO_PHASE[t.__name__] for t in TOOLS if t.__name__ in TOOL_TO_PHASE}
+        for phase in trainer_phases:
             assert phase in PHASE_TO_SECTION, f"Phase '{phase}' not in PHASE_TO_SECTION"
+
+    def test_every_phase_belongs_to_some_client(self):
+        """No phase may be orphaned: every entry in the global registry must be
+        claimed by a loaded client's PHASE_TO_SECTION."""
+        import importlib
+
+        from kubeflow_mcp.core.server import CLIENT_MODULES
+
+        claimed: set[str] = set()
+        for path in CLIENT_MODULES.values():
+            try:
+                mod = importlib.import_module(path)
+            except ImportError:
+                continue
+            claimed |= set(getattr(mod, "PHASE_TO_SECTION", {}))
+
+        orphaned = set(TOOL_PHASES) - claimed - {"health"}
+        assert not orphaned, f"Phases not claimed by any client: {orphaned}"
 
     def test_discovery_maps_to_none(self):
         assert PHASE_TO_SECTION["discovery"] is None

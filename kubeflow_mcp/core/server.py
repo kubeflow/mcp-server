@@ -37,7 +37,7 @@ from kubeflow_mcp.common.constants import (
     TOOL_NEXT_HINTS,
     TOOL_TO_PHASE,
     ErrorCode,
-    is_infrastructure_error,
+    record_tool_result,
 )
 from kubeflow_mcp.core.a2a import register_a2a_routes
 from kubeflow_mcp.core.dynamic_tools import get_mode_tools, init_dynamic_tools
@@ -101,6 +101,8 @@ def _is_blocked(result: dict[str, Any]) -> bool:
     data = result.get("data")
     if not isinstance(data, dict):
         return False
+    if data.get("reached") is False or data.get("packages_error"):
+        return True
     scopes = [data]
     nested = data.get("compatibility")  # pre_flight nests the compatibility report
     if isinstance(nested, dict):
@@ -154,7 +156,7 @@ def _inject_meta(result: Any, tool_name: str) -> Any:
     return result
 
 
-def _audit_wrap(tool_func):
+def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
     """Wrap a tool function with rate limiting, circuit breaking, audit logging, and response metadata."""
     tracer = get_tracer("kubeflow_mcp.tools")
 
@@ -165,11 +167,14 @@ def _audit_wrap(tool_func):
         persona = get_effective_persona()
         start = time.monotonic()
 
+        # FastMCP already opens the SERVER span "tools/call <tool>" and parents it on
+        # the traceparent from the request _meta. This span is an INTERNAL child for
+        # the tool execution itself, so a call no longer shows two identical spans.
         span_kwargs: dict[str, Any] = {}
         if SpanKind is not None:
-            span_kwargs["kind"] = SpanKind.SERVER
+            span_kwargs["kind"] = SpanKind.INTERNAL
 
-        with tracer.start_as_current_span(f"tools/call {tool_name}", **span_kwargs) as span:
+        with tracer.start_as_current_span(f"execute_tool {tool_name}", **span_kwargs) as span:
             # OTel MCP semantic conventions (Development status)
             # https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/
             span.set_attribute("mcp.method.name", "tools/call")
@@ -205,9 +210,12 @@ def _audit_wrap(tool_func):
                     "error_code": ErrorCode.RATE_LIMITED,
                 }
 
-            breaker = get_breaker(tool_name)
-            generation = breaker.acquire()
-            if generation is None:
+            # In dynamic modes, execute_tool delegates to target tools that manage
+            # their own per-tool circuit breakers. Bypass the outer breaker to prevent
+            # failures in one tool from tripping the circuit for unrelated tools.
+            breaker = None if is_dynamic_execute_tool else get_breaker(tool_name)
+            generation = breaker.acquire() if breaker is not None else None
+            if breaker is not None and generation is None:
                 duration_ms = int((time.monotonic() - start) * 1000)
                 span.set_attribute("tool.success", False)
                 span.set_attribute("tool.duration_ms", duration_ms)
@@ -221,20 +229,16 @@ def _audit_wrap(tool_func):
                 result = tool_func(**kwargs)
                 duration_ms = int((time.monotonic() - start) * 1000)
                 is_success = (
-                    "error_code" not in result and "error" not in result
-                    if isinstance(result, dict)
-                    else True
+                    record_tool_result(breaker, result, generation)
+                    if breaker is not None
+                    else (
+                        "error_code" not in result and "error" not in result
+                        if isinstance(result, dict)
+                        else True
+                    )
                 )
                 span.set_attribute("tool.success", is_success)
                 span.set_attribute("tool.duration_ms", duration_ms)
-                # Only a real success resets the breaker. A result that says nothing
-                # about the backend hands its half-open slot back instead.
-                if is_success:
-                    breaker.record_success(generation)
-                elif is_infrastructure_error(result):
-                    breaker.record_failure(generation)
-                else:
-                    breaker.release(generation)
 
                 logger.info(
                     "tool_call",
@@ -247,10 +251,18 @@ def _audit_wrap(tool_func):
                         "duration_ms": duration_ms,
                     },
                 )
-                return _inject_meta(result, tool_name)
+                # In dynamic modes, execute_tool proxies calls to target tools.
+                # Inject metadata using the delegated tool's phase and next hints.
+                target_tool = (
+                    kwargs["tool_name"]
+                    if is_dynamic_execute_tool and isinstance(kwargs.get("tool_name"), str)
+                    else tool_name
+                )
+                return _inject_meta(result, target_tool)
             except Exception as exc:
                 duration_ms = int((time.monotonic() - start) * 1000)
-                breaker.record_failure(generation)
+                if breaker is not None:
+                    breaker.record_failure(generation)
                 span.set_attribute("tool.success", False)
                 span.set_attribute("tool.duration_ms", duration_ms)
                 span.set_attribute("error.type", type(exc).__qualname__)
@@ -277,6 +289,8 @@ CLIENT_MODULES = {
     "trainer": "kubeflow_mcp.trainer",
     "optimizer": "kubeflow_mcp.optimizer",
     "hub": "kubeflow_mcp.hub",
+    "spark": "kubeflow_mcp.spark",
+    "pipelines": "kubeflow_mcp.pipelines",
 }
 
 _GLOBAL_HEADER = f"""\
@@ -296,9 +310,33 @@ IMPORTANT:
 - Use get_training_events() to debug stuck/failed jobs
 """
 
+# In progressive and semantic mode only the meta-tools are registered, so the tool
+# calls named in the instructions have to go through them.
+_DYNAMIC_MODE_TOOL_ACCESS = {
+    "progressive": """\
+TOOL ACCESS (progressive mode):
+- The tool calls named in these instructions are not registered directly.
+  list_tools() shows the categories and list_tools("<category>") the tools in one;
+  read their parameters with describe_tools([...]), then run them with
+  execute_tool(tool_name, {args}).
+- e.g. pre_flight(model="...") means execute_tool("pre_flight", {"model": "..."}).
+""",
+    "semantic": """\
+TOOL ACCESS (semantic mode):
+- The tool calls named in these instructions are not registered directly. Find them
+  with find_tools("what you want to do"), then run them with
+  execute_tool(tool_name, {args}).
+- e.g. pre_flight(model="...") means execute_tool("pre_flight", {"model": "..."}).
+""",
+}
 
-def _derive_tier(full_text: str, tier: str) -> str:
-    """Derive compact/minimal instruction content from full tier."""
+
+def _derive_tier(full_text: str, tier: str, allowed: set[str] | None = None) -> str:
+    """Derive compact/minimal instruction content from full tier.
+
+    ``allowed`` limits the minimal tier's tool list to the persona's tools
+    (``None`` means unrestricted).
+    """
     if tier == "full":
         return full_text
     if tier == "compact":
@@ -306,7 +344,9 @@ def _derive_tier(full_text: str, tier: str) -> str:
             line for line in full_text.splitlines() if line.strip() and "trainer://" not in line
         )
     tools = re.findall(r"\b(\w+)\(", full_text)
-    return f"Tools: {', '.join(dict.fromkeys(tools))}"
+    if allowed is not None:
+        tools = [t for t in tools if t in allowed]
+    return f"Tools: {', '.join(dict.fromkeys(tools))}" if tools else ""
 
 
 # Ordering used for a client that maps phases to sections but exports no
@@ -364,9 +404,19 @@ def _build_server_instructions(
     loaded_modules: dict[str, Any],
     persona: str,
     tier: str,
+    allowed: set[str] | None = None,
+    mode: str = "full",
 ) -> str:
-    """Build server instructions from client module sections, filtered by persona and tier."""
+    """Build server instructions from client module sections, filtered by persona and tier.
+
+    ``allowed`` is the final set of registered tools (persona, policy and read_only
+    filters applied). When omitted, the persona's tools are used. In progressive and
+    semantic ``mode`` a TOOL ACCESS block follows the header, since the tools named in
+    the sections are reachable only through the meta-tools.
+    """
     sections = _sections_for_persona(persona)
+    if allowed is None:
+        allowed = get_allowed_tools(persona)
 
     fragments = []
     for module in loaded_modules.values():
@@ -374,8 +424,9 @@ def _build_server_instructions(
         for section_name in sections:
             section = instruction_sections.get(section_name, {})
             full_text = section.get("full", "")
-            if full_text:
-                fragments.append(_derive_tier(full_text, tier))
+            derived = _derive_tier(full_text, tier, allowed) if full_text else ""
+            if derived:
+                fragments.append(derived)
 
     resource_lines = []
     for module in loaded_modules.values():
@@ -383,6 +434,9 @@ def _build_server_instructions(
             resource_lines.append(f"- {uri} -> {desc}")
 
     result = _GLOBAL_HEADER
+    tool_access = _DYNAMIC_MODE_TOOL_ACCESS.get(mode)
+    if tool_access:
+        result += "\n" + tool_access
     if fragments:
         result += "\n" + "\n\n".join(fragments) + "\n"
     if resource_lines and tier == "full":
@@ -403,7 +457,7 @@ def create_server(  # noqa: C901
 
     Args:
         clients: List of client modules to load (default: ["trainer"])
-                 Options: "trainer", "optimizer", "hub"
+                 Options: "trainer", "pipelines", "optimizer", "hub"
         persona: User role for tool filtering
         mode: Tool loading mode:
               - "full": register all tools directly (default)
@@ -435,20 +489,6 @@ def create_server(  # noqa: C901
         except ImportError as e:
             clients_ready = False
             logger.warning(f"Failed to import client '{client_name}': {e}")
-
-    # Build instructions (persona + tier aware)
-    instructions = _build_server_instructions(loaded_modules, persona, instruction_tier)
-    mcp_kwargs: dict[str, Any] = {"instructions": instructions}
-    if auth_provider is not None:
-        mcp_kwargs["auth"] = auth_provider
-        logger.info("HTTP auth provider attached to server")
-    mcp: FastMCP = FastMCP("kubeflow-mcp-server", version=__version__, **mcp_kwargs)
-
-    # Bridge FastMCP async context into sync _audit_wrap via ContextVars
-    from kubeflow_mcp.core.middleware import AuditIdentityMiddleware, ToolErrorMiddleware
-
-    mcp.add_middleware(AuditIdentityMiddleware())
-    mcp.add_middleware(ToolErrorMiddleware())
 
     # Merge tool metadata from client modules
     all_descriptions: dict[str, str] = {}
@@ -494,6 +534,23 @@ def create_server(  # noqa: C901
         final_allowed = final_allowed & read_tools
         logger.info(f"read_only policy active, excluded {len(write_tools)} write tools")
 
+    # Build instructions (persona + tier + mode aware), listing only the tools that
+    # survive the persona, policy and read_only filters above
+    instructions = _build_server_instructions(
+        loaded_modules, persona, instruction_tier, final_allowed, mode
+    )
+    mcp_kwargs: dict[str, Any] = {"instructions": instructions}
+    if auth_provider is not None:
+        mcp_kwargs["auth"] = auth_provider
+        logger.info("HTTP auth provider attached to server")
+    mcp: FastMCP = FastMCP("kubeflow-mcp-server", version=__version__, **mcp_kwargs)
+
+    # Bridge FastMCP async context into sync _audit_wrap via ContextVars
+    from kubeflow_mcp.core.middleware import AuditIdentityMiddleware, ToolErrorMiddleware
+
+    mcp.add_middleware(AuditIdentityMiddleware())
+    mcp.add_middleware(ToolErrorMiddleware())
+
     # Filter tool funcs to only those allowed by persona + policy
     allowed_funcs = [f for f in all_tool_funcs if f.__name__ in final_allowed]
 
@@ -516,7 +573,10 @@ def create_server(  # noqa: C901
         meta_tools = get_mode_tools(mode)
 
         for meta_func in meta_tools:
-            audited = _audit_wrap(meta_func)
+            audited = _audit_wrap(
+                meta_func,
+                is_dynamic_execute_tool=meta_func.__name__ == "execute_tool",
+            )
             mcp.tool()(audited)
             logger.debug(f"Registered meta-tool: {meta_func.__name__}")
 

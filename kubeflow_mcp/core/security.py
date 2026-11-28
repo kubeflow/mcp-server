@@ -15,7 +15,9 @@
 """Input validation and security checks."""
 
 import ast
+import ipaddress
 import re
+from collections.abc import Callable
 from typing import Any
 
 from kubeflow_mcp.common.constants import ErrorCode
@@ -64,6 +66,17 @@ def validate_runtime_name(name: str, field: str = "name") -> ToolError | None:
 
     Returns ToolError if invalid, None if valid.
     """
+    return validate_k8s_subdomain_name(name, field)
+
+
+def validate_k8s_subdomain_name(name: str, field: str = "name") -> ToolError | None:
+    """Validate a name that follows the RFC 1123 DNS-subdomain rules.
+
+    Used for Kubernetes objects such as runtimes and ServiceAccounts, whose names
+    may contain dots and be up to 253 characters long.
+
+    Returns ToolError if invalid, None if valid.
+    """
     if not name:
         return ToolError(
             error=f"{field} cannot be empty",
@@ -96,24 +109,145 @@ def validate_runtime_name(name: str, field: str = "name") -> ToolError | None:
     return None
 
 
+# Every character a valid image reference can contain, digests included.
+_IMAGE_REFERENCE_CHARS = re.compile(r"[A-Za-z0-9._:/@+=-]+")
+_IMAGE_DIGEST = re.compile(r"[a-z0-9]+(?:[+._-][a-z0-9]+)*:[A-Za-z0-9=_-]+")
+# A registry host given as a bracketed IPv6 address, with an optional port,
+# e.g. ``[::1]:5000/``. Only valid as the first path component.
+_BRACKETED_IPV6_HOST = re.compile(r"\[([0-9A-Fa-f:.]+)\](:[0-9]+)?/")
+
+
+def _normalize_bracketed_ipv6_host(image: str) -> tuple[str, str | None]:
+    """Replace a bracketed IPv6 registry host such as ``[::1]:5000`` with ``localhost``.
+
+    The brackets are only valid around the registry host, so the remaining checks
+    run against an equivalent reference with a plain hostname in its place. The
+    port is kept. Returns the reference to validate and an error reason, which is
+    ``None`` when the host is valid or the image has no bracketed host.
+    """
+    if not image.startswith("["):
+        return image, None
+    host = _BRACKETED_IPV6_HOST.match(image)
+    if host is None:
+        return image, "has an invalid bracketed IPv6 registry host"
+    try:
+        ipaddress.IPv6Address(host.group(1))
+    except ValueError:
+        return image, "has an invalid IPv6 address in its registry host"
+    return "localhost" + (host.group(2) or "") + image[host.end() - 1 :], None
+
+
+def _validate_registry_port(host_part: str) -> str | None:
+    """Validate port component if present in a registry host part.
+
+    Returns an error message if invalid, or None if valid.
+    """
+    if ":" not in host_part:
+        return None
+    _, _, port = host_part.partition(":")
+    if not (port.isascii() and port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535):
+        return "has an invalid registry port (expected 1-65535)"
+    return None
+
+
+def validate_image_reference(image: str | None, field: str = "image") -> ToolError | None:
+    """Reject empty, whitespace-only and clearly malformed container image references.
+
+    This deliberately does not enforce the full OCI grammar, which is easy to get
+    wrong (e.g. uppercase is legal in a registry host but not in a repository path).
+    It only catches references Kubernetes could never pull, and keeps valid forms
+    such as ``localhost:5000/a/b:tag``, ``[::1]:5000/a/b:tag`` and
+    ``img:tag@sha256:...`` working.
+    ``None`` is valid: the tool then uses the runtime's default image.
+
+    Returns ToolError if invalid, None if valid.
+    """
+    if image is None:
+        return None
+
+    def _invalid(reason: str) -> ToolError:
+        return ToolError(
+            error=f"{field} {reason}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+            details={"value": image},
+        )
+
+    if not isinstance(image, str) or not image.strip():
+        return _invalid("cannot be empty")
+    if any(ch.isspace() for ch in image):
+        return _invalid("must not contain whitespace")
+
+    reference, host_error = _normalize_bracketed_ipv6_host(image)
+    if host_error or not _IMAGE_REFERENCE_CHARS.fullmatch(reference):
+        return _invalid(host_error or "contains characters not allowed in an image reference")
+
+    name, has_digest, digest = reference.partition("@")
+    if has_digest:
+        if not _IMAGE_DIGEST.fullmatch(digest):
+            return _invalid("has an invalid digest (expected e.g. 'img@sha256:<hex>')")
+        algo, _, h = digest.partition(":")
+        if algo == "sha256" and not re.fullmatch(r"[a-fA-F0-9]{64}", h):
+            return _invalid("has an invalid SHA-256 digest (expected 64 hex characters)")
+
+    if not name:
+        return _invalid("is missing the image name before '@'")
+    if name[:1] in "-./:" or name[-1:] in "/:":
+        return _invalid("must not start with a separator or end with '/' or ':'")
+    if "//" in name or name.split("/")[-1].count(":") > 1:
+        return _invalid("has an empty path component or tag")
+
+    # Docker/OCI requires the repository path to be lowercase, while registry hosts
+    # (domain or port) may contain uppercase. Tags can also contain uppercase.
+    first_part, has_slash, rest = name.partition("/")
+    if has_slash and ("." in first_part or ":" in first_part or first_part == "localhost"):
+        port_err = _validate_registry_port(first_part)
+        if port_err:
+            return _invalid(port_err)
+        repo_path = rest.split(":", 1)[0]
+    else:
+        repo_path = name.split(":", 1)[0]
+
+    if any(ch.isupper() for ch in repo_path):
+        return _invalid("repository path must be lowercase")
+
+    return None
+
+
 def validate_namespace(namespace: str) -> ToolError | None:
     """Validate namespace name format."""
     return validate_k8s_name(namespace, "namespace")
 
 
-def check_namespace_allowed(namespace: str | None) -> ToolError | None:
-    """Check if namespace is allowed by policy.
+def check_namespace_allowed(
+    namespace: str | None,
+    resolver: Callable[[str | None], str] | None = None,
+) -> ToolError | None:
+    """Check that a namespace is well formed and allowed by policy.
 
-    When *namespace* is ``None`` the effective default namespace from the
-    TrainerClient backend is resolved and checked against the allowlist so
-    that implicit-default usage cannot bypass namespace restrictions.
+    A caller-supplied namespace is format-checked first. Without an allowlist
+    the policy check accepts any string, so a malformed value would otherwise
+    reach the Kubernetes API and come back as a misleading "not found".
+
+    When *namespace* is ``None`` the effective default namespace is resolved and
+    checked against the allowlist so that implicit-default usage cannot bypass
+    namespace restrictions.
 
     Args:
         namespace: Namespace to check. ``None`` resolves to the effective default.
+        resolver: Resolves the effective default namespace for the client the
+            caller operates through. Defaults to the trainer client's resolver.
+            Callers acting on another client's resources **must** pass that
+            client's resolver. Otherwise the namespace validated here is not the
+            namespace the operation targets, and the allowlist can be bypassed.
 
     Returns:
-        ToolError if namespace is restricted, None if allowed
+        ToolError if namespace is malformed or restricted, None if allowed
     """
+    if namespace is not None:
+        format_err = validate_namespace(namespace)
+        if format_err is not None:
+            return format_err
+
     # Import here to avoid circular import
     from kubeflow_mcp.core.policy import get_allowed_namespaces
 
@@ -124,9 +258,11 @@ def check_namespace_allowed(namespace: str | None) -> ToolError | None:
     effective = namespace
     if effective is None:
         try:
-            from kubeflow_mcp.common.utils import get_trainer_effective_namespace
+            if resolver is None:
+                from kubeflow_mcp.common.utils import get_trainer_effective_namespace
 
-            effective = get_trainer_effective_namespace(None)
+                resolver = get_trainer_effective_namespace
+            effective = resolver(None)
         except Exception:
             return ToolError(
                 error="Cannot resolve effective namespace; refusing request (fail closed)",
@@ -182,8 +318,17 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
         self.warnings: list[str] = []
 
     def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
-        if isinstance(node.func, ast.Name) and node.func.id in _DANGEROUS_CALLS:
-            self.warnings.append(f"Dangerous call: {node.func.id}() at line {node.lineno}")
+        if isinstance(node.func, ast.Name):
+            if node.func.id in _DANGEROUS_CALLS:
+                self.warnings.append(f"Dangerous call: {node.func.id}() at line {node.lineno}")
+            elif node.func.id in {"getattr", "setattr", "delattr"}:
+                if len(node.args) >= 2:
+                    attr_arg = node.args[1]
+                    if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                        if attr_arg.value in _DANGEROUS_DUNDER:
+                            self.warnings.append(
+                                f"Dangerous call: {node.func.id}() at line {node.lineno}"
+                            )
         elif isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name):
                 module = node.func.value.id
@@ -212,6 +357,11 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
             self.warnings.append(f"Dangerous attribute access: {node.attr} at line {node.lineno}")
         self.generic_visit(node)
 
+    def visit_Name(self, node: ast.Name) -> None:  # noqa: N802
+        if node.id in _DANGEROUS_DUNDER:
+            self.warnings.append(f"Dangerous name access: {node.id} at line {node.lineno}")
+        self.generic_visit(node)
+
 
 def is_safe_python_code(code: str) -> tuple[bool, str]:
     """AST-based scan for dangerous patterns in training scripts.
@@ -225,7 +375,8 @@ def is_safe_python_code(code: str) -> tuple[bool, str]:
 
     **Flagged patterns** (via AST, not substring matching):
 
-    - Calls: ``eval``, ``exec``, ``compile``, ``__import__``
+    - Calls: ``eval``, ``exec``, ``compile``, ``__import__``; ``getattr``/``setattr``/``delattr``
+      only when the attribute name is a literal dangerous dunder (e.g. ``"__globals__"``)
     - Module calls: ``os.system``, ``os.popen``, ``subprocess.*``, ``shutil.rmtree``
     - Imports: ``ctypes``, ``socket``
     - Dunder access: ``__builtins__``, ``__subclasses__``, ``__globals__``, ``__code__``

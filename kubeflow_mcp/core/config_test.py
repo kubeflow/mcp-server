@@ -20,9 +20,11 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from pydantic import ValidationError
 from tests.common import TestCase
 
 from kubeflow_mcp.core.config import (
+    ResilienceConfig,
     ServerConfig,
     _find_config_file,
     load_config,
@@ -49,6 +51,33 @@ def test_load_config_defaults_when_no_file():
         cfg = load_config()
     assert cfg.server.persona == "readonly"
     assert cfg.resilience.rate_limit == 10.0
+
+
+@pytest.mark.parametrize(
+    ("rate_limit", "rate_capacity"),
+    [(0.0, 20.0), (-1.0, 20.0), (10.0, 0.0), (10.0, -1.0)],
+)
+def test_resilience_config_rejects_non_positive_values(rate_limit, rate_capacity):
+    with pytest.raises(ValidationError):
+        ResilienceConfig(rate_limit=rate_limit, rate_capacity=rate_capacity)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("cb_failure_threshold", 0),
+        ("cb_failure_threshold", -1),
+        ("cb_recovery_timeout", -0.1),
+    ],
+)
+def test_resilience_config_rejects_invalid_circuit_breaker_values(field, value):
+    with pytest.raises(ValidationError):
+        ResilienceConfig(**{field: value})
+
+
+def test_resilience_config_allows_zero_recovery_timeout():
+    cfg = ResilienceConfig(cb_recovery_timeout=0.0)
+    assert cfg.cb_recovery_timeout == 0.0
 
 
 @pytest.mark.parametrize(
@@ -86,6 +115,23 @@ def test_load_config_env_overrides(test_case):
     assert getattr(getattr(cfg, section), field) == test_case.expected_output["value"]
 
 
+def test_load_config_filters_empty_client_entries(monkeypatch):
+    monkeypatch.setenv("KUBEFLOW_MCP_CLIENTS", "trainer, ,optimizer,,")
+    with patch("kubeflow_mcp.core.config._find_config_file", return_value=None):
+        cfg = load_config()
+
+    assert cfg.server.clients == ["trainer", "optimizer"]
+
+
+def test_load_config_rejects_all_empty_client_entries(monkeypatch):
+    monkeypatch.setenv("KUBEFLOW_MCP_CLIENTS", ",")
+    with (
+        patch("kubeflow_mcp.core.config._find_config_file", return_value=None),
+        pytest.raises(ValueError, match="at least one client must be specified"),
+    ):
+        load_config()
+
+
 def test_load_config_from_file(tmp_path):
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
@@ -109,14 +155,39 @@ def test_load_config_env_overrides_file(tmp_path):
     assert cfg.server.persona == "platform-admin"
 
 
-def test_load_config_ignores_non_mapping_yaml(tmp_path, caplog):
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        ("server: [invalid", "Failed to load configuration file"),
+        ("- trainer\n- optimizer\n", "root must be a mapping"),
+        ("null\n", "root must be a mapping"),
+        ("~\n", "root must be a mapping"),
+    ],
+)
+def test_load_config_rejects_invalid_yaml_and_non_mapping_roots(tmp_path, contents, message):
     config_file = tmp_path / "config.yaml"
-    config_file.write_text("- trainer\n- optimizer\n")
+    config_file.write_text(contents)
 
-    cfg = load_config(config_path=config_file)
+    with pytest.raises(ValueError, match=message):
+        load_config(config_path=config_file)
 
+
+# TODO(test): test config_path that doesn't exist falls back to default search
+# TODO(test): test auth config env overrides (KUBEFLOW_MCP_AUTH_TOKEN, KUBEFLOW_MCP_JWKS_URI)
+# TODO(test): test OTEL env, controller namespace, and multiple clients
+
+
+def test_load_config_rejects_missing_explicit_config_file(tmp_path):
+    config_file = tmp_path / "missing.yaml"
+
+    with pytest.raises(FileNotFoundError, match="Configuration file not found"):
+        load_config(config_path=config_file)
+
+
+def test_load_config_default_discovery_still_uses_defaults_if_no_file():
+    with patch("kubeflow_mcp.core.config._find_config_file", return_value=None):
+        cfg = load_config()
     assert cfg.server.clients == ["trainer"]
-    assert "Config root must be a mapping" in caplog.text
 
 
 def test_find_config_file_prefers_project_local_config(tmp_path):
@@ -131,11 +202,3 @@ def test_find_config_file_prefers_project_local_config(tmp_path):
         patch("kubeflow_mcp.core.config.Path.cwd", return_value=tmp_path),
     ):
         assert _find_config_file() == local_config
-
-
-# TODO(test): test config_path that doesn't exist falls back to default search
-# TODO(test): test malformed YAML handled gracefully
-# TODO(test): test auth config env overrides (KUBEFLOW_MCP_AUTH_TOKEN, KUBEFLOW_MCP_JWKS_URI)
-# TODO(test): test OTEL_EXPORTER_OTLP_ENDPOINT env override
-# TODO(test): test KUBEFLOW_MCP_CONTROLLER_NAMESPACE env override
-# TODO(test): test multiple clients from KUBEFLOW_MCP_CLIENTS env var

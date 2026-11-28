@@ -12,23 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM python:3.12.13-slim AS builder
+FROM python:3.12.15-slim AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.14 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --group otel --no-install-project
 
 COPY README.md ./
 # server.json is force-included into the wheel (see pyproject.toml) so the MCP
 # Server Card can be served from an installed package, so the build needs it.
 COPY server.json ./
 COPY kubeflow_mcp ./kubeflow_mcp
-RUN uv sync --frozen --no-dev --no-editable
+RUN uv sync --frozen --no-dev --group otel --no-editable
 
-FROM python:3.12.13-slim AS runtime
+FROM python:3.12.15-slim AS runtime
 
 RUN groupadd --gid 65532 kubeflow-mcp \
  && useradd  --uid 65532 --gid 65532 --no-create-home --shell /sbin/nologin kubeflow-mcp
