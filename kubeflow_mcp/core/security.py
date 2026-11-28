@@ -435,11 +435,17 @@ def validate_resource_limits(
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
 
-    if gpu is not None and gpu < 0:
-        return ToolError(
-            error="GPU count cannot be negative",
-            error_code=ErrorCode.VALIDATION_ERROR,
-        )
+    if gpu is not None:
+        if isinstance(gpu, bool) or not isinstance(gpu, int):
+            return ToolError(
+                error=f"GPU count must be an integer, got {gpu}",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
+        if gpu < 0:
+            return ToolError(
+                error="GPU count cannot be negative",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
 
     return None
 
@@ -475,17 +481,29 @@ def validate_training_bounds(
         ("lora_alpha", lora_alpha, 1, MAX_LORA_RANK * 4),
     ]
     for name, value, lo, hi in checks:
-        if value is not None and not (lo <= value <= hi):
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int):
+                return ToolError(
+                    error=f"{name} must be an integer, got {value}",
+                    error_code=ErrorCode.VALIDATION_ERROR,
+                )
+            if not (lo <= value <= hi):
+                return ToolError(
+                    error=f"{name} must be between {lo} and {hi}, got {value}",
+                    error_code=ErrorCode.VALIDATION_ERROR,
+                )
+
+    if lora_dropout is not None:
+        if isinstance(lora_dropout, bool) or not isinstance(lora_dropout, (int, float)):
             return ToolError(
-                error=f"{name} must be between {lo} and {hi}, got {value}",
+                error=f"lora_dropout must be a number, got {lora_dropout}",
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
-
-    if lora_dropout is not None and not (0.0 <= lora_dropout <= 1.0):
-        return ToolError(
-            error=f"lora_dropout must be between 0.0 and 1.0, got {lora_dropout}",
-            error_code=ErrorCode.VALIDATION_ERROR,
-        )
+        if not (0.0 <= lora_dropout <= 1.0):
+            return ToolError(
+                error=f"lora_dropout must be between 0.0 and 1.0, got {lora_dropout}",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
 
     if script is not None and not script.strip():
         return ToolError(
