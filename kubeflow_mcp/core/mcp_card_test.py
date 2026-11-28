@@ -114,7 +114,7 @@ def test_served_card_follows_the_transport_the_server_runs() -> None:
 
     mcp = FastMCP("test-server")
     register_server_card_routes(mcp, transport="sse")
-    with TestClient(mcp.http_app(transport="streamable-http")) as client:
+    with TestClient(mcp.http_app(transport="sse")) as client:
         card = client.get(SERVER_CARD_PATH).json()
 
     assert card["remotes"][0]["type"] == "sse"
@@ -126,7 +126,7 @@ def test_both_card_paths_agree_on_the_remote() -> None:
 
     mcp = FastMCP("test-server")
     register_server_card_routes(mcp, transport="sse")
-    with TestClient(mcp.http_app(transport="streamable-http")) as client:
+    with TestClient(mcp.http_app(transport="sse")) as client:
         primary = client.get(SERVER_CARD_PATH).json()
         alias = client.get(SERVER_CARD_WELL_KNOWN_PATH).json()
 
