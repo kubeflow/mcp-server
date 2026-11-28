@@ -90,6 +90,49 @@ def test_server_card_advertises_absolute_remote_endpoint() -> None:
     assert remotes[0]["url"].endswith("/mcp")
 
 
+def test_server_card_advertises_the_sse_endpoint_under_the_sse_transport() -> None:
+    """A card must not point discovery clients at an endpoint that 404s."""
+    card = build_server_card(mcp_url="https://example.com", transport="sse")
+
+    assert card["remotes"] == [{"type": "sse", "url": "https://example.com/sse"}]
+
+
+def test_server_card_advertises_streamable_http_by_default() -> None:
+    card = build_server_card(mcp_url="https://example.com")
+
+    assert card["remotes"] == [{"type": "streamable-http", "url": "https://example.com/mcp"}]
+
+
+def test_server_card_omits_remotes_for_a_transport_with_no_http_endpoint() -> None:
+    card = build_server_card(mcp_url="https://example.com", transport="stdio")
+
+    assert "remotes" not in card
+
+
+def test_served_card_follows_the_transport_the_server_runs() -> None:
+    from kubeflow_mcp.core.mcp_card import register_server_card_routes
+
+    mcp = FastMCP("test-server")
+    register_server_card_routes(mcp, transport="sse")
+    with TestClient(mcp.http_app(transport="streamable-http")) as client:
+        card = client.get(SERVER_CARD_PATH).json()
+
+    assert card["remotes"][0]["type"] == "sse"
+    assert card["remotes"][0]["url"].endswith("/sse")
+
+
+def test_both_card_paths_agree_on_the_remote() -> None:
+    from kubeflow_mcp.core.mcp_card import register_server_card_routes
+
+    mcp = FastMCP("test-server")
+    register_server_card_routes(mcp, transport="sse")
+    with TestClient(mcp.http_app(transport="streamable-http")) as client:
+        primary = client.get(SERVER_CARD_PATH).json()
+        alias = client.get(SERVER_CARD_WELL_KNOWN_PATH).json()
+
+    assert primary["remotes"] == alias["remotes"]
+
+
 def test_server_card_omits_remotes_when_url_unknown() -> None:
     """Better to advertise no endpoint than a relative one a crawler cannot use."""
     assert "remotes" not in build_server_card(mcp_url=None)

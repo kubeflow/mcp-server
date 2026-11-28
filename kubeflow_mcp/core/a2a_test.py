@@ -483,6 +483,79 @@ def test_delegation_rejects_message_that_violates_the_a2a_schema(envelope: dict)
     assert calls == [], "an invalid message must never reach the tool"
 
 
+# ─── JSON-RPC identifiers ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "msg_id",
+    [
+        pytest.param(1, id="int"),
+        pytest.param(1.0, id="float"),
+        pytest.param(-2.5, id="negative-float"),
+        pytest.param("abc", id="string"),
+        pytest.param(None, id="null"),
+    ],
+)
+def test_response_echoes_the_identifier_it_was_given(msg_id: Any) -> None:
+    """The client correlates by id, so a valid id must come back unchanged."""
+    request = _send("fine_tune", {"model": "m", "dataset": "d"})
+    request["id"] = msg_id
+
+    with _a2a_client() as client:
+        body = client.post(A2A_PATH, json=request).json()
+
+    assert body["id"] == msg_id
+
+
+def test_boolean_identifier_is_not_treated_as_a_number() -> None:
+    """A bool is an int in Python but is not a JSON Number."""
+    from kubeflow_mcp.core.a2a import _safe_id
+
+    assert _safe_id({"id": True}) is None
+
+
+# ─── Confirm gate typing ───────────────────────────────────
+
+
+def typed_tool(name: str, confirmed: bool = False) -> dict[str, Any]:
+    """Mirrors the real confirm-gate contract."""
+    if not confirmed:
+        return {"preview": True}
+    return {"submitted": name}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("false", id="string-false"),
+        pytest.param("true", id="string-true"),
+        pytest.param(1, id="int-one"),
+        pytest.param(0, id="int-zero"),
+        pytest.param([], id="list"),
+    ],
+)
+def test_non_boolean_confirmed_is_refused_before_dispatch(value: Any) -> None:
+    """ "confirmed": "false" is truthy, so accepting it would skip the preview."""
+    with _a2a_client(tools={"typed_tool": typed_tool}) as client:
+        body = client.post(
+            A2A_PATH, json=_send("typed_tool", {"name": "x", "confirmed": value})
+        ).json()
+
+    assert body["error"]["code"] == -32602
+    assert "boolean" in body["error"]["message"]
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_real_booleans_still_pass_through(value: bool) -> None:
+    with _a2a_client(tools={"typed_tool": typed_tool}) as client:
+        body = client.post(
+            A2A_PATH, json=_send("typed_tool", {"name": "x", "confirmed": value})
+        ).json()
+
+    data = body["result"]["parts"][0]["data"]
+    assert data == ({"submitted": "x"} if value else {"preview": True})
+
+
 # ─── JSON-RPC notifications ────────────────────────────────
 
 
@@ -521,6 +594,90 @@ def test_notification_suppresses_error_responses_too() -> None:
 
     assert response.status_code == 204
     assert response.content == b""
+
+
+def test_malformed_body_without_an_id_still_gets_an_error() -> None:
+    """Absence of id denotes a notification only on a valid Request object."""
+    with _a2a_client() as client:
+        response = client.post(A2A_PATH, json={})
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"method": "message/send"}, id="jsonrpc-missing"),
+        pytest.param({"jsonrpc": "1.0", "method": "message/send"}, id="jsonrpc-wrong"),
+        pytest.param({"jsonrpc": "2.0"}, id="method-missing"),
+        pytest.param({"jsonrpc": "2.0", "method": 7}, id="method-not-a-string"),
+    ],
+)
+def test_invalid_envelope_without_an_id_is_not_silently_discarded(body: dict) -> None:
+    with _a2a_client() as client:
+        response = client.post(A2A_PATH, json=body)
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+def test_notification_for_an_unsupported_method_stays_silent() -> None:
+    """A well-formed notification is silent even if the method is unknown."""
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH, json={"jsonrpc": "2.0", "method": "tasks/cancel", "params": {}}
+        )
+
+    assert response.status_code == 204
+    assert response.content == b""
+
+
+# ─── Malformed JSON ────────────────────────────────────────
+
+
+def test_deeply_nested_json_is_a_parse_error_not_a_crash() -> None:
+    """Nesting can exhaust the recursion limit well inside the size cap.
+
+    The depth needed varies with the interpreter's recursion limit and
+    build, so this uses one comfortably past it while staying far below
+    the 1 MiB body cap.
+    """
+    depth = 100_000
+    payload = b"[" * depth + b"0" + b"]" * depth
+    from kubeflow_mcp.core.a2a import _MAX_BODY_BYTES
+
+    assert len(payload) < _MAX_BODY_BYTES, "must exercise parsing, not the size cap"
+
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH, content=payload, headers={"Content-Type": "application/json"}
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32700
+
+
+def test_recursion_error_while_parsing_is_reported_as_a_parse_error(monkeypatch) -> None:
+    """Deterministic cover for the handler, independent of recursion limits."""
+    import types
+
+    import kubeflow_mcp.core.a2a as a2a_module
+
+    def _boom(*args: Any, **kwargs: Any):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    # Shadow the module's own json reference so the test client's decoding
+    # is untouched.
+    monkeypatch.setattr(a2a_module, "json", types.SimpleNamespace(loads=_boom))
+
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH, content=b"[]", headers={"Content-Type": "application/json"}
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32700
 
 
 def test_explicit_null_id_is_a_request_not_a_notification() -> None:

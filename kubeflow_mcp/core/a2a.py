@@ -61,6 +61,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import math
 import uuid
 from collections.abc import Callable, Collection, Mapping
 from typing import Any
@@ -163,12 +164,59 @@ def _safe_id(body: Any) -> Any:
 
     The id is echoed in error responses, including errors about the request
     being malformed, so reading it must not itself raise on a non-object body.
+
+    JSON-RPC allows a String, a Number or Null as the id, and the client
+    correlates the response by it. Dropping a numeric id to None would leave
+    a valid delegation with an uncorrelatable reply, so floats are kept too.
+    A bool is an int in Python but is not a JSON Number, so it is rejected.
     """
-    if isinstance(body, Mapping):
-        msg_id = body.get("id")
-        if isinstance(msg_id, (str, int)) or msg_id is None:
-            return msg_id
+    if not isinstance(body, Mapping):
+        return None
+
+    msg_id = body.get("id")
+    if msg_id is None or isinstance(msg_id, str):
+        return msg_id
+    if isinstance(msg_id, bool):
+        return None
+    if isinstance(msg_id, int):
+        return msg_id
+    if isinstance(msg_id, float) and math.isfinite(msg_id):
+        return msg_id
     return None
+
+
+def _mistyped_boolean_arguments(
+    signature: inspect.Signature, arguments: Mapping[str, Any]
+) -> list[str]:
+    """Return the names of boolean parameters given a non-boolean value.
+
+    Annotations may be real types or strings, depending on whether the
+    defining module uses postponed evaluation, so both forms are matched.
+    """
+    offenders: list[str] = []
+    for name, value in arguments.items():
+        parameter = signature.parameters.get(name)
+        if parameter is None:
+            continue
+        annotation = parameter.annotation
+        is_bool_param = annotation is bool or annotation == "bool"
+        if is_bool_param and not isinstance(value, bool):
+            offenders.append(name)
+    return offenders
+
+
+def _is_notification(body: Any) -> bool:
+    """Report whether the body is a JSON-RPC notification.
+
+    Absence of the id member denotes a notification only on an otherwise
+    well-formed Request object. A malformed body such as ``{}`` also has no
+    id, and silently discarding it would hide the invalid-request error the
+    caller needs, so the envelope is checked first. A valid notification
+    stays silent even when it names a method this server does not serve.
+    """
+    if not isinstance(body, Mapping) or "id" in body:
+        return False
+    return body.get("jsonrpc") == "2.0" and isinstance(body.get("method"), str)
 
 
 def build_skills(
@@ -426,9 +474,23 @@ async def _dispatch(
     # fault inside the tool or the SDK and must not be reported to the
     # caller as invalid-params.
     try:
-        inspect.signature(tool_func).bind(**arguments)
+        signature = inspect.signature(tool_func)
+        signature.bind(**arguments)
     except TypeError as exc:
         return _error(_INVALID_PARAMS, f"Invalid arguments for '{tool_name}': {exc}", msg_id)
+
+    # Binding checks argument placement, not types, so a boolean parameter
+    # will happily accept a string. That matters most for the confirm gate:
+    # "confirmed": "false" is a non-empty string, which is truthy, so a
+    # mutating tool would submit instead of returning its preview.
+    mistyped = _mistyped_boolean_arguments(signature, arguments)
+    if mistyped:
+        return _error(
+            _INVALID_PARAMS,
+            f"Invalid arguments for '{tool_name}': "
+            + ", ".join(f"{name} must be a boolean" for name in mistyped),
+            msg_id,
+        )
 
     try:
         # Tools are synchronous; run off the event loop so one delegated
@@ -526,12 +588,17 @@ def register_a2a_routes(
             body = json.loads(raw)
         except ValueError:
             return _error(_PARSE_ERROR, "Invalid JSON payload")
+        except RecursionError:
+            # Deeply nested JSON exhausts the interpreter's recursion limit
+            # well inside the size cap. That is still a payload this server
+            # cannot parse, so it belongs on the JSON-RPC error path rather
+            # than escaping as a 500.
+            logger.warning("a2a_parse_recursion_limit")
+            return _error(_PARSE_ERROR, "Invalid JSON payload: nesting too deep")
 
-        # JSON-RPC defines a notification as a request with no "id" member.
-        # The caller has said it wants no reply, so the request is processed
-        # and the response is dropped. An explicit "id": null is a request,
-        # not a notification, so absence is what is tested here.
-        notification = isinstance(body, Mapping) and "id" not in body
+        # The caller has said it wants no reply, so a notification is
+        # processed and its response dropped.
+        notification = _is_notification(body)
 
         response = await _dispatch(body, tool_map, subject)
         if notification:

@@ -66,6 +66,15 @@ SERVER_CARD_SCHEMA = "https://static.modelcontextprotocol.io/schemas/v1/server-c
 
 # The SEP-2127 draft reserves the MCP endpoint URL plus "/server-card"; the SEP
 # body documents a .well-known URI. Both are served until the spec converges.
+# The HTTP endpoint each transport actually serves, as (remote type, path).
+# stdio is absent: it serves no HTTP endpoint, so there is nothing to
+# advertise even though these routes would not be mounted in that mode.
+_TRANSPORT_ENDPOINTS: dict[str, tuple[str, str]] = {
+    "streamable-http": ("streamable-http", "/mcp"),
+    "http": ("streamable-http", "/mcp"),
+    "sse": ("sse", "/sse"),
+}
+
 SERVER_CARD_PATH = "/mcp/server-card"
 SERVER_CARD_WELL_KNOWN_PATH = "/.well-known/mcp-server-card"
 
@@ -140,13 +149,20 @@ def _load_server_json() -> dict[str, Any]:
     return {}
 
 
-def build_server_card(mcp_url: str | None = None) -> dict[str, Any]:
+def build_server_card(
+    mcp_url: str | None = None, transport: str = "streamable-http"
+) -> dict[str, Any]:
     """Build the SEP-2127 Server Card.
 
     Args:
-        mcp_url: Absolute URL of the MCP endpoint, used to populate ``remotes``.
-            Omitted when the public URL is unknown, since a relative URL there
-            would be useless to the aggregators the card exists to serve.
+        mcp_url: Absolute base URL of the server, used to populate
+            ``remotes``. Omitted when the public URL is unknown, since a
+            relative URL there would be useless to the aggregators the card
+            exists to serve.
+        transport: The transport this server is actually running. The card
+            must advertise the endpoint that exists, so a server started with
+            ``--transport sse`` advertises its SSE endpoint rather than a
+            Streamable HTTP one it does not serve.
 
     Returns:
         A Server Card dict. Never contains tools, resources, or prompts.
@@ -166,29 +182,51 @@ def build_server_card(mcp_url: str | None = None) -> dict[str, Any]:
     card.setdefault("title", _FALLBACK_TITLE)
     card.setdefault("repository", dict(_FALLBACK_REPOSITORY))
 
-    if mcp_url:
-        card["remotes"] = [{"type": "streamable-http", "url": mcp_url}]
+    remote = _build_remote(mcp_url, transport)
+    if remote is not None:
+        card["remotes"] = [remote]
 
     return card
 
 
-def _resolve_mcp_url(request: Request) -> str | None:
-    """Derive the absolute MCP endpoint URL from the incoming request.
+def _build_remote(base_url: str | None, transport: str) -> dict[str, str] | None:
+    """Describe the remote endpoint this server actually serves.
+
+    Returns None when the base URL is unknown or the transport serves no
+    HTTP endpoint, so the card stays silent rather than pointing a discovery
+    client at a path that would 404.
+    """
+    if not base_url:
+        return None
+
+    endpoint = _TRANSPORT_ENDPOINTS.get(transport)
+    if endpoint is None:
+        return None
+
+    remote_type, path = endpoint
+    return {"type": remote_type, "url": f"{base_url}{path}"}
+
+
+def _resolve_base_url(request: Request) -> str | None:
+    """Derive this server's absolute base URL from the incoming request.
 
     Returns None when the host is unknown, so the card omits ``remotes``
     rather than advertising an endpoint a remote client cannot reach.
     """
-    base = str(request.base_url).rstrip("/")
-    if not base:
-        return None
-    return f"{base}/mcp"
+    return str(request.base_url).rstrip("/") or None
 
 
-def register_server_card_routes(mcp: FastMCP) -> None:
-    """Register the unauthenticated Server Card routes on the HTTP app."""
+def register_server_card_routes(mcp: FastMCP, transport: str = "streamable-http") -> None:
+    """Register the unauthenticated Server Card routes on the HTTP app.
+
+    Args:
+        mcp: The FastMCP server to mount routes on.
+        transport: The transport this server runs, so the card advertises the
+            endpoint that exists. Both card paths answer identically.
+    """
 
     async def _serve_card(request: Request) -> Response:
-        card = build_server_card(mcp_url=_resolve_mcp_url(request))
+        card = build_server_card(mcp_url=_resolve_base_url(request), transport=transport)
         return JSONResponse(card, headers=dict(_CARD_HEADERS))
 
     @mcp.custom_route(SERVER_CARD_PATH, methods=["GET"], include_in_schema=False)

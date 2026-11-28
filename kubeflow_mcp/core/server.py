@@ -397,6 +397,7 @@ def create_server(  # noqa: C901
     mode: str = "full",
     instruction_tier: str = "full",
     auth_provider: Any = None,
+    transport: str = "streamable-http",
 ) -> FastMCP:
     """Create MCP server with dynamic client loading.
 
@@ -553,7 +554,7 @@ def create_server(  # noqa: C901
 
     # Discovery and horizontal delegation (Phase 4). Both are mounted on the
     # HTTP app only; stdio transports simply never serve these routes.
-    register_server_card_routes(mcp)
+    register_server_card_routes(mcp, transport=transport)
     register_a2a_routes(
         mcp,
         tools=audited_by_name,
