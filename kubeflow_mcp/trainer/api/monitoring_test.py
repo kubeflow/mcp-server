@@ -961,6 +961,18 @@ class TestGetTrainingEvents:
         assert result["success"] is False
         assert result["error_code"] == "VALIDATION_ERROR"
 
+    @pytest.mark.parametrize("limit", [True, False, 1.5, "10"])
+    def test_non_integer_limit_is_rejected_before_client_call(self, limit):
+        with (
+            patch(PATCH_NS_CHECK, return_value=None),
+            patch(PATCH_CLIENT) as mock_client,
+        ):
+            result = get_training_events("my-job", limit=limit)
+
+        assert result["success"] is False
+        assert result["error_code"] == ErrorCode.VALIDATION_ERROR
+        mock_client.assert_not_called()
+
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_limit_capped_at_max(self, mock_client_fn, _ns):

@@ -73,6 +73,11 @@ def clamp_limit(limit: int) -> tuple[int, ToolError | None]:
     Returns the effective limit and, when the input is invalid, the
     ``ToolError`` the tool should return instead of calling the cluster.
     """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return 0, ToolError(
+            error=f"limit must be an integer, got {limit}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
     if limit < 1:
         return 0, ToolError(
             error=f"limit must be >= 1, got {limit}",

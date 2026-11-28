@@ -494,6 +494,11 @@ def get_training_events(
         return ns_err.model_dump()
 
     try:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return ToolError(
+                error=f"limit must be an integer, got {limit}",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            ).model_dump()
         if limit < 1:
             return ToolError(
                 error=f"limit must be >= 1, got {limit}",
