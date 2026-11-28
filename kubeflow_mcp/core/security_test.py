@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 from tests.common import FAILED, SUCCESS, TestCase, assert_test_case
 
+from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.core.security import (
     _SAFE_KEYS,
     _SENSITIVE_EXACT,
@@ -212,6 +213,14 @@ def test_validate_resource_limits(test_case):
     assert_test_case(test_case, validate_resource_limits)
 
 
+@pytest.mark.parametrize("gpu", [True, False, 1.5, "1"])
+def test_validate_resource_limits_rejects_non_integer_gpu(gpu):
+    result = validate_resource_limits(cpu=None, memory=None, gpu=gpu)
+
+    assert result is not None
+    assert result.error_code == ErrorCode.VALIDATION_ERROR
+
+
 # ─── Training bounds validation ──────────────────────────────────────────────
 
 
@@ -306,6 +315,25 @@ def test_validate_training_bounds(test_case):
         assert result is None
     else:
         assert result is not None
+
+
+@pytest.mark.parametrize(
+    "field", ["batch_size", "epochs", "num_nodes", "gpu_per_node", "lora_rank", "lora_alpha"]
+)
+@pytest.mark.parametrize("value", [True, False, 1.5, "4"])
+def test_validate_training_bounds_rejects_non_integer_fields(field, value):
+    result = validate_training_bounds(**{field: value})
+
+    assert result is not None
+    assert result.error_code == ErrorCode.VALIDATION_ERROR
+
+
+@pytest.mark.parametrize("value", [True, False, "0.5"])
+def test_validate_training_bounds_rejects_non_numeric_lora_dropout(value):
+    result = validate_training_bounds(lora_dropout=value)
+
+    assert result is not None
+    assert result.error_code == ErrorCode.VALIDATION_ERROR
 
 
 # ─── Script safety (AST) ────────────────────────────────────────────────────
