@@ -216,7 +216,21 @@ def _is_notification(body: Any) -> bool:
     """
     if not isinstance(body, Mapping) or "id" in body:
         return False
-    return body.get("jsonrpc") == "2.0" and isinstance(body.get("method"), str)
+    if body.get("jsonrpc") != "2.0" or not isinstance(body.get("method"), str):
+        return False
+    # params is optional, but the spec allows only a structured value for it,
+    # so a scalar makes the whole envelope invalid rather than a notification.
+    return "params" not in body or _is_structured(body["params"])
+
+
+def _is_structured(value: Any) -> bool:
+    """Report whether a JSON-RPC params member has a permitted shape.
+
+    The specification allows params to be omitted, or to carry an object or
+    an array. Anything else (a number, a string, a boolean, null) makes the
+    request invalid, separate from whether this endpoint can use it.
+    """
+    return isinstance(value, (Mapping, list))
 
 
 def build_skills(
@@ -449,7 +463,12 @@ async def _dispatch(
             msg_id,
         )
 
+    # A scalar params member is a malformed envelope, which the spec reports
+    # as an invalid request. An array is a well-formed envelope that this
+    # endpoint cannot use, which is invalid params. The two are distinct.
     params = body.get("params", {})
+    if "params" in body and not _is_structured(params):
+        return _error(_INVALID_REQUEST, "params must be an object or an array", msg_id)
     if not isinstance(params, Mapping):
         return _error(_INVALID_PARAMS, "params must be an object", msg_id)
 

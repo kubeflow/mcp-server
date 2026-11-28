@@ -249,6 +249,10 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                         "parameters": masked,
                         "success": is_success,
                         "duration_ms": duration_ms,
+                        # Carried in the record itself, not only on the span:
+                        # the audit log has to name the caller when tracing
+                        # is disabled.
+                        "user_id": user_id,
                     },
                 )
                 # In dynamic modes, execute_tool proxies calls to target tools.
@@ -277,6 +281,7 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                         "parameters": masked,
                         "success": False,
                         "duration_ms": duration_ms,
+                        "user_id": user_id,
                     },
                     exc_info=True,
                 )

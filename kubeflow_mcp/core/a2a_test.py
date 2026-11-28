@@ -421,17 +421,15 @@ def test_delegation_rejects_non_object_request_without_crashing(raw: bytes) -> N
     assert response.json()["error"]["code"] == -32600
 
 
-@pytest.mark.parametrize(
-    "params",
-    [
-        pytest.param([], id="params-array"),
-        pytest.param("text", id="params-scalar"),
-    ],
-)
-def test_delegation_rejects_non_object_params(params: Any) -> None:
+def test_delegation_rejects_non_object_params() -> None:
+    """An array is a valid envelope this endpoint cannot use: invalid params.
+
+    A scalar params member is a different failure, invalid request, covered
+    under the JSON-RPC notification tests below.
+    """
     with _a2a_client() as client:
         body = client.post(
-            A2A_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": params}
+            A2A_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": []}
         ).json()
 
     assert body["error"]["code"] == -32602
@@ -620,6 +618,76 @@ def test_invalid_envelope_without_an_id_is_not_silently_discarded(body: dict) ->
 
     assert response.status_code == 200
     assert response.json()["error"]["code"] == -32600
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param(1, id="number"),
+        pytest.param("message/send", id="string"),
+        pytest.param(True, id="boolean"),
+        pytest.param(None, id="null"),
+    ],
+)
+def test_scalar_params_is_an_invalid_request(params: Any) -> None:
+    """The spec allows only a structured params member, so a scalar is -32600.
+
+    This is a property of the envelope, not of the arguments, which is why it
+    is not reported as invalid params.
+    """
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": params},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param(1, id="number"),
+        pytest.param("message/send", id="string"),
+        pytest.param(True, id="boolean"),
+        pytest.param(None, id="null"),
+    ],
+)
+def test_scalar_params_without_an_id_is_not_treated_as_a_notification(params: Any) -> None:
+    """An invalid envelope is not a notification, so the error must come back."""
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH,
+            json={"jsonrpc": "2.0", "method": "message/send", "params": params},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+def test_array_params_is_a_well_formed_envelope_this_endpoint_rejects() -> None:
+    """An array is valid JSON-RPC, so it is invalid params rather than -32600."""
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": []},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32602
+
+
+def test_array_params_without_an_id_stays_silent() -> None:
+    """The envelope is valid, so absence of id still denotes a notification."""
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH,
+            json={"jsonrpc": "2.0", "method": "message/send", "params": []},
+        )
+
+    assert response.status_code == 204
+    assert response.content == b""
 
 
 def test_notification_for_an_unsupported_method_stays_silent() -> None:
@@ -941,6 +1009,52 @@ def test_audit_wrapper_sees_subject_on_a2a_tool_call(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert "api-key" in seen, f"audit wrapper never saw the authenticated subject: {seen}"
+
+
+def test_audit_record_names_the_delegated_subject() -> None:
+    """The audit log must identify the caller with tracing switched off.
+
+    The span attribute is not enough: it only exists when a tracer is
+    configured. The assertion runs against the formatted record rather than
+    the ContextVar, because the formatter decides what is actually written.
+    """
+    import json as json_module
+    import logging
+
+    from kubeflow_mcp.core import server as server_module
+    from kubeflow_mcp.core.auth import APIKeyVerifier
+    from kubeflow_mcp.core.logging import StructuredFormatter
+
+    written: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            written.append(self.format(record))
+
+    handler = _Capture()
+    handler.setFormatter(StructuredFormatter())
+    audit_logger = logging.getLogger(server_module.__name__)
+    audit_logger.addHandler(handler)
+    previous_level = audit_logger.level
+    audit_logger.setLevel(logging.INFO)
+    try:
+        auth = APIKeyVerifier(expected_token="secret")
+        mcp = server_module.create_server(persona="readonly", auth_provider=auth)
+        with TestClient(mcp.http_app(transport="streamable-http")) as client:
+            response = client.post(
+                A2A_PATH,
+                json=_send("health_check"),
+                headers={"Authorization": "Bearer secret"},
+            )
+    finally:
+        audit_logger.removeHandler(handler)
+        audit_logger.setLevel(previous_level)
+
+    assert response.status_code == 200
+    records = [json_module.loads(line) for line in written]
+    audit = [r for r in records if r.get("audit") and r.get("tool") == "health_check"]
+    assert audit, f"no audit record was written for the delegated call: {records}"
+    assert audit[0]["user_id"] == "api-key"
 
 
 def test_token_subject_prefers_sub_claim_over_client_id() -> None:
