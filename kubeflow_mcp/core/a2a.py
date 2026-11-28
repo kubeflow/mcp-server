@@ -456,6 +456,14 @@ async def _dispatch(
     method = body.get("method")
     if not isinstance(method, str):
         return _error(_INVALID_REQUEST, "Method must be a string", msg_id)
+    # A scalar params member is a malformed envelope, which the spec reports
+    # as an invalid request. The whole envelope is checked before the method
+    # is looked up, so a malformed request naming an unsupported method is
+    # reported as invalid rather than as method-not-found.
+    params = body.get("params", {})
+    if "params" in body and not _is_structured(params):
+        return _error(_INVALID_REQUEST, "params must be an object or an array", msg_id)
+
     if method not in _SEND_METHODS:
         return _error(
             _METHOD_NOT_FOUND,
@@ -463,12 +471,8 @@ async def _dispatch(
             msg_id,
         )
 
-    # A scalar params member is a malformed envelope, which the spec reports
-    # as an invalid request. An array is a well-formed envelope that this
-    # endpoint cannot use, which is invalid params. The two are distinct.
-    params = body.get("params", {})
-    if "params" in body and not _is_structured(params):
-        return _error(_INVALID_REQUEST, "params must be an object or an array", msg_id)
+    # An array is a well-formed envelope that this endpoint cannot use, which
+    # is invalid params rather than an invalid request.
     if not isinstance(params, Mapping):
         return _error(_INVALID_PARAMS, "params must be an object", msg_id)
 

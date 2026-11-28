@@ -690,6 +690,33 @@ def test_array_params_without_an_id_stays_silent() -> None:
     assert response.content == b""
 
 
+def test_scalar_params_outranks_an_unsupported_method() -> None:
+    """The envelope is checked before the method, so this is -32600 not -32601.
+
+    A request this malformed cannot be said to name a method at all.
+    """
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tasks/cancel", "params": 1},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+def test_scalar_params_on_an_unsupported_method_is_not_silent_without_an_id() -> None:
+    """Same body without an id: still invalid, so still not a notification."""
+    with _a2a_client() as client:
+        response = client.post(
+            A2A_PATH,
+            json={"jsonrpc": "2.0", "method": "tasks/cancel", "params": 1},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
 def test_notification_for_an_unsupported_method_stays_silent() -> None:
     """A well-formed notification is silent even if the method is unknown."""
     with _a2a_client() as client:
