@@ -106,6 +106,45 @@ For local clusters (e.g., Kind/Minikube) whose kubeconfig points to `127.0.0.1`,
 
 </details>
 
+<details>
+<summary><b>Discovery & A2A Delegation</b> (HTTP transport)</summary>
+
+With an HTTP transport, the server also publishes discovery documents and an
+[A2A](https://a2a-protocol.org/) delegation endpoint:
+
+```text
+GET  /mcp/server-card               # MCP Server Card (SEP-2127), public
+GET  /.well-known/mcp-server-card   # same card, .well-known alias, public
+GET  /.well-known/agent-card.json   # A2A Agent Card, public
+POST /a2a                           # A2A JSON-RPC delegation, requires auth when configured
+```
+
+The cards carry identity and high-level capabilities only. They never list tools or schemas; the concrete tool surface stays behind auth. The Agent Card lists a skill only when this server would actually serve it, so a server started with `--persona readonly` does not advertise fine-tuning. The persona is fixed per server rather than per caller, so this reveals nothing about any individual caller.
+
+Orchestrators delegate with a standard `message/send` request carrying a structured `DataPart`, the same `{tool, arguments}` shape as an MCP tool call. The example below calls `fine_tune`, which the default `readonly` persona refuses, so start the server with `--persona data-scientist` (or add `-e KUBEFLOW_MCP_PERSONA=data-scientist` to the `docker run` above) to follow it:
+
+```bash
+curl -X POST http://localhost:8000/a2a \
+  -H "Authorization: Bearer <your-secret-token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0", "id": 1, "method": "message/send",
+    "params": {"message": {"role": "user", "kind": "message", "messageId": "m-1",
+      "parts": [{"kind": "data", "data": {
+        "tool": "fine_tune",
+        "arguments": {"model": "hf://google/gemma-2b", "dataset": "hf://tatsu-lab/alpaca"}
+      }}]}}
+  }'
+```
+
+Delegated calls go through the same persona filtering, rate limiting, and audit logging as MCP tool calls, and the confirm gate still applies: without `"confirmed": true` in `arguments`, a mutating tool returns a preview. Results are returned inline; streaming is not supported yet. A request with no `id` is a JSON-RPC notification: it is executed but receives no response. Request bodies above 1 MiB are rejected before parsing.
+
+> **Note:** the confirm gate is a preview step, not an approval step. A calling agent can set `"confirmed": true` on its first request and submit without a human seeing the preview, exactly as an MCP client can. Restrict the persona (`KUBEFLOW_MCP_PERSONA`) or the policy file if delegated callers should not reach mutating tools.
+
+> **Note:** with no auth configured, any caller that can reach the port can delegate to every tool the persona allows, and the audit log records no identity for those calls. The server logs a warning at startup in that case. Configure `--auth-token` or JWT verification before exposing `/a2a`.
+
+</details>
+
 ### Example Workflow
 
 Start the server with `data-scientist` (the default `readonly` persona blocks job submission):
