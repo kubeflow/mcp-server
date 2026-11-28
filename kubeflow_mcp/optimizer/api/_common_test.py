@@ -48,6 +48,32 @@ def test_conflict_is_found_through_the_cause_chain():
     assert not is_conflict(ApiException(status=404))
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (400, "VALIDATION_ERROR"),
+        (404, "RESOURCE_NOT_FOUND"),
+        (409, "VALIDATION_ERROR"),
+        (422, "VALIDATION_ERROR"),
+    ],
+)
+def test_nested_caller_errors_do_not_trip_or_log_as_infrastructure(
+    caplog, status: int, expected: str
+) -> None:
+    api_error = ApiException(status=status)
+    inner = RuntimeError("inner SDK wrapper")
+    inner.__cause__ = api_error
+    outer = RuntimeError("outer SDK wrapper")
+    outer.__context__ = inner
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        result = resource_error(outer, "exp").model_dump()
+
+    assert result["error_code"] == expected
+    assert not is_infrastructure_error(result)
+    assert caplog.records == []
+
+
 @pytest.mark.parametrize("status", [401, 403, 500])
 @pytest.mark.parametrize("wrapping", ["direct", "cause", "context", "nested"])
 def test_denials_do_not_count_as_outages(status: int, wrapping: str) -> None:

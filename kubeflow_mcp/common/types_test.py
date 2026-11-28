@@ -71,9 +71,14 @@ class TestIsK8sNotFound:
         exc.__context__ = context
         assert is_k8s_not_found(exc) is True
 
-    def test_returns_false_when_kubernetes_import_fails(self):
-        with patch.dict("sys.modules", {"kubernetes.client.exceptions": None}):
-            assert is_k8s_not_found(RuntimeError("not found")) is False
+    def test_finds_404_wrapped_more_than_one_level_deep(self):
+        from kubernetes.client.exceptions import ApiException
+
+        inner = RuntimeError("SDK wrapper")
+        inner.__cause__ = ApiException(status=404)
+        outer = RuntimeError("request failed")
+        outer.__context__ = inner
+        assert is_k8s_not_found(outer) is True
 
 
 class TestIsK8sForbidden:

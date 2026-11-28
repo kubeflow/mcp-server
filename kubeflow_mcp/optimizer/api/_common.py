@@ -28,6 +28,7 @@ from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import (
     ToolError,
     exception_details,
+    has_k8s_status,
     is_k8s_forbidden,
     is_k8s_not_found,
 )
@@ -164,7 +165,7 @@ def _is_webhook_unavailable(exc: Exception) -> bool:
 
 def is_conflict(exc: Exception) -> bool:
     """Whether the API server answered 409 Conflict, directly or via the cause chain."""
-    return _api_status(exc) == 409
+    return has_k8s_status(exc, 409)
 
 
 def resource_error(exc: Exception, name: str, kind: str = "Experiment") -> ToolError:
@@ -208,6 +209,12 @@ def resource_error(exc: Exception, name: str, kind: str = "Experiment") -> ToolE
             error=f"Permission denied for {kind} '{name}': {api_message(exc)}",
             error_code=ErrorCode.PERMISSION_DENIED,
             hint=_RBAC_HINT,
+        )
+    if has_k8s_status(exc, 400, 422):
+        return ToolError(
+            error=f"Invalid request while operating on {kind} '{name}': {api_message(exc)}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+            details=exception_details(exc),
         )
     # Everything from here on is an infrastructure failure rather than a
     # caller mistake, so it is logged once here, for every tool, with the trace.

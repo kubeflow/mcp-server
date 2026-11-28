@@ -427,9 +427,16 @@ def create_spark_session(
         if provisioned is not None:
             return provisioned
         denied = is_k8s_forbidden(e)
+        invalid_request = has_k8s_status(e, 400, 409, 422)
         return ToolError(
             error=str(e),
-            error_code=ErrorCode.PERMISSION_DENIED if denied else ErrorCode.SDK_ERROR,
+            error_code=(
+                ErrorCode.PERMISSION_DENIED
+                if denied
+                else ErrorCode.VALIDATION_ERROR
+                if invalid_request
+                else ErrorCode.SDK_ERROR
+            ),
             details=exception_details(e),
             hint=(
                 "Check namespace RBAC and admission permission to use the selected ServiceAccount."

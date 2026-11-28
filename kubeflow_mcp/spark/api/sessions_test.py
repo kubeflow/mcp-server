@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from kubeflow_mcp.common.constants import ErrorCode, is_infrastructure_error
 from kubeflow_mcp.common.utils import MCP_MANAGED_LABEL, MCP_MANAGED_VALUE
 from kubeflow_mcp.conftest import make_spark_session_info
 from kubeflow_mcp.spark.api import sessions
@@ -338,7 +339,8 @@ class TestCreateConflictRecovery:
             out = sessions.create_spark_session("etl", namespace="default", confirmed=True)
             api.assert_not_called()
         assert out["success"] is False
-        assert out["error_code"] == "SDK_ERROR"
+        assert out["error_code"] == ErrorCode.VALIDATION_ERROR
+        assert not is_infrastructure_error(out)
         assert out["hint"]
         assert "409" in str(out["details"])
         mock_spark_client.get_session.assert_not_called()
