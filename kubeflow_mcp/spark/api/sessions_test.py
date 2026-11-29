@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from kubeflow_mcp.common.constants import ErrorCode, is_infrastructure_error
 from kubeflow_mcp.common.utils import MCP_MANAGED_LABEL, MCP_MANAGED_VALUE
 from kubeflow_mcp.conftest import make_spark_session_info
 from kubeflow_mcp.spark.api import sessions
@@ -309,6 +310,25 @@ class TestCreateFailsAfterProvisioning:
         assert out["success"] is True
         assert "warning" in out["data"]
 
+    def test_wrapped_not_found_without_matching_session_is_resource_not_found(
+        self, mock_spark_client
+    ):
+        from kubernetes.client.exceptions import ApiException
+
+        not_found = ApiException(status=404, reason="Not Found")
+        wrapped = RuntimeError("SparkConnect creation failed")
+        wrapped.__cause__ = not_found
+        mock_spark_client.connect.side_effect = wrapped
+        with patch("kubeflow_mcp.common.utils.get_custom_objects_api") as api:
+            api.return_value.get_namespaced_custom_object.return_value = {
+                "metadata": {"name": "etl", "namespace": "default", "labels": {}}
+            }
+            out = sessions.create_spark_session(name="etl", namespace="default", confirmed=True)
+
+        assert out["success"] is False
+        assert out["error_code"] == ErrorCode.RESOURCE_NOT_FOUND
+        assert not is_infrastructure_error(out)
+
     def test_missing_extra_with_no_session_still_errors(self):
         # Nothing was provisioned, so the friendly install hint must survive.
         err = ImportError("SparkClient requires the Spark extra.")
@@ -338,7 +358,8 @@ class TestCreateConflictRecovery:
             out = sessions.create_spark_session("etl", namespace="default", confirmed=True)
             api.assert_not_called()
         assert out["success"] is False
-        assert out["error_code"] == "SDK_ERROR"
+        assert out["error_code"] == ErrorCode.VALIDATION_ERROR
+        assert not is_infrastructure_error(out)
         assert out["hint"]
         assert "409" in str(out["details"])
         mock_spark_client.get_session.assert_not_called()

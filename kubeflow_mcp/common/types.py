@@ -23,23 +23,14 @@ from pydantic import BaseModel
 logger = logging.getLogger(__name__)
 
 
-def is_k8s_not_found(exc: Exception) -> bool:
+def is_k8s_not_found(exc: BaseException) -> bool:
     """Return True only for Kubernetes API 404 responses.
 
     Avoids the pitfall of ``"not found" in str(e).lower()`` which also matches
     ``ModuleNotFoundError``, ``AttributeError``, and any exception whose message
     happens to contain the substring "not found".
     """
-    try:
-        from kubernetes.client.exceptions import ApiException
-    except ImportError:
-        return False
-    if isinstance(exc, ApiException) and exc.status == 404:
-        return True
-    cause = exc.__cause__ or exc.__context__
-    if isinstance(cause, ApiException) and cause.status == 404:
-        return True
-    return False
+    return has_k8s_status(exc, 404)
 
 
 def has_k8s_status(exc: BaseException, *statuses: int) -> bool:
