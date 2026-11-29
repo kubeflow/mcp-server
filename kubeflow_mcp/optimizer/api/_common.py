@@ -257,6 +257,12 @@ def collection_error(exc: Exception) -> ToolError:
             error_code=ErrorCode.PERMISSION_DENIED,
             hint=_RBAC_HINT,
         )
+    if has_k8s_status(exc, 400, 409, 422):
+        return ToolError(
+            error=f"Invalid request while listing resources: {api_message(exc)}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+            details=exception_details(exc),
+        )
     logger.warning("List call failed: %s", exc, exc_info=True)
     return ToolError(
         error=str(exc),

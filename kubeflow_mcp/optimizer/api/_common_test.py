@@ -41,6 +41,26 @@ def test_infrastructure_failures_are_logged_once_with_the_trace(caplog):
     assert all(r.exc_info for r in caplog.records)
 
 
+@pytest.mark.parametrize("status", [400, 409, 422])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_collection_caller_errors_do_not_trip_or_log_as_infrastructure(
+    caplog, status: int, wrapped: bool
+) -> None:
+    error: Exception = ApiException(status=status, reason="Invalid request")
+    if wrapped:
+        wrapper = RuntimeError("list request failed")
+        wrapper.__cause__ = error
+        error = wrapper
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        result = collection_error(error).model_dump()
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert result["error"].startswith("Invalid request while listing resources:")
+    assert not is_infrastructure_error(result)
+    assert caplog.records == []
+
+
 def test_conflict_is_found_through_the_cause_chain():
     wrapped = RuntimeError("patch failed")
     wrapped.__cause__ = ApiException(status=409)

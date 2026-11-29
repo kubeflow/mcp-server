@@ -310,6 +310,25 @@ class TestCreateFailsAfterProvisioning:
         assert out["success"] is True
         assert "warning" in out["data"]
 
+    def test_wrapped_not_found_without_matching_session_is_resource_not_found(
+        self, mock_spark_client
+    ):
+        from kubernetes.client.exceptions import ApiException
+
+        not_found = ApiException(status=404, reason="Not Found")
+        wrapped = RuntimeError("SparkConnect creation failed")
+        wrapped.__cause__ = not_found
+        mock_spark_client.connect.side_effect = wrapped
+        with patch("kubeflow_mcp.common.utils.get_custom_objects_api") as api:
+            api.return_value.get_namespaced_custom_object.return_value = {
+                "metadata": {"name": "etl", "namespace": "default", "labels": {}}
+            }
+            out = sessions.create_spark_session(name="etl", namespace="default", confirmed=True)
+
+        assert out["success"] is False
+        assert out["error_code"] == ErrorCode.RESOURCE_NOT_FOUND
+        assert not is_infrastructure_error(out)
+
     def test_missing_extra_with_no_session_still_errors(self):
         # Nothing was provisioned, so the friendly install hint must survive.
         err = ImportError("SparkClient requires the Spark extra.")
