@@ -347,7 +347,7 @@ policy:
 All tool calls pass through a rate limiter and per-tool circuit breakers:
 
 - **Rate limiter** (token bucket): prevents runaway agent loops. Configurable via `KUBEFLOW_MCP_RATE_LIMIT` (default 10 req/s) and `KUBEFLOW_MCP_RATE_CAPACITY` (default 20 burst).
-- **Circuit breaker** (per-tool): trips on repeated K8s/SDK infrastructure errors (not validation errors). Auto-recovers after `KUBEFLOW_MCP_CB_RECOVERY_TIMEOUT` (default 30s). Prevents cascading failures when the K8s API is degraded.
+- **Circuit breaker** (per-tool): trips on repeated K8s/SDK infrastructure errors (not validation errors), after `KUBEFLOW_MCP_CB_FAILURE_THRESHOLD` failures (default 5). Auto-recovers after `KUBEFLOW_MCP_CB_RECOVERY_TIMEOUT` (default 30s). Prevents cascading failures when the K8s API is degraded.
 - **Retry with backoff**: exponential backoff with jitter for transient failures (sync and async variants available).
 
 ### Hardening Checklist
