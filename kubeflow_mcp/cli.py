@@ -266,57 +266,5 @@ def status() -> None:
             click.echo(f"  {name}: not installed")
 
 
-@cli.command()
-@click.option(
-    "--backend",
-    "-b",
-    default="ollama",
-    type=click.Choice(["ollama"]),
-    help="Agent backend",
-)
-@click.option(
-    "--model",
-    "-m",
-    default="qwen3:8b",
-    help="Model name for the agent",
-)
-@click.option(
-    "--mode",
-    default="full",
-    type=click.Choice(["full", "progressive", "semantic", "static", "mcp"]),
-    help="Tool loading mode (static/mcp are legacy aliases for full)",
-)
-@click.option(
-    "--thinking/--no-thinking",
-    default=False,
-    help="Enable thinking output for supported models",
-)
-def agent(backend: str, model: str, mode: str, thinking: bool) -> None:
-    """Run an interactive AI agent."""
-    if backend == "ollama":
-        try:
-            from kubeflow_mcp.agents.ollama import main as ollama_main
-        except ImportError:
-            click.echo("Error: Agent dependencies not installed.", err=True)
-            click.echo("Install with: pip install ollama", err=True)
-            raise SystemExit(1) from None
-
-        import sys
-
-        sys.argv = [
-            "kubeflow-mcp-agent",
-            "--model",
-            model,
-            "--mode",
-            mode,
-        ]
-        if thinking:
-            sys.argv.append("--thinking")
-        ollama_main()
-    else:
-        click.echo(f"Backend '{backend}' not yet implemented.", err=True)
-        raise SystemExit(1)
-
-
 if __name__ == "__main__":
     cli()
