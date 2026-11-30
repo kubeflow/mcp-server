@@ -20,23 +20,37 @@ ask for permission without parsing the human-readable message.
 
 The paths covered here are the ones that previously returned a plain dict:
 rate limited and circuit open in the audit wrapper, and unknown tool, invalid
-arguments, circuit open and tool exception in ``execute_tool``.
+arguments, circuit open and tool exception in ``execute_tool``. The full-mode
+failures that reach the client without a structured body are covered at the end.
 """
 
+import ast
 import re
 import time
+from collections.abc import Iterator
+from typing import Any
 
 import pytest
+from fastmcp import Client, FastMCP
 
 from kubeflow_mcp.common.constants import (
     CALLER_ERROR_CODES,
     RETRIABLE_ERROR_CODES,
+    UNCLASSIFIED_ERROR_CODES,
     ErrorCode,
     is_retriable_error,
 )
 from kubeflow_mcp.core import dynamic_tools, server
 from kubeflow_mcp.core.dynamic_tools import get_mode_tools
-from kubeflow_mcp.core.resilience import CircuitState, RateLimiter, get_breaker
+from kubeflow_mcp.core.middleware import ToolErrorMiddleware
+from kubeflow_mcp.core.resilience import CircuitBreaker, CircuitState, RateLimiter, get_breaker
+
+ALL_ERROR_CODES = {
+    value
+    for name, value in vars(ErrorCode).items()
+    if not name.startswith("_") and isinstance(value, str)
+}
+CLASSIFIED_ERROR_CODES = RETRIABLE_ERROR_CODES | CALLER_ERROR_CODES | UNCLASSIFIED_ERROR_CODES
 
 
 def probe_tool(name: str) -> dict:
@@ -50,7 +64,7 @@ def failing_tool(name: str) -> dict:
 
 
 @pytest.fixture(autouse=True)
-def _registry():
+def _registry() -> Iterator[None]:
     dynamic_tools.init_dynamic_tools([probe_tool, failing_tool], {})
     yield
     dynamic_tools.TOOL_REGISTRY.clear()
@@ -58,7 +72,7 @@ def _registry():
     dynamic_tools._embedding_cache.reset()
 
 
-def _trip(breaker):
+def _trip(breaker: CircuitBreaker) -> None:
     """Force the breaker open and keep it there for the duration of the test."""
     breaker.state = CircuitState.OPEN
     breaker.failure_count = breaker.failure_threshold
@@ -66,16 +80,36 @@ def _trip(breaker):
     breaker.recovery_timeout = 3600.0
 
 
-def assert_error_contract(result, expected_code):
+def assert_error_contract(result: dict[str, Any], expected_code: str) -> None:
     assert isinstance(result, dict)
     assert result["success"] is False
     assert result["error_code"] == expected_code
     assert isinstance(result["error"], str) and result["error"]
     assert "traceback" not in result["error"]
-    assert expected_code in RETRIABLE_ERROR_CODES | CALLER_ERROR_CODES
+    assert expected_code in CLASSIFIED_ERROR_CODES
 
 
-def test_rate_limited_returns_the_contract(monkeypatch):
+def test_every_error_code_is_classified_exactly_once() -> None:
+    # A new code that lands in no set would leave clients unable to decide what
+    # to do with it, and one in two sets would give them contradictory advice.
+    sets = {
+        "RETRIABLE_ERROR_CODES": RETRIABLE_ERROR_CODES,
+        "CALLER_ERROR_CODES": CALLER_ERROR_CODES,
+        "UNCLASSIFIED_ERROR_CODES": UNCLASSIFIED_ERROR_CODES,
+    }
+    for code in sorted(ALL_ERROR_CODES):
+        homes = [name for name, codes in sets.items() if code in codes]
+        assert len(homes) == 1, f"{code} is in {homes or 'no set'}, expected exactly one"
+    assert CLASSIFIED_ERROR_CODES == ALL_ERROR_CODES, "a set holds a code ErrorCode does not define"
+
+
+def test_sdk_error_is_not_retriable() -> None:
+    # execute_tool returns SDK_ERROR for any exception, including bad input
+    # inside the tool, so telling the agent to resend unchanged can loop.
+    assert not is_retriable_error({"success": False, "error_code": ErrorCode.SDK_ERROR})
+
+
+def test_rate_limited_returns_the_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     limiter = RateLimiter(rate=1.0, capacity=1.0)
     limiter.acquire()
     monkeypatch.setattr(server, "_rate_limiter", limiter)
@@ -87,7 +121,7 @@ def test_rate_limited_returns_the_contract(monkeypatch):
     assert is_retriable_error(result)
 
 
-def test_circuit_open_returns_the_contract(monkeypatch):
+def test_circuit_open_returns_the_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "_rate_limiter", None)
     _trip(get_breaker("probe_tool"))
 
@@ -98,7 +132,7 @@ def test_circuit_open_returns_the_contract(monkeypatch):
     assert is_retriable_error(result)
 
 
-def test_unknown_tool_returns_the_contract():
+def test_unknown_tool_returns_the_contract() -> None:
     result = dynamic_tools.execute_tool("delete_runtime", {})
 
     assert_error_contract(result, ErrorCode.TOOL_NOT_FOUND)
@@ -106,7 +140,7 @@ def test_unknown_tool_returns_the_contract():
     assert not is_retriable_error(result)
 
 
-def test_invalid_arguments_return_the_contract():
+def test_invalid_arguments_return_the_contract() -> None:
     result = dynamic_tools.execute_tool("probe_tool", {"nmae": "typo"})
 
     assert_error_contract(result, ErrorCode.VALIDATION_ERROR)
@@ -114,7 +148,7 @@ def test_invalid_arguments_return_the_contract():
     assert not is_retriable_error(result)
 
 
-def test_execute_tool_circuit_open_returns_the_contract():
+def test_execute_tool_circuit_open_returns_the_contract() -> None:
     _trip(get_breaker("probe_tool"))
 
     result = dynamic_tools.execute_tool("probe_tool", {"name": "x"})
@@ -123,17 +157,18 @@ def test_execute_tool_circuit_open_returns_the_contract():
     assert result["tool"] == "probe_tool"
 
 
-def test_tool_exception_returns_the_contract():
+def test_tool_exception_returns_the_contract() -> None:
     result = dynamic_tools.execute_tool("failing_tool", {"name": "x"})
 
     assert_error_contract(result, ErrorCode.SDK_ERROR)
     assert result["tool"] == "failing_tool"
     assert result["details"]["exception"] == "RuntimeError"
     assert "traceback" not in result["details"]
-    assert is_retriable_error(result)
+    assert result["error_code"] in UNCLASSIFIED_ERROR_CODES
+    assert not is_retriable_error(result)
 
 
-def test_successful_call_is_untouched(monkeypatch):
+def test_successful_call_is_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "_rate_limiter", None)
 
     result = dynamic_tools.execute_tool("probe_tool", {"name": "x"})
@@ -144,20 +179,35 @@ def test_successful_call_is_untouched(monkeypatch):
 
 # A hint is only useful if the agent can act on it, and the two dynamic modes
 # register different meta-tools: list_tools and describe_tools exist only in
-# progressive, find_tools only in semantic. A hint naming a tool the agent
-# cannot call sends it somewhere that does not answer.
+# progressive, find_tools only in semantic. Naming a registered tool is not
+# enough either: find_tools requires a query, so a bare find_tools() fails. The
+# test below parses every call a hint suggests and runs it against that mode's
+# meta-tools, so a hint that cannot be followed as written fails here.
 
-_SUGGESTED_CALL = re.compile(r"\b(\w+)\(")
+_SUGGESTED_CALL = re.compile(r"\b\w+\([^()]*\)")
 
 
-def _tools_named_in(hint: str) -> set[str]:
-    return set(_SUGGESTED_CALL.findall(hint or ""))
+def _calls_suggested_by(hint: str) -> list[ast.Call]:
+    calls = []
+    for text in _SUGGESTED_CALL.findall(hint):
+        node = ast.parse(text, mode="eval").body
+        assert isinstance(node, ast.Call) and isinstance(node.func, ast.Name), text
+        calls.append(node)
+    return calls
+
+
+def _run_suggested_call(call: ast.Call, registered: dict[str, Any]) -> Any:
+    name = call.func.id  # type: ignore[attr-defined]
+    assert name in registered, f"hint suggests {name}, which is not registered in this mode"
+    args = [ast.literal_eval(arg) for arg in call.args]
+    kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords if kw.arg}
+    return registered[name](*args, **kwargs)
 
 
 @pytest.mark.parametrize("mode", ["progressive", "semantic"])
-def test_hints_only_name_tools_callable_in_that_mode(mode):
+def test_every_call_a_hint_suggests_succeeds_in_that_mode(mode: str) -> None:
     dynamic_tools.init_dynamic_tools([probe_tool, failing_tool], {}, mode=mode)
-    registered = {func.__name__ for func in get_mode_tools(mode)}
+    registered = {func.__name__: func for func in get_mode_tools(mode)}
 
     hints = [
         dynamic_tools.execute_tool("delete_runtime", {})["hint"],
@@ -166,11 +216,25 @@ def test_hints_only_name_tools_callable_in_that_mode(mode):
 
     for hint in hints:
         assert hint, "every caller-error path should suggest a recovery step"
-        unavailable = _tools_named_in(hint) - registered
-        assert not unavailable, f"{mode} mode hint names unregistered tools: {unavailable}"
+        for call in _calls_suggested_by(hint):
+            result = _run_suggested_call(call, registered)
+            assert isinstance(result, dict)
+            assert "error" not in result and "error_code" not in result, (
+                f"{mode} hint suggests {ast.unparse(call)}, which fails: {result}"
+            )
 
 
-def test_semantic_mode_does_not_send_the_agent_to_describe_tools():
+def test_semantic_unknown_tool_hint_lists_every_tool() -> None:
+    dynamic_tools.init_dynamic_tools([probe_tool, failing_tool], {}, mode="semantic")
+
+    hint = dynamic_tools.execute_tool("delete_runtime", {})["hint"]
+    (call,) = _calls_suggested_by(hint)
+    result = _run_suggested_call(call, {"find_tools": dynamic_tools.find_tools})
+
+    assert {tool["name"] for tool in result["tools"]} == {"probe_tool", "failing_tool"}
+
+
+def test_semantic_mode_does_not_send_the_agent_to_describe_tools() -> None:
     # Regression for the describe_tools suggestion: semantic mode registers
     # find_tools and execute_tool only, so describe_tools is not callable there.
     dynamic_tools.init_dynamic_tools([probe_tool], {}, mode="semantic")
@@ -181,9 +245,85 @@ def test_semantic_mode_does_not_send_the_agent_to_describe_tools():
     assert result["error_code"] == ErrorCode.VALIDATION_ERROR
 
 
-def test_progressive_mode_points_at_the_schema_for_the_failing_tool():
+def test_progressive_mode_points_at_the_schema_for_the_failing_tool() -> None:
     dynamic_tools.init_dynamic_tools([probe_tool], {}, mode="progressive")
 
     result = dynamic_tools.execute_tool("probe_tool", {"nmae": "typo"})
 
     assert "describe_tools(['probe_tool'])" in result["hint"]
+
+
+# Two full-mode failures reach the client without a structured body: FastMCP
+# rejecting arguments before the tool runs, and a tool raising instead of
+# returning a ToolError. They share isError with no structuredContent, so a
+# missing body alone does not mean invalid input. The design doc tells clients to
+# tell them apart by the text, so these tests pin both texts through a real MCP
+# client and check a ToolError still arrives as a structured body.
+
+
+def needs_name(name: str) -> dict[str, Any]:
+    """Tool with a required argument, for FastMCP schema validation."""
+    return {"success": True, "data": {"name": name}}
+
+
+def raising_tool(name: str) -> dict[str, Any]:
+    """Tool that raises instead of returning a ToolError."""
+    raise RuntimeError("cluster unreachable")
+
+
+def contract_tool(name: str) -> dict[str, Any]:
+    """Tool that reports its failure through the contract."""
+    return {"success": False, "error": "bad name", "error_code": ErrorCode.VALIDATION_ERROR}
+
+
+def _full_mode_server() -> FastMCP:
+    mcp = FastMCP("error-contract")
+    mcp.add_middleware(ToolErrorMiddleware())
+    for func in (needs_name, raising_tool, contract_tool):
+        mcp.tool(server._audit_wrap(func))
+    return mcp
+
+
+_SCHEMA_REJECTION = re.compile(r"^\d+ validation errors? for call\[(\w+)\]")
+
+
+async def test_unstructured_errors_are_distinguishable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    async with Client(_full_mode_server()) as client:
+        rejected = await client.call_tool("needs_name", {}, raise_on_error=False)
+        raised = await client.call_tool("raising_tool", {"name": "x"}, raise_on_error=False)
+        reported = await client.call_tool("contract_tool", {"name": "x"}, raise_on_error=False)
+
+    for result in (rejected, raised):
+        assert result.is_error is True
+        assert result.structured_content is None
+
+    rejected_text = rejected.content[0].text  # type: ignore[union-attr]
+    raised_text = raised.content[0].text  # type: ignore[union-attr]
+
+    match = _SCHEMA_REJECTION.match(rejected_text)
+    assert match and match.group(1) == "needs_name", rejected_text
+    assert "name" in rejected_text
+
+    assert not _SCHEMA_REJECTION.match(raised_text), raised_text
+    assert raised_text.startswith("Error calling tool 'raising_tool'"), raised_text
+
+    assert reported.is_error is True
+    assert reported.structured_content is not None
+    assert reported.structured_content["error_code"] == ErrorCode.VALIDATION_ERROR
+
+
+async def test_tool_exception_in_full_mode_reaches_the_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The unstructured exception is a server failure, not a caller error: the
+    # audit wrapper must count it against the breaker before FastMCP reports it.
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    breaker = get_breaker("raising_tool")
+    before = breaker.failure_count
+
+    async with Client(_full_mode_server()) as client:
+        await client.call_tool("raising_tool", {"name": "x"}, raise_on_error=False)
+
+    assert breaker.failure_count == before + 1

@@ -53,27 +53,33 @@ logger = logging.getLogger(__name__)
 TOOL_REGISTRY: dict[str, dict[str, Any]] = {}
 TOOL_HIERARCHY: dict[str, list[str]] = {}
 
-# The mode the server registered meta-tools for, recorded by init_dynamic_tools().
-# Recovery hints must name a tool the agent can actually call, and the two modes
-# expose different meta-tools: describe_tools and list_tools exist only in
-# progressive, find_tools only in semantic.
+# The mode the server registered meta-tools for, recorded by init_dynamic_tools()
+# alongside the registry it describes. Recovery hints must name a tool the agent can
+# actually call, and the two modes expose different meta-tools: describe_tools and
+# list_tools exist only in progressive, find_tools only in semantic. This is the
+# only mode state; the hint builders below take the mode as an argument, so moving
+# the registry onto each server (#348) moves this value with it.
 _active_mode: str = "progressive"
 
 
-def _unknown_tool_hint() -> str:
-    """Point the agent at the discovery tool registered in the active mode."""
-    discovery = "find_tools()" if _active_mode == "semantic" else "list_tools()"
+def _unknown_tool_hint(mode: str) -> str:
+    """Point the agent at the discovery call that works in ``mode``.
+
+    find_tools requires a query, so the semantic hint passes the list-all query
+    that find_tools already recognises rather than a bare call that would fail.
+    """
+    discovery = 'find_tools(query="all")' if mode == "semantic" else "list_tools()"
     return f"Call {discovery} to see the tools this server exposes."
 
 
-def _bad_arguments_hint(tool_name: str) -> str:
-    """Suggest a recovery step that is callable in the active mode.
+def _bad_arguments_hint(tool_name: str, mode: str) -> str:
+    """Suggest a recovery step that is callable in ``mode``.
 
     Semantic mode registers no tool that returns a parameter schema, so the hint
     points at the field named in the message rather than at describe_tools, which
     is not registered there.
     """
-    if _active_mode == "semantic":
+    if mode == "semantic":
         return "The message names the invalid field. Correct it and retry."
     return (
         f"Call describe_tools(['{tool_name}']) for the parameter schema, "
@@ -272,7 +278,7 @@ def execute_tool(tool_name: str, arguments: dict[str, Any] | None = None) -> dic
             error=f"Tool '{tool_name}' not found",
             error_code=ErrorCode.TOOL_NOT_FOUND,
             details={"available": list(TOOL_REGISTRY.keys())},
-            hint=_unknown_tool_hint(),
+            hint=_unknown_tool_hint(_active_mode),
             tool=tool_name,
         ).model_dump()
 
@@ -286,7 +292,7 @@ def execute_tool(tool_name: str, arguments: dict[str, Any] | None = None) -> dic
         return ToolError(
             error=f"Invalid arguments for '{tool_name}': {_format_validation_error(e)}",
             error_code=ErrorCode.VALIDATION_ERROR,
-            hint=_bad_arguments_hint(tool_name),
+            hint=_bad_arguments_hint(tool_name, _active_mode),
             tool=tool_name,
         ).model_dump()
     # Pass every field, defaults included, as full mode does: a parameter whose default is

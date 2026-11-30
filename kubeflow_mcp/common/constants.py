@@ -59,7 +59,6 @@ RETRIABLE_ERROR_CODES = frozenset(
         ErrorCode.CIRCUIT_OPEN,
         ErrorCode.TIMEOUT,
         ErrorCode.KUBERNETES_ERROR,
-        ErrorCode.SDK_ERROR,
     }
 )
 
@@ -72,6 +71,17 @@ CALLER_ERROR_CODES = frozenset(
         ErrorCode.TOOL_NOT_FOUND,
         ErrorCode.PERMISSION_DENIED,
         ErrorCode.QUOTA_EXCEEDED,
+    }
+)
+
+#: Codes that cover both transient failures and bad input, so the code alone cannot
+#: say whether a retry will help. SDK_ERROR is what execute_tool returns for any
+#: exception a tool raises, including a ValueError from bad input inside the tool.
+#: Agents should read ``error`` and ``details`` before deciding, and must not retry
+#: unchanged in a loop.
+UNCLASSIFIED_ERROR_CODES = frozenset(
+    {
+        ErrorCode.SDK_ERROR,
     }
 )
 

@@ -16,13 +16,13 @@ tool's behalf. Those are the paths listed under
 [Where the contract is produced](#where-the-contract-is-produced), and each one
 is a `ToolError` dump.
 
-It does not cover failures raised by the MCP framework before a tool is reached.
-In full mode FastMCP validates arguments against the tool schema and rejects a
-bad call itself, so the server never runs and has nothing to report. Those
-errors have a different shape, described in
-[Framework validation errors](#framework-validation-errors) below. The dynamic
-modes do not have this split: `execute_tool` performs the same pydantic
-validation in-process (#484) and returns `VALIDATION_ERROR` through the contract.
+It does not cover two full-mode failures that reach the client without a
+structured body: arguments rejected by FastMCP schema validation before the tool
+runs, and an exception a tool raises instead of returning a `ToolError`. Both
+are described in [Errors without a structured body](#errors-without-a-structured-body)
+below. The dynamic modes do not have this split: `execute_tool` performs the same
+pydantic validation in-process (#484) and catches tool exceptions, so both come
+back through the contract as `VALIDATION_ERROR` and `SDK_ERROR`.
 
 ## The shape
 
@@ -53,13 +53,20 @@ protocol-level flag still sees the failure. The fields above matter to clients
 that read the structured body.
 
 Stack traces never appear in `error`. `details["traceback"]` is populated only
-when the `kubeflow_mcp` logger is at DEBUG.
+when the `kubeflow_mcp` logger is at DEBUG. The server log is separate from the
+response: `execute_tool` logs a tool exception at WARNING with `exc_info`, as
+[CONVENTIONS.md](../CONVENTIONS.md) asks for every tool boundary, so operators get
+the traceback and clients do not.
 
-## Framework validation errors
+## Errors without a structured body
 
-In full mode every tool is registered with FastMCP, which validates arguments
-against the tool's schema before dispatch. A call that fails that check never
-reaches the tool or the audit wrapper, so no `ToolError` is produced. Calling
+In full mode two different failures reach the client with the same protocol
+shape: `isError: true`, no `structuredContent`, and a single text item. A
+missing structured body alone therefore does not mean the input was invalid.
+
+**Schema validation.** Every full-mode tool is registered with FastMCP, which
+validates arguments against the tool's schema before dispatch. A call that fails
+that check never reaches the tool or the audit wrapper. Calling
 `get_training_job` without its required `name` returns:
 
 ```
@@ -70,23 +77,41 @@ content:            "1 validation error for call[get_training_job]
                        Missing required argument [type=missing_argument, ...]"
 ```
 
-There is no `success` field, no `error_code`, and no `hint`, because this is the
-MCP framework reporting a malformed call rather than the server reporting a
-failed one.
+**Unhandled tool exception.** A tool that raises instead of returning a
+`ToolError` is a server-side failure. The audit wrapper records it, counts it
+against the breaker and re-raises, and FastMCP turns it into:
 
-**How a client should handle it.** Treat a result with `isError: true` and no
-structured body as a caller error, equivalent to `VALIDATION_ERROR`: the request
-was malformed, retrying it unchanged will fail the same way, and the text
-content names the offending field. A client that switches on `error_code` needs
-a branch for a missing structured body, and that branch should correct the
-request rather than retry it.
+```
+isError:            true
+structuredContent:  absent
+content:            "Error calling tool 'get_training_job': <exception message>"
+```
+
+**How a client should handle it.** The text is the only thing that separates the
+two, so a client that sees `isError: true` with no structured body has to look at
+it:
+
+- Text starting with `N validation error(s) for call[<tool>]` is a schema
+  rejection. Treat it as a caller error, equivalent to `VALIDATION_ERROR`:
+  retrying unchanged fails the same way, and the text names the offending field.
+- Anything else, including `Error calling tool '<tool>': ...`, is a server
+  failure, not a caller error. Do not tell the agent to correct a request that
+  may be valid. Treat it like `SDK_ERROR`: read the message, retry at most once
+  after a back-off if it looks transient, and report it to the user if it fails
+  again.
+
+Both texts come from FastMCP, not from this server, so they are matched by
+prefix only and the pinned FastMCP version is what keeps them stable.
+`error_contract_test.py` calls both cases through an MCP client and fails if
+either shape changes.
 
 In short:
 
-| Where it failed | `isError` | Structured body | `error_code` |
-|---|---|---|---|
-| FastMCP schema validation, full mode | `true` | absent | none |
-| Tool, audit wrapper, or `execute_tool` | `true` | `ToolError` dump | one of `ErrorCode` |
+| Where it failed | `isError` | Structured body | `error_code` | Treat as |
+|---|---|---|---|---|
+| FastMCP schema validation, full mode | `true` | absent | none | caller error |
+| Tool raised, full mode | `true` | absent | none | server failure, like `SDK_ERROR` |
+| Tool, audit wrapper, or `execute_tool` | `true` | `ToolError` dump | one of `ErrorCode` | per the table below |
 
 ## The codes
 
@@ -98,14 +123,19 @@ In short:
 | `PERMISSION_DENIED` | The persona or RBAC forbids the call | Ask the user for permission or a different persona |
 | `QUOTA_EXCEEDED` | A cluster quota blocks the request | Reduce the request, or ask the user |
 | `KUBERNETES_ERROR` | The Kubernetes API failed | Back off and retry |
-| `SDK_ERROR` | The Kubeflow SDK or the wrapped tool raised | Back off and retry |
+| `SDK_ERROR` | The Kubeflow SDK or the wrapped tool raised | Read `error` and `details` first: it can be transient or bad input. Never retry unchanged in a loop |
 | `TIMEOUT` | The operation did not finish in time | Back off and retry |
 | `RATE_LIMITED` | The server's own rate limiter rejected the call | Back off and retry |
 | `CIRCUIT_OPEN` | The breaker is open for this tool | Back off; it closes after the recovery timeout |
 
-Two frozensets make that table executable: `RETRIABLE_ERROR_CODES` for the
-rows where retrying unchanged can succeed, and `CALLER_ERROR_CODES` for the
-rows where it cannot. `is_retriable_error(result)` is the one-call form.
+Three frozensets make that table executable: `RETRIABLE_ERROR_CODES` for the
+rows where retrying unchanged can succeed, `CALLER_ERROR_CODES` for the rows
+where it cannot, and `UNCLASSIFIED_ERROR_CODES` for codes that cover both.
+`SDK_ERROR` is in the last one because `execute_tool` returns it for any
+exception a tool raises, including a `ValueError` from bad input inside the
+tool, and calling that retriable would send agents into retry loops.
+`is_retriable_error(result)` is the one-call form and returns `False` for
+unclassified codes. A test asserts that every `ErrorCode` is in exactly one set.
 
 The split is deliberately not the same as the breaker's notion of failure.
 `is_infrastructure_error()` decides what trips the circuit and covers only
@@ -131,13 +161,23 @@ produce it on the tool's behalf:
 
 `kubeflow_mcp/core/error_contract_test.py` asserts the shape on each of these.
 
+`describe_tools` is a partial exception by design. When some of the requested
+names are unknown, the call itself succeeds and each unknown name gets an entry
+`{"name": ..., "error": "Tool not found", "error_code": "TOOL_NOT_FOUND"}` in the
+result list. Those entries carry `error_code` but not `success`, because they
+are items of a successful response rather than a failed response. Do not add
+`success: false` to them: a client reading the top level would then see a
+failure where there is none.
+
 ### Hints name a tool the agent can call
 
 The two dynamic modes register different meta-tools: `list_tools` and
 `describe_tools` only in progressive, `find_tools` only in semantic. A hint is
 useless if it names a tool the agent cannot call, so hints are built from the
-mode recorded by `init_dynamic_tools()` and a test asserts that every tool named
-in a hint is registered in that mode.
+mode recorded by `init_dynamic_tools()`, and a test runs every call a hint
+suggests against that mode's meta-tools and asserts it succeeds. Naming a
+registered tool is not enough: `find_tools` requires a query, so the semantic
+hint is `find_tools(query="all")`, not `find_tools()`.
 
 Semantic mode registers nothing that returns a parameter schema, so its
 bad-argument hint points at the field named in the message instead of at
@@ -146,7 +186,8 @@ bad-argument hint points at the field named in the message instead of at
 ## Adding a code
 
 New codes are additive. A client that does not know a code must still be able
-to act, so put it in `RETRIABLE_ERROR_CODES` or `CALLER_ERROR_CODES`, add a row
-above, and extend the contract test. Removing or renaming a code breaks every
+to act, so put it in exactly one of `RETRIABLE_ERROR_CODES`,
+`CALLER_ERROR_CODES` or `UNCLASSIFIED_ERROR_CODES` and add a row above. The
+contract test fails until the new code is classified. Removing or renaming a code breaks every
 agent that branches on it and needs maintainer approval, the same as a tool
 rename.
