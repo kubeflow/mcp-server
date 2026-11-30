@@ -16,6 +16,7 @@
 
 import ast
 import json
+import linecache
 import logging
 import os
 import posixpath
@@ -210,6 +211,17 @@ def _get_script_dir() -> str:
     return _TRAINING_SCRIPT_DIR
 
 
+def _cleanup_train_script(script_path: str | None) -> None:
+    """Remove a generated training script and its cached source, if present."""
+    if script_path is None:
+        return
+    linecache.cache.pop(script_path, None)
+    try:
+        os.unlink(script_path)
+    except OSError:
+        pass
+
+
 def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Callable:
     """Convert a script string into a function whose source is inspectable.
 
@@ -244,10 +256,14 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
     with open(script_path, "w") as f:
         f.write(wrapped)
 
-    code = compile(wrapped, script_path, "exec")
-    ns: dict[str, Any] = {}
-    exec(code, ns)  # noqa: S102
-    return ns[func_name]
+    try:
+        code = compile(wrapped, script_path, "exec")
+        ns: dict[str, Any] = {}
+        exec(code, ns)  # noqa: S102
+        return ns[func_name]
+    except Exception:
+        _cleanup_train_script(script_path)
+        raise
 
 
 def _uncalled_train_call(script: str, func_args: dict[str, Any] | None = None) -> list[str]:
@@ -1494,6 +1510,7 @@ def run_custom_training(
     Adds a temporary writable /workspace when neither the caller nor runtime mounts it,
     even when volumes are omitted. Any needed runtime lookup must succeed before proceeding.
     """
+    script_path: str | None = None
     try:
         if not _SDK_AVAILABLE:
             return ToolError(
@@ -1593,6 +1610,7 @@ def run_custom_training(
             )
 
         train_func = _make_train_func(script, func_args=func_args)
+        script_path = train_func.__code__.co_filename
 
         trainer = CustomTrainer(
             func=train_func,
@@ -1651,6 +1669,8 @@ def run_custom_training(
                 hint="Verify the namespace and referenced resources exist; use list_runtimes to check the runtime.",
             ).model_dump()
         return _sdk_error(e, hint="Read trainer://guides/troubleshooting")
+    finally:
+        _cleanup_train_script(script_path)
 
 
 def run_container_training(
