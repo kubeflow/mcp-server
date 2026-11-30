@@ -111,8 +111,9 @@ CLIENT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "Preview first (confirmed=False), then set confirmed=True."
     ),
     "delete_experiment": (
-        "[DESTRUCTIVE] Delete an experiment (its runs are kept). Preview first "
-        "(confirmed=False), then set confirmed=True."
+        "[DESTRUCTIVE] Delete an experiment only when it has no retained runs or recurring runs. "
+        "KFP keeps those resources without the experiment, so MCP cannot verify their namespace. "
+        "Preview first (confirmed=False), then set confirmed=True."
     ),
     "create_pipeline": (
         "Register a pipeline from KFP v2 Python code (@dsl.component functions and one "

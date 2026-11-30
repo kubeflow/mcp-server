@@ -160,6 +160,10 @@ def kfp_client(monkeypatch):
     exp_api.experiment_service_get_experiment.return_value = SimpleNamespace(
         experiment_id="e-1", namespace="team-a"
     )
+    client._backend.run_api.run_service_list_runs.return_value = make_page("runs", [], total=0)
+    client._backend.run_api.api_client.call_api.return_value = make_page(
+        "recurring_runs", [], total=0
+    )
 
     # Keep kfp_client mock for backward compatibility; experiment mock there is unused
     # now that check_run_namespace prefers _backend.experiment_api.

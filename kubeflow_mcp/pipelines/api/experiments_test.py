@@ -165,14 +165,147 @@ class TestCreateExperiment:
 
 
 class TestDeleteExperiment:
+    @pytest.fixture(autouse=True)
+    def _default_experiment(self, kfp_client):
+        kfp_client.get_experiment.return_value = make_experiment()
+
     def test_preview_does_not_delete_and_says_runs_are_kept(self, kfp_client):
         kfp_client.get_experiment.return_value = make_experiment()
 
         result = delete_experiment("churn")
 
         assert result["status"] == "preview"
-        assert "not its runs" in result["message"]
+        assert "does not cascade-delete runs" in result["message"]
         assert result["config"]["experiment"]["experiment_id"] == "e-1"
+        kfp_client.delete_experiment.assert_not_called()
+
+    def test_preview_checks_runs_and_recurring_runs_with_bounded_requests(self, kfp_client):
+        from kubeflow_mcp.common.utils import K8S_TIMEOUT
+
+        result = delete_experiment("churn")
+
+        assert result["status"] == "preview"
+        kfp_client._backend.run_api.run_service_list_runs.assert_called_once_with(
+            namespace="team-a",
+            experiment_id="e-1",
+            page_token="",
+            page_size=1,
+            _request_timeout=K8S_TIMEOUT,
+        )
+        recurring_call = kfp_client._backend.run_api.api_client.call_api.call_args
+        assert recurring_call.args[:2] == ("/apis/v2beta1/recurringruns", "GET")
+        assert dict(recurring_call.args[3]) == {
+            "page_token": "",
+            "page_size": 1,
+            "namespace": "team-a",
+            "experiment_id": "e-1",
+        }
+        assert recurring_call.kwargs["_request_timeout"] == K8S_TIMEOUT
+        assert recurring_call.kwargs["auth_settings"] == ["Bearer"]
+        kfp_client.delete_experiment.assert_not_called()
+
+    @pytest.mark.parametrize("confirmed", [False, True])
+    @pytest.mark.parametrize("dependency", ["runs", "recurring_runs"])
+    def test_refuses_deletion_when_dependencies_exist(self, kfp_client, confirmed, dependency):
+        if dependency == "runs":
+            kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+                "runs", [object()], total=1
+            )
+            expected_detail = "pipeline runs"
+        else:
+            kfp_client._backend.run_api.api_client.call_api.return_value = make_page(
+                "recurring_runs", [object()], total=1
+            )
+            expected_detail = "recurring runs"
+
+        result = delete_experiment("churn", confirmed=confirmed)
+
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert expected_detail in result["error"]
+        assert result["details"]["retained_resources"] == [expected_detail]
+        kfp_client.delete_experiment.assert_not_called()
+
+    @pytest.mark.parametrize("dependency", ["runs", "recurring_runs"])
+    def test_refuses_deletion_when_dependency_page_has_more(self, kfp_client, dependency):
+        if dependency == "runs":
+            kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+                "runs", [], token="next-page", total=1
+            )
+        else:
+            kfp_client._backend.run_api.api_client.call_api.return_value = make_page(
+                "recurring_runs", [], token="next-page", total=1
+            )
+
+        result = delete_experiment("churn", confirmed=True)
+
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert result["details"]["retained_resources"]
+        kfp_client.delete_experiment.assert_not_called()
+
+    @pytest.mark.parametrize("dependency", ["runs", "recurring_runs"])
+    def test_dependency_lookup_failure_does_not_delete(self, kfp_client, dependency):
+        if dependency == "runs":
+            kfp_client._backend.run_api.run_service_list_runs.side_effect = ApiException(
+                500, "Internal Server Error"
+            )
+        else:
+            kfp_client._backend.run_api.api_client.call_api.side_effect = ApiException(
+                500, "Internal Server Error"
+            )
+
+        result = delete_experiment("churn", confirmed=True)
+
+        assert result["error_code"] == "SDK_ERROR"
+        assert "check dependencies" in result["error"]
+        kfp_client.delete_experiment.assert_not_called()
+
+    def test_confirm_rechecks_dependencies_after_preview(self, kfp_client):
+        from kubeflow_mcp.common.utils import K8S_TIMEOUT
+
+        kfp_client._backend.run_api.run_service_list_runs.side_effect = [
+            make_page("runs", [], total=0),
+            make_page("runs", [object()], total=1),
+        ]
+
+        preview = delete_experiment("churn")
+        confirmed = delete_experiment("churn", confirmed=True)
+
+        assert preview["status"] == "preview"
+        assert confirmed["error_code"] == "VALIDATION_ERROR"
+        kfp_client._backend.run_api.run_service_list_runs.assert_called_with(
+            namespace="team-a",
+            experiment_id="e-1",
+            page_token="",
+            page_size=1,
+            _request_timeout=K8S_TIMEOUT,
+        )
+        kfp_client.delete_experiment.assert_not_called()
+
+    @pytest.mark.parametrize("dependency", ["runs", "recurring_runs"])
+    def test_malformed_dependency_response_fails_closed(self, kfp_client, dependency):
+        malformed_page = make_page(
+            "runs" if dependency == "runs" else "recurring_runs",
+            None,
+            total=0,
+        )
+        if dependency == "runs":
+            kfp_client._backend.run_api.run_service_list_runs.return_value = malformed_page
+        else:
+            kfp_client._backend.run_api.api_client.call_api.return_value = malformed_page
+
+        result = delete_experiment("churn", confirmed=True)
+
+        assert result["error_code"] == "SDK_ERROR"
+        assert "dependency response" in result["error"]
+        kfp_client.delete_experiment.assert_not_called()
+
+    def test_missing_experiment_id_fails_closed_before_dependency_checks(self, kfp_client):
+        kfp_client.get_experiment.return_value = make_experiment(experiment_id=None)
+
+        result = delete_experiment("churn", confirmed=True)
+
+        assert result["error_code"] == "PERMISSION_DENIED"
+        kfp_client._backend.run_api.run_service_list_runs.assert_not_called()
         kfp_client.delete_experiment.assert_not_called()
 
     def test_confirm_deletes(self, kfp_client):

@@ -161,6 +161,19 @@ def _get_run_api(client: Any) -> Any | None:
     return None
 
 
+def _get_recurring_run_api(client: Any) -> Any | None:
+    """Build the recurring-run service on the backend's authenticated API client."""
+    run_api = _get_run_api(client)
+    api_client = getattr(run_api, "api_client", None)
+    if api_client is None:
+        return None
+    try:
+        from kfp_server_api import RecurringRunServiceApi
+    except ImportError:
+        return None
+    return RecurringRunServiceApi(api_client)
+
+
 def check_run_namespace(client: Any, run: Any, namespace: str) -> ToolError | None:
     """Verify that a run belongs to the expected namespace via its experiment.
 
