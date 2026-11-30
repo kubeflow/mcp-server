@@ -16,7 +16,9 @@
 
 import pytest
 
+from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.pipelines import TOOLS
+from kubeflow_mcp.pipelines.api._common import _get_experiment_api, check_run_namespace
 from kubeflow_mcp.pipelines.conftest import (
     PIPELINE_CODE,
     RUN_ID,
@@ -193,3 +195,70 @@ def test_empty_experiment_ns_without_allowlist_succeeds(kfp_client, tool):
     assert result.get("error_code") != "PERMISSION_DENIED" or "not in namespace" not in result.get(
         "error", ""
     )
+
+
+@pytest.mark.parametrize("backend", [None, object()])
+def test_get_experiment_api_falls_back_to_legacy_client(backend):
+    from types import SimpleNamespace
+
+    legacy_client = object()
+    client = SimpleNamespace(kfp_client=legacy_client)
+    if backend is not None:
+        client._backend = backend
+
+    assert _get_experiment_api(client) is legacy_client
+
+
+@pytest.mark.parametrize(
+    ("experiment_namespace", "expected_error"),
+    [("team-a", None), ("team-b", ErrorCode.PERMISSION_DENIED)],
+)
+def test_check_run_namespace_supports_legacy_dict_responses(experiment_namespace, expected_error):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    legacy_api = SimpleNamespace(
+        get_experiment=Mock(return_value={"namespace": experiment_namespace})
+    )
+    client = SimpleNamespace(kfp_client=legacy_api)
+    run = {"run_id": "run-1", "experiment_id": "exp-1"}
+
+    result = check_run_namespace(client, run, "team-a")
+
+    legacy_api.get_experiment.assert_called_once_with(experiment_id="exp-1")
+    if expected_error is None:
+        assert result is None
+    else:
+        assert result is not None
+        assert result.error_code == expected_error
+
+
+def test_check_run_namespace_legacy_lookup_failure_fails_closed():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    legacy_api = SimpleNamespace(get_experiment=Mock(side_effect=RuntimeError("lookup failed")))
+    client = SimpleNamespace(kfp_client=legacy_api)
+
+    result = check_run_namespace(client, {"run_id": "run-1", "experiment_id": "exp-1"}, "team-a")
+
+    assert result is not None
+    assert result.error_code == ErrorCode.PERMISSION_DENIED
+    assert "experiment lookup failed" in result.error
+
+
+def test_check_run_namespace_missing_legacy_namespace_fails_closed(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(
+        "kubeflow_mcp.pipelines.api._common.get_allowed_namespaces", lambda: ["team-a"]
+    )
+    legacy_api = SimpleNamespace(get_experiment=Mock(return_value={"experiment_id": "exp-1"}))
+    client = SimpleNamespace(kfp_client=legacy_api)
+
+    result = check_run_namespace(client, {"run_id": "run-1", "experiment_id": "exp-1"}, "team-a")
+
+    assert result is not None
+    assert result.error_code == ErrorCode.PERMISSION_DENIED
+    assert "no experiment namespace" in result.error
