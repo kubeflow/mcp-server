@@ -157,7 +157,19 @@ class FakeKfp:
     @property
     def writes(self) -> list[str]:
         """Every call that is not a get or list, so an unlisted write method counts too."""
-        return [name for name in self.calls if not _is_kfp_read(name.rsplit(".", 1)[-1])]
+        writes = []
+        for name, args, kwargs in self.client.mock_calls:
+            method = name.rsplit(".", 1)[-1]
+            if method == "call_api":
+                request_method = args[1] if len(args) > 1 else kwargs.get("method")
+                if request_method in WRITE_METHODS:
+                    writes.append(name)
+            elif ".api_client." in name:
+                # API client serialization and header helpers are not requests.
+                continue
+            elif not _is_kfp_read(method):
+                writes.append(name)
+        return writes
 
 
 def _get_experiment(name: str, *args: Any, **kwargs: Any) -> SimpleNamespace:
@@ -168,7 +180,11 @@ def _get_experiment(name: str, *args: Any, **kwargs: Any) -> SimpleNamespace:
 
 
 def _is_kfp_read(method: str) -> bool:
-    return method.startswith(("get_", "list_")) or "_service_get_" in method
+    return (
+        method.startswith(("get_", "list_"))
+        or "_service_get_" in method
+        or "_service_list_" in method
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -190,6 +206,12 @@ def kfp():
         error=None,
     )
     client.get_experiment.side_effect = _get_experiment
+    client._backend.run_api.run_service_list_runs.return_value = SimpleNamespace(
+        runs=[], total_size=0, next_page_token=""
+    )
+    client._backend.run_api.api_client.call_api.return_value = SimpleNamespace(
+        recurring_runs=[], total_size=0, next_page_token=""
+    )
     # stop and retry check the run's experiment namespace before they preview.
     experiments = client._backend.experiment_api
     experiments.experiment_service_get_experiment.return_value = SimpleNamespace(
