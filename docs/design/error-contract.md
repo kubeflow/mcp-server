@@ -52,11 +52,14 @@ The MCP result is also marked `isError: true`, so a client that only reads the
 protocol-level flag still sees the failure. The fields above matter to clients
 that read the structured body.
 
-Stack traces never appear in `error`. `details["traceback"]` is populated only
-when the `kubeflow_mcp` logger is at DEBUG. The server log is separate from the
-response: `execute_tool` logs a tool exception at WARNING with `exc_info`, as
-[CONVENTIONS.md](../CONVENTIONS.md) asks for every tool boundary, so operators get
-the traceback and clients do not.
+Stack traces never appear in `error`. At the default INFO level they do not
+appear in the response at all. When the `kubeflow_mcp` logger is at DEBUG,
+`exception_details()` adds `details["traceback"]`, and clients do receive it: this
+applies to `execute_tool` the same as to every other tool boundary that returns
+`details=exception_details(e)`, so do not run a server reachable by untrusted
+clients at DEBUG. Separately, `execute_tool` logs a tool exception at WARNING with
+`exc_info`, as [CONVENTIONS.md](../CONVENTIONS.md) asks for every tool boundary, so
+the server log has the traceback at any level.
 
 ## Errors without a structured body
 
