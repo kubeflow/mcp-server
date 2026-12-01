@@ -732,7 +732,10 @@ def pre_flight(
 
         - ``compatibility`` — from ``check_compatibility()``
         - ``cluster`` — from ``get_cluster_resources()``
-        - ``estimate`` — from ``estimate_resources()`` (only when *model* given)
+        - ``estimate`` — from ``estimate_resources()`` (only when *model* given).
+          If the Hugging Face lookup fails, this holds the error and the other
+          checks still run. An invalid model ID or argument fails the whole call
+          with ``VALIDATION_ERROR``.
         - ``runtimes`` — from ``list_runtimes()``
         - ``next_steps`` — context-aware recommendations for the agent
 
@@ -781,7 +784,12 @@ def pre_flight(
             batch_size=batch_size,
             quantization=quantization,
         )
-        if estimate.get("error_code"):
+        # A bad model ID or argument still fails the call so the agent fixes it.
+        # SDK_ERROR means Hugging Face gave no size for the model (no network, rate
+        # limit, no parameter count in its metadata), which says nothing about the
+        # cluster. Keep it in the report: failing the whole check would also count
+        # against pre_flight's circuit breaker and block it for every caller.
+        if estimate.get("error_code") not in (None, ErrorCode.SDK_ERROR):
             return estimate
         estimate_data = estimate.get("data", estimate)
         result["estimate"] = estimate_data
