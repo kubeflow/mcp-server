@@ -15,6 +15,7 @@
 """Monitoring tools for training job logs and events."""
 
 import codecs
+import json
 import logging
 import re
 from collections import deque
@@ -23,6 +24,7 @@ from typing import Any
 
 from kubeflow.trainer.constants import constants as trainer_constants
 from kubeflow.trainer.types.types import Step
+from kubernetes.client.exceptions import ApiException
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.failures import extract_failure_hint
@@ -124,6 +126,22 @@ def _get_log_step(client: Any, name: str, step: str) -> Step | None:
     return pending_step
 
 
+def _previous_container_missing(error: ApiException, container: str, pod_name: str) -> bool:
+    """Recognize the kubelet's missing-previous-container error for this Pod."""
+    if error.status != 400 or not error.body:
+        return False
+
+    expected = f'previous terminated container "{container}" in pod "{pod_name}" not found'
+    body = error.body.decode(errors="replace") if isinstance(error.body, bytes) else error.body
+    if body.strip() == expected:
+        return True
+    try:
+        status = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(status, dict) and status.get("message") == expected
+
+
 def _collect_log_lines(
     client: Any,
     name: str,
@@ -189,10 +207,10 @@ def _collect_log_lines(
                     tail_lines=MAX_LOG_LINES,
                 )
                 return raw.splitlines() if raw else [], True, False, None
-            except Exception as e:
-                logger.debug(
-                    "Failed to read previous pod logs for pod %s/%s: %s", eff_ns, pod_name, e
-                )
+            except ApiException as e:
+                if _previous_container_missing(e, container, pod_name):
+                    return [], True, False, None
+                raise
         else:
             # The Pod list explains an empty result when SDK discovery has no usable Pod.
             pods = v1.list_namespaced_pod(
@@ -221,11 +239,12 @@ def _collect_log_lines(
             "No logs were retrieved and pod log availability could not be verified. "
             "Check namespace permissions and get_training_events before inferring a cause."
         )
-        logger.debug(
-            "Previous-log fallback failed for job %s (namespace=%s): %s",
+        # Server logs can be read through MCP. Exception text can contain sensitive HTTP details.
+        logger.warning(
+            "Previous-log fallback failed for job %s (namespace=%s, error=%s)",
             name,
             namespace,
-            e,
+            type(e).__name__,
         )
     return [], True, False, availability_hint
 

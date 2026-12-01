@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from datetime import datetime, timezone
 from io import BytesIO
 from types import SimpleNamespace
@@ -598,24 +600,85 @@ class TestGetTrainingLogs:
             tail_lines=MAX_LOG_LINES,
         )
 
-    @patch(PATCH_VALIDATE_NAME, return_value=None)
-    @patch(PATCH_CORE_V1)
-    @patch(PATCH_EFF_NS, return_value="default")
-    @patch(PATCH_NS_CHECK, return_value=None)
-    @patch(PATCH_CLIENT)
-    def test_fallback_pod_log_read_error_is_swallowed(
-        self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, _validate
-    ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
-        pod = _trainjob_pod("crash-job", "node", index=0)
-        mock_v1 = MagicMock()
-        mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
-        mock_client_fn.return_value.get_job.return_value = _job_for_pods([pod])
-        mock_v1.read_namespaced_pod_log.side_effect = RuntimeError("container not found")
-        mock_v1_fn.return_value = mock_v1
-        result = get_training_logs("crash-job", step="node-0")
+    @pytest.mark.parametrize("cursor", [False, True])
+    @pytest.mark.parametrize(
+        ("status", "message", "expected_missing"),
+        [
+            (400, "missing-json", True),
+            (400, "missing-plain", True),
+            (400, "ambiguous", False),
+            (403, "missing-json", False),
+            (404, "pod gone", False),
+            (500, "upstream error", False),
+            (None, "transport error", False),
+        ],
+    )
+    def test_previous_log_errors_distinguish_missing_container(
+        self,
+        cursor: bool,
+        status: int | None,
+        message: str,
+        expected_missing: bool,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        pod = _trainjob_pod("crash-job", "node", index=0, name="selected-pod")
+        api = MagicMock()
+        client = _make_mock_client(get_job_logs=[], get_job=_job_for_pods([pod]))
+        private_detail = "private-response-marker"
+        missing = 'previous terminated container "node" in pod "selected-pod" not found'
+        if message == "missing-plain":
+            body = missing + "\n"
+        else:
+            detail = {
+                "missing-json": missing,
+                "ambiguous": f"proxy failed while checking: {missing}",
+            }.get(message, message)
+            body = json.dumps({"kind": "Status", "message": detail, "detail": private_detail})
+        if status is None:
+            error = OSError(f"read timed out: {private_detail}")
+        else:
+            error = ApiException(
+                http_resp=SimpleNamespace(
+                    status=status,
+                    reason="Bad Request" if status == 400 else private_detail,
+                    data=body.encode() if cursor else body,
+                    getheaders=lambda: {"X-Private": private_detail},
+                )
+            )
+        api.read_namespaced_pod_log.side_effect = (
+            [HTTPResponse(body=BytesIO(b""), preload_content=False), error] if cursor else error
+        )
+        with (
+            patch(PATCH_CLIENT, return_value=client),
+            patch(PATCH_NS_CHECK, return_value=None),
+            patch(PATCH_EFF_NS, return_value="default"),
+            patch(PATCH_CORE_V1, return_value=api),
+            caplog.at_level(logging.DEBUG, logger=monitoring.__name__),
+        ):
+            result = get_training_logs("crash-job", since_line=0 if cursor else None)
+
         assert result["success"] is True
         assert result["data"]["logs"] == ""
+        if cursor:
+            assert result["data"]["total_lines"] == result["data"]["next_offset"] == 0
+        calls = api.read_namespaced_pod_log.call_args_list
+        assert [(c.kwargs["name"], c.kwargs.get("previous", False)) for c in calls] == (
+            [("selected-pod", False), ("selected-pod", True)]
+            if cursor
+            else [("selected-pod", True)]
+        )
+        client.get_job.assert_called_once_with(name="crash-job")
+        api.list_namespaced_pod.assert_not_called()
+        if expected_missing:
+            assert "next_steps" not in result["data"]
+            assert not caplog.records
+        else:
+            (hint,) = result["data"]["next_steps"]
+            assert any(record.levelno == logging.WARNING for record in caplog.records)
+            assert "pod log availability could not be verified" in hint
+            assert "Check namespace permissions and get_training_events" in hint
+        assert private_detail not in json.dumps(result)
+        assert private_detail not in caplog.text
 
     @patch(PATCH_CLIENT)
     def test_invalid_name_rejected_before_sdk_call(self, mock_client_fn):
@@ -1572,7 +1635,11 @@ def test_crash_fallback_matches_sdk_replacement_selection(
 
     def read_log(*, name: str, previous: bool = False, **kwargs: object) -> str | HTTPResponse:
         if phase == "Pending" and previous and name == selected and not selected_has_previous:
-            raise ApiException(status=400, reason="previous terminated container not found")
+            error = ApiException(status=400, reason="Bad Request")
+            error.body = json.dumps(
+                {"message": f'previous terminated container "node" in pod "{name}" not found'}
+            )
+            raise error
         logs = f"{name} crash" if previous and (selected_has_previous or name != selected) else ""
         if kwargs.get("_preload_content") is False:
             return HTTPResponse(body=BytesIO(logs.encode()), preload_content=False)
