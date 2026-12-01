@@ -22,6 +22,7 @@ from collections.abc import Callable
 from typing import Any
 
 from kubeflow.trainer.constants import constants as trainer_constants
+from kubeflow.trainer.types.types import Step
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.failures import extract_failure_hint
@@ -110,12 +111,17 @@ def _read_bounded_log_lines(response: Any) -> tuple[list[str], bool]:
             response.release_conn()
 
 
-def _get_step_pod_name(client: Any, name: str, step: str) -> str | None:
-    """Use the SDK's step mapping and the same pending filter as get_job_logs."""
+def _get_log_step(client: Any, name: str, step: str) -> Step | None:
+    """Prefer the SDK's first active-log candidate, retaining Pending for previous logs."""
+    pending_step = None
     for job_step in client.get_job(name=name).steps:
-        if job_step.name == step and job_step.status != trainer_constants.POD_PENDING:
-            return job_step.pod_name
-    return None
+        if job_step.name != step:
+            continue
+        if job_step.status != trainer_constants.POD_PENDING:
+            return job_step
+        if pending_step is None:
+            pending_step = job_step
+    return pending_step
 
 
 def _collect_log_lines(
@@ -131,12 +137,12 @@ def _collect_log_lines(
     """
     # Same container the SDK reads for the step: "node-1" -> "node".
     container = re.sub(r"-\d+$", "", step)
-    pod_name = None
+    log_step = None
     if cursor_mode:
-        pod_name = _get_step_pod_name(client, name, step)
-        if pod_name:
+        log_step = _get_log_step(client, name, step)
+        if log_step and log_step.pod_name and log_step.status != trainer_constants.POD_PENDING:
             response = get_core_v1_api().read_namespaced_pod_log(
-                name=pod_name,
+                name=log_step.pod_name,
                 namespace=get_trainer_effective_namespace(namespace),
                 container=container,
                 follow=False,
@@ -159,7 +165,8 @@ def _collect_log_lines(
         v1 = get_core_v1_api()
         if not cursor_mode:
             # The SDK's log iterator does not expose the Pod it selected.
-            pod_name = _get_step_pod_name(client, name, step)
+            log_step = _get_log_step(client, name, step)
+        pod_name = log_step.pod_name if log_step else None
         if pod_name:
             try:
                 if cursor_mode:

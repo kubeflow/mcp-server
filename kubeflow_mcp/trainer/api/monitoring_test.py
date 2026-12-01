@@ -1529,11 +1529,12 @@ class TestWaitForTraining:
         mock_client_fn.assert_not_called()
 
 
+@pytest.mark.parametrize("phase", ["Running", "Pending"])
 @pytest.mark.parametrize("newest_first", [False, True])
 @pytest.mark.parametrize("selected_has_previous", [False, True])
 @pytest.mark.parametrize("cursor", [False, True])
 def test_crash_fallback_matches_sdk_replacement_selection(
-    newest_first: bool, selected_has_previous: bool, cursor: bool
+    newest_first: bool, selected_has_previous: bool, cursor: bool, phase: str
 ) -> None:
     """Run SDK discovery/log reading with real pod models and mocked API I/O."""
     from kubeflow.trainer.backends.kubernetes.backend import KubernetesBackend
@@ -1557,7 +1558,7 @@ def test_crash_fallback_matches_sdk_replacement_selection(
                 },
             ),
             spec=V1PodSpec(containers=[V1Container(name="node")]),
-            status=V1PodStatus(phase="Running"),
+            status=V1PodStatus(phase=phase),
         )
         for name, day in [("old-pod", 1), ("new-pod", 2)]
     ]
@@ -1570,6 +1571,8 @@ def test_crash_fallback_matches_sdk_replacement_selection(
         )
 
     def read_log(*, name: str, previous: bool = False, **kwargs: object) -> str | HTTPResponse:
+        if phase == "Pending" and previous and name == selected and not selected_has_previous:
+            raise ApiException(status=400, reason="previous terminated container not found")
         logs = f"{name} crash" if previous and (selected_has_previous or name != selected) else ""
         if kwargs.get("_preload_content") is False:
             return HTTPResponse(body=BytesIO(logs.encode()), preload_content=False)
@@ -1598,18 +1601,27 @@ def test_crash_fallback_matches_sdk_replacement_selection(
         patch(PATCH_EFF_NS, return_value="default"),
         patch(PATCH_CORE_V1, return_value=api),
     ):
-        selected = backend.get_job("my-job").steps[0].pod_name
+        (sdk_step,) = backend.get_job("my-job").steps
+        assert sdk_step.status == phase
+        selected = sdk_step.pod_name
         result = get_training_logs("my-job", since_line=0 if cursor else None)
 
     if cursor and selected_has_previous:
+        assert result["success"] is False
         assert result["error_code"] == "VALIDATION_ERROR"
     else:
         assert result["success"] is True
         assert result["data"]["logs"] == (f"{selected} crash" if selected_has_previous else "")
         assert "failure_hint" not in result["data"]
-    assert {call.kwargs["name"] for call in api.read_namespaced_pod_log.call_args_list} == {
-        selected
-    }
+        if cursor:
+            assert result["data"]["total_lines"] == 0
+            assert result["data"]["next_offset"] == 0
+    calls = api.read_namespaced_pod_log.call_args_list
+    expected_reads = [True] if phase == "Pending" else [False, True]
+    assert [(c.kwargs["name"], c.kwargs.get("previous", False)) for c in calls] == [
+        (selected, previous) for previous in expected_reads
+    ]
+    assert calls[-1].kwargs.get("_preload_content") is (False if cursor else None)
 
 
 @pytest.mark.parametrize(
@@ -1617,9 +1629,6 @@ def test_crash_fallback_matches_sdk_replacement_selection(
     [
         SimpleNamespace(steps=[]),
         SimpleNamespace(steps=[SimpleNamespace(name="node-0", pod_name=None, status="Running")]),
-        SimpleNamespace(
-            steps=[SimpleNamespace(name="node-0", pod_name="pending", status="Pending")]
-        ),
         RuntimeError("job discovery unavailable"),
     ],
 )

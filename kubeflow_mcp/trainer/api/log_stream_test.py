@@ -133,7 +133,9 @@ def test_cursor_uses_non_preloaded_pod_response_not_sdk_logs(step, container):
     client.get_job.return_value = SimpleNamespace(
         steps=[
             SimpleNamespace(name="other-step", pod_name="other-pod", status="Running"),
+            SimpleNamespace(name=step, pod_name="pending-pod", status="Pending"),
             SimpleNamespace(name=step, pod_name="target-pod", status="Running"),
+            SimpleNamespace(name=step, pod_name="later-pod", status="Running"),
         ]
     )
     response, body, pool = response_for(b"first\nsecond\n")
@@ -160,12 +162,11 @@ def test_cursor_uses_non_preloaded_pod_response_not_sdk_logs(step, container):
     pool._put_conn.assert_called_once()
 
 
-@pytest.mark.parametrize("status", ["Pending", "Running"])
-def test_pending_or_missing_step_does_not_read_logs(status):
+def test_missing_step_does_not_read_logs():
     client = MagicMock()
     client.get_job.return_value = SimpleNamespace(
         steps=[
-            SimpleNamespace(name="node-0", pod_name="pod", status=status),
+            SimpleNamespace(name="node-0", pod_name="pod", status="Running"),
         ]
     )
     with (
@@ -174,8 +175,7 @@ def test_pending_or_missing_step_does_not_read_logs(status):
         patch.object(monitoring, "check_namespace_allowed", return_value=None),
     ):
         core.return_value.list_namespaced_pod.return_value.items = []
-        step = "node-0" if status == "Pending" else "node-1"
-        result = monitoring.get_training_logs("job", step=step, namespace="ns", since_line=0)
+        result = monitoring.get_training_logs("job", step="node-1", namespace="ns", since_line=0)
     assert result["success"]
     assert result["data"]["total_lines"] == 0
     core.return_value.read_namespaced_pod_log.assert_not_called()
