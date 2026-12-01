@@ -66,12 +66,44 @@ class TestPipelinesClient:
         assert isinstance(PipelinesClient.kfp_client, property)
 
     def test_backend_service_api_methods(self):
-        # Lifecycle and namespace checks call the backend service APIs directly.
+        # Lifecycle, run listing, and namespace checks call the backend service APIs directly.
         assert "run_id" in _params(kfp_server_api.RunServiceApi.run_service_terminate_run)
         assert "run_id" in _params(kfp_server_api.RunServiceApi.run_service_retry_run)
+        assert hasattr(kfp_server_api.RunServiceApi, "run_service_list_runs")
         assert "experiment_id" in _params(
             kfp_server_api.ExperimentServiceApi.experiment_service_get_experiment
         )
+
+    def test_run_service_list_runs_accepts_sort_by_created_at_desc(self):
+        # PipelinesClient.list_runs omits sort_by, so list_pipeline_runs calls
+        # RunServiceApi.run_service_list_runs with sort_by='created_at desc'.
+        captured: dict[str, object] = {}
+
+        class _StubApiClient:
+            def select_header_accept(self, accepts):
+                return accepts[0]
+
+            def call_api(self, resource_path, method, *args, **kwargs):
+                captured["resource_path"] = resource_path
+                captured["method"] = method
+                captured["query_params"] = dict(args[1]) if len(args) > 1 else {}
+                return kfp_server_api.V2beta1ListRunsResponse(runs=[])
+
+        api = kfp_server_api.RunServiceApi(api_client=_StubApiClient())
+        api.run_service_list_runs(
+            namespace="team-a",
+            experiment_id="e-1",
+            page_token="",
+            page_size=5,
+            sort_by="created_at desc",
+            filter='{"predicates": [{"operation": "EQUALS", "key": "state", "stringValue": "FAILED"}]}',
+        )
+
+        assert captured["resource_path"] == "/apis/v2beta1/runs"
+        assert captured["method"] == "GET"
+        assert captured["query_params"]["sort_by"] == "created_at desc"
+        assert captured["query_params"]["namespace"] == "team-a"
+        assert captured["query_params"]["page_size"] == 5
 
 
 class TestModels:

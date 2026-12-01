@@ -14,6 +14,7 @@
 
 """Monitoring tools for Kubeflow Pipelines runs."""
 
+import json
 import logging
 import re
 from typing import Any
@@ -26,6 +27,7 @@ from kubeflow_mcp.pipelines.api._common import (
     ARGO_NODE_ID_ANNOTATION,
     RUN_ID_LABEL,
     RUN_STATES,
+    _get_run_api,
     check_run_namespace,
     page_fields,
     pipelines_error,
@@ -141,6 +143,68 @@ def _resolve_run_pods(run_id: str, run: Any, namespace: str) -> list[tuple[str |
     return [*workload, *unresolved, *internal]
 
 
+def _fetch_runs_page(
+    client: Any,
+    namespace: str,
+    pipeline: str | None,
+    experiment: str | None,
+    normalized_status: str | None,
+    limit: int,
+    page_token: str,
+) -> tuple[Any, str | None, bool]:
+    """Fetch one page of runs ordered newest-first.
+
+    Returns ``(response, pipeline_id, server_sorted)``.
+    """
+    run_api = _get_run_api(client)
+    if run_api is None or not hasattr(run_api, "run_service_list_runs"):
+        response = client.list_runs(
+            pipeline=pipeline,
+            experiment=experiment,
+            status=normalized_status,
+            page_token=page_token or "",
+            page_size=limit,
+        )
+        return response, None, False
+
+    pipeline_id = (
+        getattr(client.get_pipeline(pipeline), "pipeline_id", None)
+        if pipeline is not None
+        else None
+    )
+    experiment_id = (
+        getattr(client.get_experiment(experiment), "experiment_id", None)
+        if experiment is not None
+        else None
+    )
+    filter_str = (
+        json.dumps(
+            {
+                "predicates": [
+                    {
+                        "operation": "EQUALS",
+                        "key": "state",
+                        "stringValue": normalized_status.upper(),
+                    }
+                ]
+            }
+        )
+        if normalized_status is not None
+        else None
+    )
+    # PipelinesClient.list_runs() omits sort_by, causing KFP to default to ascending
+    # created_at before pagination; call the backend run API directly like runs.py.
+    response = run_api.run_service_list_runs(
+        namespace=namespace,
+        experiment_id=experiment_id or "",
+        page_token=page_token or "",
+        page_size=limit,
+        sort_by="created_at desc",
+        filter=filter_str,
+    )
+    return response, pipeline_id, True
+
+
 def list_pipeline_runs(
     pipeline: str | None = None,
     experiment: str | None = None,
@@ -193,12 +257,8 @@ def list_pipeline_runs(
 
     try:
         client = get_pipelines_client(ns)
-        response = client.list_runs(
-            pipeline=pipeline,
-            experiment=experiment,
-            status=normalized_status,
-            page_token=page_token or "",
-            page_size=limit,
+        response, pipeline_id, server_sorted = _fetch_runs_page(
+            client, ns, pipeline, experiment, normalized_status, limit, page_token
         )
         # The same fail-closed namespace verification get_pipeline_run applies: the
         # SDK can return runs whose experiment belongs to another namespace (or carries
@@ -207,10 +267,16 @@ def list_pipeline_runs(
         runs: list[dict[str, Any]] = []
         filtered = 0
         for raw_run in getattr(response, "runs", None) or []:
+            if pipeline_id is not None:
+                ref = getattr(raw_run, "pipeline_version_reference", None)
+                if getattr(ref, "pipeline_id", None) != pipeline_id:
+                    continue
             if check_run_namespace(client, raw_run, ns) is not None:
                 filtered += 1
                 continue
             runs.append(run_to_dict(raw_run))
+        if not server_sorted:
+            runs.sort(key=lambda r: r.get("created_at") or "", reverse=True)
         data: dict[str, Any] = {"runs": runs, "namespace": ns, **page_fields(response)}
         if filtered:
             data["runs_filtered"] = filtered

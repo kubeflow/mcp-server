@@ -14,6 +14,7 @@
 
 """Tests for list_pipeline_runs, get_pipeline_run and get_pipeline_logs."""
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -25,7 +26,15 @@ from kubeflow_mcp.pipelines.api.monitoring import (
     get_pipeline_run,
     list_pipeline_runs,
 )
-from kubeflow_mcp.pipelines.conftest import RUN_ID, ApiException, make_page, make_run, make_task
+from kubeflow_mcp.pipelines.conftest import (
+    RUN_ID,
+    ApiException,
+    make_experiment,
+    make_page,
+    make_pipeline,
+    make_run,
+    make_task,
+)
 
 
 @pytest.fixture
@@ -45,8 +54,13 @@ def make_pod(name: str, node: str | None = None, role: str | None = None) -> Sim
 
 
 class TestListPipelineRuns:
-    def test_passes_filters_and_lowercases_status(self, kfp_client):
-        kfp_client.list_runs.return_value = make_page("runs", [make_run("FAILED")], token="n")
+    def test_passes_filters_sort_by_and_lowercases_status(self, kfp_client):
+        kfp_client.get_pipeline.return_value = make_pipeline(pipeline_id="p-1")
+        kfp_client.get_experiment.return_value = make_experiment(experiment_id="e-1")
+        run_api = kfp_client._backend.run_api
+        run_api.run_service_list_runs.return_value = make_page(
+            "runs", [make_run("FAILED")], token="n"
+        )
 
         result = list_pipeline_runs(pipeline="churn", experiment="exp", status="Failed", limit=5)
 
@@ -55,27 +69,95 @@ class TestListPipelineRuns:
         assert data["runs"][0]["run_id"] == RUN_ID
         assert "parameters" not in data["runs"][0]
         assert data["has_more"] is True
-        kfp_client.list_runs.assert_called_once_with(
-            pipeline="churn", experiment="exp", status="failed", page_token="", page_size=5
+        run_api.run_service_list_runs.assert_called_once_with(
+            namespace="team-a",
+            experiment_id="e-1",
+            page_token="",
+            page_size=5,
+            sort_by="created_at desc",
+            filter='{"predicates": [{"operation": "EQUALS", "key": "state", "stringValue": "FAILED"}]}',
         )
+
+    def test_requests_newest_first_without_filters(self, kfp_client):
+        run_api = kfp_client._backend.run_api
+        run_api.run_service_list_runs.return_value = make_page("runs", [make_run("SUCCEEDED")])
+
+        result = list_pipeline_runs()
+
+        assert result["data"]["runs"][0]["run_id"] == RUN_ID
+        run_api.run_service_list_runs.assert_called_once_with(
+            namespace="team-a",
+            experiment_id="",
+            page_token="",
+            page_size=50,
+            sort_by="created_at desc",
+            filter=None,
+        )
+
+    def test_filters_by_pipeline_id_post_fetch(self, kfp_client):
+        matching = make_run("FAILED", run_id="11111111-1111-1111-1111-111111111111")
+        other = make_run("FAILED", run_id="22222222-2222-2222-2222-222222222222")
+        other.pipeline_version_reference = SimpleNamespace(
+            pipeline_id="p-other", pipeline_version_id="pv-2"
+        )
+        kfp_client.get_pipeline.return_value = make_pipeline(pipeline_id="p-1")
+        kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+            "runs", [matching, other], token="next-p"
+        )
+
+        result = list_pipeline_runs(pipeline="churn-prediction", limit=2)
+
+        data = result["data"]
+        assert [r["run_id"] for r in data["runs"]] == ["11111111-1111-1111-1111-111111111111"]
+        assert "runs_filtered" not in data
+        assert data["has_more"] is True
+
+    def test_missing_pipeline_is_not_found(self, kfp_client):
+        kfp_client.get_pipeline.side_effect = ValueError("Pipeline not found: 'nope'.")
+
+        assert list_pipeline_runs(pipeline="nope")["error_code"] == "RESOURCE_NOT_FOUND"
+        kfp_client._backend.run_api.run_service_list_runs.assert_not_called()
 
     def test_rejects_unknown_status(self, kfp_client):
         result = list_pipeline_runs(status="done")
 
         assert result["error_code"] == "VALIDATION_ERROR"
         assert "succeeded" in result["details"]["supported_statuses"]
+        kfp_client._backend.run_api.run_service_list_runs.assert_not_called()
         kfp_client.list_runs.assert_not_called()
 
     def test_rejects_file_path_as_pipeline(self, kfp_client):
         result = list_pipeline_runs(pipeline="p.yaml")
 
         assert result["error_code"] == "VALIDATION_ERROR"
+        kfp_client._backend.run_api.run_service_list_runs.assert_not_called()
         kfp_client.list_runs.assert_not_called()
 
     def test_missing_experiment_is_not_found(self, kfp_client):
-        kfp_client.list_runs.side_effect = ValueError("Experiment not found: 'x'.")
+        kfp_client.get_experiment.side_effect = ValueError("Experiment not found: 'x'.")
 
         assert list_pipeline_runs(experiment="x")["error_code"] == "RESOURCE_NOT_FOUND"
+        kfp_client._backend.run_api.run_service_list_runs.assert_not_called()
+
+    def test_fallback_without_backend_sorts_page_newest_first(self, kfp_client):
+        # Simulate a client without _backend.run_api (older SDK / non-Kubernetes backend).
+        del kfp_client._backend
+        del kfp_client.kfp_client.experiment_service_get_experiment
+        oldest = make_run("FAILED", run_id="11111111-1111-1111-1111-111111111111")
+        oldest.created_at = datetime(2026, 10, 1, tzinfo=timezone.utc)
+        newest = make_run("FAILED", run_id="22222222-2222-2222-2222-222222222222")
+        newest.created_at = datetime(2026, 10, 3, tzinfo=timezone.utc)
+        missing_ts = make_run("FAILED", run_id="33333333-3333-3333-3333-333333333333")
+        missing_ts.created_at = None
+        kfp_client.list_runs.return_value = make_page("runs", [missing_ts, oldest, newest])
+
+        result = list_pipeline_runs(status="failed", limit=3)
+
+        assert [r["run_id"] for r in result["data"]["runs"]] == [
+            "22222222-2222-2222-2222-222222222222",
+            "11111111-1111-1111-1111-111111111111",
+            "33333333-3333-3333-3333-333333333333",
+        ]
 
 
 class TestListPipelineRunsNamespaceFailClosed:
@@ -101,7 +183,9 @@ class TestListPipelineRunsNamespaceFailClosed:
         kfp_client._backend.experiment_api.experiment_service_get_experiment.side_effect = (
             self._experiment_lookup({"e-1": None})
         )
-        kfp_client.list_runs.return_value = make_page("runs", [make_run("PENDING")])
+        kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+            "runs", [make_run("PENDING")]
+        )
 
         result = list_pipeline_runs(limit=5)
 
@@ -114,7 +198,9 @@ class TestListPipelineRunsNamespaceFailClosed:
         leak = make_run("PENDING")
         leak.run_id = "aaaaaaaa-1111-2222-3333-444444444444"
         leak.experiment_id = "e-2"
-        kfp_client.list_runs.return_value = make_page("runs", [make_run("PENDING"), leak])
+        kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+            "runs", [make_run("PENDING"), leak]
+        )
         kfp_client._backend.experiment_api.experiment_service_get_experiment.side_effect = (
             self._experiment_lookup({"e-1": "team-a", "e-2": "team-b"})
         )
@@ -132,7 +218,9 @@ class TestListPipelineRunsNamespaceFailClosed:
         kfp_client._backend.experiment_api.experiment_service_get_experiment.side_effect = (
             self._experiment_lookup({"e-1": None})
         )
-        kfp_client.list_runs.return_value = make_page("runs", [make_run("PENDING")])
+        kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+            "runs", [make_run("PENDING")]
+        )
 
         result = list_pipeline_runs()
 
@@ -144,7 +232,9 @@ class TestListPipelineRunsNamespaceFailClosed:
         kfp_client._backend.experiment_api.experiment_service_get_experiment.side_effect = (
             ApiException(403, "Forbidden")
         )
-        kfp_client.list_runs.return_value = make_page("runs", [make_run("PENDING")])
+        kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+            "runs", [make_run("PENDING")]
+        )
 
         result = list_pipeline_runs()
 
