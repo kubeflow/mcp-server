@@ -362,3 +362,18 @@ class TestGetJob:
         mock_spark_client.get_job.side_effect = RuntimeError("Failed to get Spark job")
         out = discovery.get_spark_job("x")
         assert out["error_code"] == "SDK_ERROR"
+
+
+class TestJobForbidden:
+    def test_list_forbidden_is_permission_denied(self, mock_spark_client):
+        mock_spark_client.list_jobs.side_effect = _forbidden()
+        out = discovery.list_spark_jobs(namespace="team-b")
+        assert out["error_code"] == "PERMISSION_DENIED"
+        assert "team-b" in out["error"]
+        assert "sparkapplications" in out["hint"]
+
+    def test_get_forbidden_is_permission_denied(self, mock_spark_client):
+        mock_spark_client.get_job.side_effect = _forbidden()
+        out = discovery.get_spark_job("x", namespace="team-b")
+        assert out["error_code"] == "PERMISSION_DENIED"
+        assert "sparkapplications" in out["hint"]

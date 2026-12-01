@@ -267,6 +267,16 @@ def get_spark_job_logs(
                 error_code=ErrorCode.RESOURCE_NOT_FOUND,
                 hint=missing_job_hint(namespace),
             ).model_dump()
+        if is_k8s_forbidden(e):
+            return ToolError(
+                error=f"Permission denied reading logs for Spark job '{name}'",
+                error_code=ErrorCode.PERMISSION_DENIED,
+                details=exception_details(e),
+                hint=(
+                    "Check RBAC: reading job logs needs 'get' on sparkapplications and on "
+                    "pods/log in the namespace."
+                ),
+            ).model_dump()
         if _is_missing_server_pod(e):
             return ToolError(
                 error=(
@@ -290,6 +300,16 @@ def get_spark_job_logs(
                 error=f"The driver pod of Spark job '{name}' no longer exists, so its logs are gone",
                 error_code=ErrorCode.VALIDATION_ERROR,
                 hint=f"Check the final state with get_spark_job({job_hint_args(name, namespace)})",
+            ).model_dump()
+        if is_k8s_forbidden(e):
+            return ToolError(
+                error=f"Permission denied reading logs for Spark job '{name}'",
+                error_code=ErrorCode.PERMISSION_DENIED,
+                details=exception_details(e),
+                hint=(
+                    "Check RBAC: reading job logs needs 'get' on sparkapplications and on "
+                    "pods/log in the namespace."
+                ),
             ).model_dump()
         return ToolError(
             error=str(e), error_code=ErrorCode.SDK_ERROR, details=exception_details(e)

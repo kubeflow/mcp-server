@@ -195,3 +195,26 @@ class TestJobLogs:
         )
         out = monitoring.get_spark_job_logs("x")
         assert out["error_code"] == "SDK_ERROR"
+
+
+def _wrapped_403() -> RuntimeError:
+    from kubernetes.client.exceptions import ApiException
+
+    exc = RuntimeError("Failed to get logs for SparkApplication: team-b/x")
+    exc.__cause__ = ApiException(status=403, reason="Forbidden")
+    return exc
+
+
+class TestJobLogsForbidden:
+    """A 403 is the caller's RBAC, not an outage, so it must not count toward the shared breaker."""
+
+    def test_forbidden_lookup_is_permission_denied(self, mock_spark_client):
+        mock_spark_client.get_job_logs.side_effect = _wrapped_403()
+        out = monitoring.get_spark_job_logs("x", namespace="team-b")
+        assert out["error_code"] == "PERMISSION_DENIED"
+        assert "pods/log" in out["hint"]
+
+    def test_forbidden_while_reading_is_permission_denied(self, mock_spark_client):
+        mock_spark_client.get_job_logs.return_value = _failing_stream(_wrapped_403())
+        out = monitoring.get_spark_job_logs("x", namespace="team-b")
+        assert out["error_code"] == "PERMISSION_DENIED"

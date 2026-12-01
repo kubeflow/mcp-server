@@ -265,6 +265,16 @@ def list_spark_jobs(
         return ToolError(error=str(e), error_code=ErrorCode.SDK_ERROR).model_dump()
     except Exception as e:
         logger.warning("list_spark_jobs() failed: %s", e, exc_info=True)
+        if is_k8s_forbidden(e):
+            return ToolError(
+                error="Permission denied listing Spark jobs"
+                + (f" in namespace '{namespace}'" if namespace else ""),
+                error_code=ErrorCode.PERMISSION_DENIED,
+                details=exception_details(e),
+                hint=(
+                    "Check RBAC: listing jobs needs 'list' on sparkapplications in the namespace."
+                ),
+            ).model_dump()
         return ToolError(
             error=str(e),
             error_code=ErrorCode.SDK_ERROR,
@@ -321,6 +331,13 @@ def get_spark_job(name: str, namespace: str | None = None) -> dict[str, Any]:
                 error=f"Spark job '{name}' not found",
                 error_code=ErrorCode.RESOURCE_NOT_FOUND,
                 hint=missing_job_hint(namespace),
+            ).model_dump()
+        if is_k8s_forbidden(e):
+            return ToolError(
+                error=f"Permission denied reading Spark job '{name}'",
+                error_code=ErrorCode.PERMISSION_DENIED,
+                details=exception_details(e),
+                hint="Check RBAC: reading a job needs 'get' on sparkapplications in the namespace.",
             ).model_dump()
         return ToolError(
             error=str(e),
