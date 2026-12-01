@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import json
+import logging
+from datetime import datetime, timezone
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -37,7 +40,6 @@ from kubeflow_mcp.trainer.api.monitoring import (
     MAX_LINE_CHARS,
     MAX_LOG_BUFFER_LINES,
     MAX_LOG_LINES,
-    _is_pod_for_step,
     get_training_events,
     get_training_logs,
     wait_for_training,
@@ -239,7 +241,7 @@ def test_extract_failure_hint_suggestion_text():
     assert "network policies" in network["suggestion"]
 
 
-# ─── _is_pod_for_step (helper) ─────────────────────────────────────────
+# ─── Pod fixtures ─────────────────────────────────────────
 
 
 def _make_pod(labels=None):
@@ -264,34 +266,6 @@ def _trainjob_pod(job: str, role: str, index: int | None = None, name: str | Non
     return pod
 
 
-class TestIsPodForStep:
-    def test_matches_node_by_completion_index(self):
-        pods = [_trainjob_pod("job", "node", index=i) for i in range(3)]
-        assert [_is_pod_for_step(pod, "node-1") for pod in pods] == [False, True, False]
-
-    def test_node_0_does_not_match_other_nodes(self):
-        pods = [_trainjob_pod("job", "node", index=i) for i in range(3)]
-        assert [_is_pod_for_step(pod, "node-0") for pod in pods] == [True, False, False]
-
-    def test_matches_launcher_by_completion_index(self):
-        pod = _trainjob_pod("job", "launcher", index=0)
-        assert _is_pod_for_step(pod, "launcher-0") is True
-        assert _is_pod_for_step(pod, "node-0") is False
-
-    def test_matches_initializer_by_role(self):
-        pod = _trainjob_pod("job", "dataset-initializer")
-        assert _is_pod_for_step(pod, "dataset-initializer") is True
-        assert _is_pod_for_step(pod, "model-initializer") is False
-
-    def test_node_without_completion_index(self):
-        pod = _make_pod({trainer_constants.JOBSET_RJOB_NAME_LABEL: "node"})
-        assert _is_pod_for_step(pod, "node-0") is False
-
-    def test_no_labels(self):
-        pod = _make_pod(None)
-        assert _is_pod_for_step(pod, "node-0") is False
-
-
 # ─── get_training_logs (tool-level) ──────────────────────────────────────
 
 PATCH_CLIENT = "kubeflow_mcp.trainer.api.monitoring.get_trainer_client_for_namespace"
@@ -311,7 +285,76 @@ def _make_mock_client(**method_returns):
     return client
 
 
+def _job_for_pods(pods: list[object]) -> SimpleNamespace:
+    steps = []
+    for pod in pods:
+        labels = pod.metadata.labels
+        role = labels[trainer_constants.JOBSET_RJOB_NAME_LABEL]
+        index = labels.get(trainer_constants.JOB_INDEX_LABEL)
+        name = f"{role}-{index}" if role in ("node", "launcher") else role
+        steps.append(SimpleNamespace(name=name, pod_name=pod.metadata.name, status="Running"))
+    return SimpleNamespace(steps=steps)
+
+
 class TestGetTrainingLogs:
+    @pytest.mark.parametrize(
+        "role,step", [("node", "node-0"), ("model-initializer", "model-initializer")]
+    )
+    @pytest.mark.parametrize("newest_first", [False, True])
+    @pytest.mark.parametrize("selected_name", ["old-pod", "new-pod"])
+    @pytest.mark.parametrize(
+        "selected_previous_logs", ["current crash", "", RuntimeError("no previous container")]
+    )
+    def test_fallback_reads_only_sdk_selected_pod(
+        self,
+        role: str,
+        step: str,
+        newest_first: bool,
+        selected_name: str,
+        selected_previous_logs: str | Exception,
+    ) -> None:
+        old = _trainjob_pod("my-job", role, index=0, name="old-pod")
+        new = _trainjob_pod("my-job", role, index=0, name="new-pod")
+        old.metadata.creation_timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        new.metadata.creation_timestamp = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        pods = [new, old] if newest_first else [old, new]
+        api = MagicMock()
+        api.list_namespaced_pod.return_value = SimpleNamespace(items=pods)
+
+        def read_log(*, name: str, **kwargs: object) -> str:
+            if name != selected_name:
+                return "CUDA out of memory: unselected failure"
+            if isinstance(selected_previous_logs, Exception):
+                raise selected_previous_logs
+            return selected_previous_logs
+
+        api.read_namespaced_pod_log.side_effect = read_log
+        client = _make_mock_client(
+            get_job_logs=[],
+            get_job=_job_for_pods([old if selected_name == "old-pod" else new]),
+        )
+        with (
+            patch(PATCH_CLIENT, return_value=client),
+            patch(PATCH_NS_CHECK, return_value=None),
+            patch(PATCH_EFF_NS, return_value="default"),
+            patch(PATCH_CORE_V1, return_value=api),
+        ):
+            result = get_training_logs("my-job", step=step)
+
+        assert result["success"] is True
+        expected = selected_previous_logs if isinstance(selected_previous_logs, str) else ""
+        assert result["data"]["logs"] == expected
+        assert "failure_hint" not in result["data"]
+        client.get_job.assert_called_once_with(name="my-job")
+        api.list_namespaced_pod.assert_not_called()
+        api.read_namespaced_pod_log.assert_called_once_with(
+            name=selected_name,
+            namespace="default",
+            container=role,
+            previous=True,
+            tail_lines=MAX_LOG_LINES,
+        )
+
     @pytest.mark.parametrize("since_line", [None, 0])
     @pytest.mark.parametrize("pods_present", [False, True])
     @patch(PATCH_CORE_V1)
@@ -321,7 +364,9 @@ class TestGetTrainingLogs:
     def test_missing_pods_are_distinguished_from_empty_output(
         self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, pods_present, since_line
     ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(
+            get_job_logs=[], get_job=SimpleNamespace(steps=[])
+        )
         mock_v1_fn.return_value.list_namespaced_pod.return_value = SimpleNamespace(
             items=[_trainjob_pod("job", "node", index=0)] if pods_present else []
         )
@@ -489,15 +534,13 @@ class TestGetTrainingLogs:
         pod = _trainjob_pod("crash-job", "node", index=0, name="crash-job-node-0-0")
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
+        mock_client_fn.return_value.get_job.return_value = _job_for_pods([pod])
         mock_v1.read_namespaced_pod_log.return_value = "previous crash output"
         mock_v1_fn.return_value = mock_v1
         result = get_training_logs("crash-job", step="node-0")
         assert result["success"] is True
         assert "previous crash output" in result["data"]["logs"]
-        mock_v1.list_namespaced_pod.assert_called_once_with(
-            namespace="default",
-            label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name="crash-job"),
-        )
+        mock_v1.list_namespaced_pod.assert_not_called()
         mock_v1.read_namespaced_pod_log.assert_called_once_with(
             name="crash-job-node-0-0",
             namespace="default",
@@ -518,6 +561,7 @@ class TestGetTrainingLogs:
         pods = [_trainjob_pod("crash-job", "node", index=i) for i in range(3)]
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=pods)
+        mock_client_fn.return_value.get_job.return_value = _job_for_pods(pods)
         mock_v1.read_namespaced_pod_log.return_value = "node-1 crash output"
         mock_v1_fn.return_value = mock_v1
         result = get_training_logs("crash-job", step="node-1")
@@ -543,6 +587,7 @@ class TestGetTrainingLogs:
         pod = _trainjob_pod("crash-job", "model-initializer", name="crash-job-model-init")
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
+        mock_client_fn.return_value.get_job.return_value = _job_for_pods([pod])
         mock_v1.read_namespaced_pod_log.return_value = "download failed"
         mock_v1_fn.return_value = mock_v1
         result = get_training_logs("crash-job", step="model-initializer")
@@ -555,23 +600,85 @@ class TestGetTrainingLogs:
             tail_lines=MAX_LOG_LINES,
         )
 
-    @patch(PATCH_VALIDATE_NAME, return_value=None)
-    @patch(PATCH_CORE_V1)
-    @patch(PATCH_EFF_NS, return_value="default")
-    @patch(PATCH_NS_CHECK, return_value=None)
-    @patch(PATCH_CLIENT)
-    def test_fallback_pod_log_read_error_is_swallowed(
-        self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, _validate
-    ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
-        pod = _trainjob_pod("crash-job", "node", index=0)
-        mock_v1 = MagicMock()
-        mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
-        mock_v1.read_namespaced_pod_log.side_effect = RuntimeError("container not found")
-        mock_v1_fn.return_value = mock_v1
-        result = get_training_logs("crash-job", step="node-0")
+    @pytest.mark.parametrize("cursor", [False, True])
+    @pytest.mark.parametrize(
+        ("status", "message", "expected_missing"),
+        [
+            (400, "missing-json", True),
+            (400, "missing-plain", True),
+            (400, "ambiguous", False),
+            (403, "missing-json", False),
+            (404, "pod gone", False),
+            (500, "upstream error", False),
+            (None, "transport error", False),
+        ],
+    )
+    def test_previous_log_errors_distinguish_missing_container(
+        self,
+        cursor: bool,
+        status: int | None,
+        message: str,
+        expected_missing: bool,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        pod = _trainjob_pod("crash-job", "node", index=0, name="selected-pod")
+        api = MagicMock()
+        client = _make_mock_client(get_job_logs=[], get_job=_job_for_pods([pod]))
+        private_detail = "private-response-marker"
+        missing = 'previous terminated container "node" in pod "selected-pod" not found'
+        if message == "missing-plain":
+            body = missing + "\n"
+        else:
+            detail = {
+                "missing-json": missing,
+                "ambiguous": f"proxy failed while checking: {missing}",
+            }.get(message, message)
+            body = json.dumps({"kind": "Status", "message": detail, "detail": private_detail})
+        if status is None:
+            error = OSError(f"read timed out: {private_detail}")
+        else:
+            error = ApiException(
+                http_resp=SimpleNamespace(
+                    status=status,
+                    reason="Bad Request" if status == 400 else private_detail,
+                    data=body.encode() if cursor else body,
+                    getheaders=lambda: {"X-Private": private_detail},
+                )
+            )
+        api.read_namespaced_pod_log.side_effect = (
+            [HTTPResponse(body=BytesIO(b""), preload_content=False), error] if cursor else error
+        )
+        with (
+            patch(PATCH_CLIENT, return_value=client),
+            patch(PATCH_NS_CHECK, return_value=None),
+            patch(PATCH_EFF_NS, return_value="default"),
+            patch(PATCH_CORE_V1, return_value=api),
+            caplog.at_level(logging.DEBUG, logger=monitoring.__name__),
+        ):
+            result = get_training_logs("crash-job", since_line=0 if cursor else None)
+
         assert result["success"] is True
         assert result["data"]["logs"] == ""
+        if cursor:
+            assert result["data"]["total_lines"] == result["data"]["next_offset"] == 0
+        calls = api.read_namespaced_pod_log.call_args_list
+        assert [(c.kwargs["name"], c.kwargs.get("previous", False)) for c in calls] == (
+            [("selected-pod", False), ("selected-pod", True)]
+            if cursor
+            else [("selected-pod", True)]
+        )
+        client.get_job.assert_called_once_with(name="crash-job")
+        api.list_namespaced_pod.assert_not_called()
+        if expected_missing:
+            assert "next_steps" not in result["data"]
+            assert not caplog.records
+        else:
+            (hint,) = result["data"]["next_steps"]
+            assert any(record.levelno == logging.WARNING for record in caplog.records)
+            assert "pod log availability could not be verified" in hint
+            assert "Check namespace permissions and get_training_events" in hint
+        assert private_detail not in json.dumps(result)
+        assert private_detail not in caplog.text
 
     @patch(PATCH_CLIENT)
     def test_invalid_name_rejected_before_sdk_call(self, mock_client_fn):
@@ -593,6 +700,7 @@ class TestGetTrainingLogs:
         matching = _trainjob_pod("my-job", "node", index=0, name="job-node-0-0")
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[non_matching, matching])
+        mock_client_fn.return_value.get_job.return_value = _job_for_pods([non_matching, matching])
         mock_v1.read_namespaced_pod_log.return_value = "recovered logs"
         mock_v1_fn.return_value = mock_v1
         result = get_training_logs("my-job", step="node-0")
@@ -634,6 +742,61 @@ class TestGetTrainingLogsCursor:
             body=BytesIO("\n".join(lines).encode()), preload_content=False
         )
         return client
+
+    @pytest.mark.parametrize(
+        ("previous_body", "expect_error"),
+        [
+            (b"", False),
+            (b"crash\n", True),
+            (b"x" * 9, True),
+        ],
+    )
+    @pytest.mark.parametrize("selected_pod", ["old-pod", "new-pod"])
+    @patch("kubeflow_mcp.trainer.api.monitoring.MAX_LOG_BUFFER_BYTES", 8)
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_cursor_fallback_reads_only_sdk_selected_pod(
+        self,
+        mock_client_fn: MagicMock,
+        _ns: MagicMock,
+        selected_pod: str,
+        previous_body: bytes,
+        expect_error: bool,
+    ) -> None:
+        step = SimpleNamespace(name="node-0", pod_name=selected_pod, status="Running")
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[step]))
+        old = _trainjob_pod("my-job", "node", index=0, name="old-pod")
+        new = _trainjob_pod("my-job", "node", index=0, name="new-pod")
+        self.core.list_namespaced_pod.return_value = SimpleNamespace(items=[old, new])
+
+        def read_log(**kwargs: object) -> HTTPResponse:
+            body = (
+                (previous_body if kwargs["name"] == selected_pod else b"other pod")
+                if kwargs.get("previous")
+                else b""
+            )
+            return HTTPResponse(body=BytesIO(body), preload_content=False)
+
+        self.core.read_namespaced_pod_log.side_effect = read_log
+        result = get_training_logs("my-job", step="node-0", since_line=0)
+
+        assert result["success"] == (not expect_error)
+        if expect_error:
+            assert result["error_code"] == "VALIDATION_ERROR"
+            assert "cursor mode unavailable" in result["error"]
+        else:
+            assert result["data"]["logs"] == ""
+            assert result["data"]["total_lines"] == 0
+        mock_client_fn.return_value.get_job.assert_called_once_with(name="my-job")
+        self.core.list_namespaced_pod.assert_not_called()
+        previous = [
+            call.kwargs
+            for call in self.core.read_namespaced_pod_log.call_args_list
+            if call.kwargs.get("previous")
+        ]
+        assert len(previous) == 1
+        assert previous[0]["name"] == selected_pod
+        assert previous[0]["_preload_content"] is False
 
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
@@ -787,13 +950,13 @@ class TestGetTrainingLogsCursor:
     def test_fallback_guard_fails_when_crash_logs_recovered(
         self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, _validate
     ):
-        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
         pod = _trainjob_pod("crash-job", "node", index=0)
+        mock_client_fn.return_value = _make_mock_client(get_job=_job_for_pods([pod]))
         mock_v1 = MagicMock()
-        mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
-        mock_v1.read_namespaced_pod_log.return_value = HTTPResponse(
-            body=BytesIO(b"previous crash output"), preload_content=False
-        )
+        mock_v1.read_namespaced_pod_log.side_effect = [
+            HTTPResponse(body=BytesIO(b""), preload_content=False),
+            HTTPResponse(body=BytesIO(b"previous crash output"), preload_content=False),
+        ]
         mock_v1_fn.return_value = mock_v1
 
         res = get_training_logs("crash-job", step="node-0", since_line=0)
@@ -1427,6 +1590,132 @@ class TestWaitForTraining:
         assert res_clamped["error_code"] == "VALIDATION_ERROR"
         assert "polling_interval must be strictly less than timeout_seconds" in res_clamped["error"]
         mock_client_fn.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["Running", "Pending"])
+@pytest.mark.parametrize("newest_first", [False, True])
+@pytest.mark.parametrize("selected_has_previous", [False, True])
+@pytest.mark.parametrize("cursor", [False, True])
+def test_crash_fallback_matches_sdk_replacement_selection(
+    newest_first: bool, selected_has_previous: bool, cursor: bool, phase: str
+) -> None:
+    """Run SDK discovery/log reading with real pod models and mocked API I/O."""
+    from kubeflow.trainer.backends.kubernetes.backend import KubernetesBackend
+    from kubernetes.client import (
+        V1Container,
+        V1ObjectMeta,
+        V1Pod,
+        V1PodList,
+        V1PodSpec,
+        V1PodStatus,
+    )
+
+    pods = [
+        V1Pod(
+            metadata=V1ObjectMeta(
+                name=name,
+                creation_timestamp=datetime(2026, 1, day, tzinfo=timezone.utc),
+                labels={
+                    trainer_constants.JOBSET_RJOB_NAME_LABEL: "node",
+                    trainer_constants.JOB_INDEX_LABEL: "0",
+                },
+            ),
+            spec=V1PodSpec(containers=[V1Container(name="node")]),
+            status=V1PodStatus(phase=phase),
+        )
+        for name, day in [("old-pod", 1), ("new-pod", 2)]
+    ]
+    pod_list = V1PodList(items=list(reversed(pods)) if newest_first else pods)
+    api = MagicMock()
+
+    def list_pods(*args: object, **kwargs: object) -> object:
+        return (
+            SimpleNamespace(get=lambda timeout: pod_list) if kwargs.get("async_req") else pod_list
+        )
+
+    def read_log(*, name: str, previous: bool = False, **kwargs: object) -> str | HTTPResponse:
+        if phase == "Pending" and previous and name == selected and not selected_has_previous:
+            error = ApiException(status=400, reason="Bad Request")
+            error.body = json.dumps(
+                {"message": f'previous terminated container "node" in pod "{name}" not found'}
+            )
+            raise error
+        logs = f"{name} crash" if previous and (selected_has_previous or name != selected) else ""
+        if kwargs.get("_preload_content") is False:
+            return HTTPResponse(body=BytesIO(logs.encode()), preload_content=False)
+        return logs
+
+    api.list_namespaced_pod.side_effect = list_pods
+    api.read_namespaced_pod_log.side_effect = read_log
+    # Skip kubeconfig and control-plane verification; use real SDK methods below.
+    backend = KubernetesBackend.__new__(KubernetesBackend)
+    backend.namespace = "default"
+    backend.core_api = api
+    backend.custom_api = MagicMock()
+    backend.custom_api.get_namespaced_custom_object.return_value.get.return_value = {
+        "metadata": {
+            "name": "my-job",
+            "namespace": "default",
+            "creationTimestamp": "2026-01-01T00:00:00Z",
+        },
+        "spec": {"runtimeRef": {"name": "runtime"}},
+    }
+    runtime = SimpleNamespace(trainer=SimpleNamespace(command=["torchrun"], num_nodes=1))
+    with (
+        patch.object(backend, "get_runtime", return_value=runtime),
+        patch(PATCH_CLIENT, return_value=backend),
+        patch(PATCH_NS_CHECK, return_value=None),
+        patch(PATCH_EFF_NS, return_value="default"),
+        patch(PATCH_CORE_V1, return_value=api),
+    ):
+        (sdk_step,) = backend.get_job("my-job").steps
+        assert sdk_step.status == phase
+        selected = sdk_step.pod_name
+        result = get_training_logs("my-job", since_line=0 if cursor else None)
+
+    if cursor and selected_has_previous:
+        assert result["success"] is False
+        assert result["error_code"] == "VALIDATION_ERROR"
+    else:
+        assert result["success"] is True
+        assert result["data"]["logs"] == (f"{selected} crash" if selected_has_previous else "")
+        assert "failure_hint" not in result["data"]
+        if cursor:
+            assert result["data"]["total_lines"] == 0
+            assert result["data"]["next_offset"] == 0
+    calls = api.read_namespaced_pod_log.call_args_list
+    expected_reads = [True] if phase == "Pending" else [False, True]
+    assert [(c.kwargs["name"], c.kwargs.get("previous", False)) for c in calls] == [
+        (selected, previous) for previous in expected_reads
+    ]
+    assert calls[-1].kwargs.get("_preload_content") is (False if cursor else None)
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        SimpleNamespace(steps=[]),
+        SimpleNamespace(steps=[SimpleNamespace(name="node-0", pod_name=None, status="Running")]),
+        RuntimeError("job discovery unavailable"),
+    ],
+)
+def test_fallback_does_not_guess_a_pod_when_sdk_cannot_resolve_it(job: object) -> None:
+    api = MagicMock()
+    api.list_namespaced_pod.return_value.items = [_trainjob_pod("my-job", "node", index=0)]
+    with (
+        patch(PATCH_CLIENT, return_value=_make_mock_client(get_job_logs=[], get_job=job)),
+        patch(PATCH_NS_CHECK, return_value=None),
+        patch(PATCH_EFF_NS, return_value="default"),
+        patch(PATCH_CORE_V1, return_value=api),
+    ):
+        result = get_training_logs("my-job")
+    assert result["success"] is True
+    assert result["data"]["logs"] == ""
+    api.read_namespaced_pod_log.assert_not_called()
+    if isinstance(job, RuntimeError):
+        assert "could not be verified" in result["data"]["next_steps"][0]
+    else:
+        assert "next_steps" not in result["data"]
 
 
 @pytest.mark.parametrize("status", ["Created", "Running"])
