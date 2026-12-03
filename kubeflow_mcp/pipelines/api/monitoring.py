@@ -258,16 +258,20 @@ def get_pipeline_run(run_id: str, namespace: str | None = None) -> dict[str, Any
         return pipelines_error(e, f"get pipeline run '{run_id}'").model_dump()
 
 
-def _read_pod_log(pod: str, namespace: str, tail_lines: int) -> str:
+def _read_pod_log(
+    pod: str, namespace: str, tail_lines: int, since_seconds: int | None = None
+) -> str:
     api = get_core_v1_api()
+    log_args: dict[str, Any] = {
+        "name": pod,
+        "namespace": namespace,
+        "tail_lines": tail_lines,
+        "_request_timeout": K8S_TIMEOUT,
+    }
+    if since_seconds is not None:
+        log_args["since_seconds"] = since_seconds
     try:
-        return api.read_namespaced_pod_log(
-            name=pod,
-            namespace=namespace,
-            container=_STEP_CONTAINER,
-            tail_lines=tail_lines,
-            _request_timeout=K8S_TIMEOUT,
-        )
+        return api.read_namespaced_pod_log(**log_args, container=_STEP_CONTAINER)
     except Exception as e:
         # Pods without a "main" container (e.g. KFP driver pods) answer 400; read the
         # pod's default container instead.
@@ -278,13 +282,14 @@ def _read_pod_log(pod: str, namespace: str, tail_lines: int) -> str:
             pod,
             _STEP_CONTAINER,
         )
-        return api.read_namespaced_pod_log(
-            name=pod, namespace=namespace, tail_lines=tail_lines, _request_timeout=K8S_TIMEOUT
-        )
+        return api.read_namespaced_pod_log(**log_args)
 
 
 def _read_pod_logs(
-    pods: list[tuple[str | None, str, bool]], namespace: str, tail_lines: int
+    pods: list[tuple[str | None, str, bool]],
+    namespace: str,
+    tail_lines: int,
+    since_seconds: int | None = None,
 ) -> list[dict[str, Any]]:
     """Read each pod's log tail, sharing the character budget among the pods read."""
     # Entries already known to be gone take no share of the budget.
@@ -299,7 +304,7 @@ def _read_pod_logs(
             entry["error"] = "invalid pod name"
         else:
             try:
-                log = _read_pod_log(pod, namespace, tail_lines) or ""
+                log = _read_pod_log(pod, namespace, tail_lines, since_seconds) or ""
                 entry["logs"] = truncate_log_output(log, budget)
             except Exception as e:
                 status = getattr(e, "status", None)
@@ -316,6 +321,7 @@ def get_pipeline_logs(
     task: str | None = None,
     tail_lines: int = 200,
     namespace: str | None = None,
+    since_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Get the logs of a pipeline run's task pods.
 
@@ -328,6 +334,9 @@ def get_pipeline_logs(
             match. Reads up to 10 pods when omitted.
         tail_lines: Last lines to read per pod, 1 to 1000. Defaults to 200.
         namespace: K8s namespace. Uses the configured default when omitted.
+        since_seconds: Only read logs from the last N seconds. Must be a positive
+            integer. When omitted, Kubernetes returns the usual tail selected by
+            ``tail_lines``.
 
     Returns:
         dict: Response containing ``pods`` (``task``, ``pod``, ``logs`` or ``error``),
@@ -347,6 +356,14 @@ def get_pipeline_logs(
     ):
         return ToolError(
             error=f"tail_lines must be between 1 and {MAX_TAIL_LINES}, got {tail_lines}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        ).model_dump()
+
+    if since_seconds is not None and (
+        not isinstance(since_seconds, int) or isinstance(since_seconds, bool) or since_seconds <= 0
+    ):
+        return ToolError(
+            error=f"since_seconds must be a positive integer, got {since_seconds}",
             error_code=ErrorCode.VALIDATION_ERROR,
         ).model_dump()
 
@@ -395,7 +412,7 @@ def get_pipeline_logs(
         data={
             "run_id": run_id,
             "state": run_to_dict(run).get("state"),
-            "pods": _read_pod_logs(pods[:MAX_LOG_PODS], ns, tail_lines),
+            "pods": _read_pod_logs(pods[:MAX_LOG_PODS], ns, tail_lines, since_seconds),
             "pods_truncated": len(pods) > MAX_LOG_PODS,
             "tasks": task_names,
         }
