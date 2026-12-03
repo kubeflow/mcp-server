@@ -207,7 +207,7 @@ class TestGetPipelineLogs:
         kfp_client.get_run.return_value = self._run()
         core_api.read_namespaced_pod_log.side_effect = lambda name, **kw: f"log of {name}"
 
-        data = get_pipeline_logs(RUN_ID, tail_lines=50)["data"]
+        data = get_pipeline_logs(RUN_ID, tail_lines=50, since_seconds=60)["data"]
 
         assert [(p["task"], p["pod"]) for p in data["pods"]] == [
             ("prep", "prep-pod"),
@@ -221,6 +221,15 @@ class TestGetPipelineLogs:
         assert call["namespace"] == "team-a"
         assert call["container"] == "main"
         assert call["tail_lines"] == 50
+        assert call["since_seconds"] == 60
+
+    def test_omits_since_seconds_when_not_requested(self, kfp_client, core_api):
+        kfp_client.get_run.return_value = self._run()
+        core_api.read_namespaced_pod_log.return_value = "logs"
+
+        get_pipeline_logs(RUN_ID)
+
+        assert "since_seconds" not in core_api.read_namespaced_pod_log.call_args.kwargs
 
     def test_resolves_argo_node_ids_and_prefers_launcher_pods(self, kfp_client, core_api):
         run = make_run(
@@ -307,9 +316,11 @@ class TestGetPipelineLogs:
         kfp_client.get_run.return_value = make_run(tasks=[make_task("drv", pod="driver-pod")])
         core_api.read_namespaced_pod_log.side_effect = [ApiException(400), "driver log"]
 
-        data = get_pipeline_logs(RUN_ID)["data"]
+        data = get_pipeline_logs(RUN_ID, since_seconds=90)["data"]
 
         assert data["pods"][0]["logs"] == "driver log"
+        assert core_api.read_namespaced_pod_log.call_args_list[0].kwargs["since_seconds"] == 90
+        assert core_api.read_namespaced_pod_log.call_args_list[1].kwargs["since_seconds"] == 90
         assert "container" not in core_api.read_namespaced_pod_log.call_args_list[1].kwargs
 
     def test_cleaned_up_pod_is_reported_not_raised(self, kfp_client, core_api):
@@ -339,6 +350,14 @@ class TestGetPipelineLogs:
 
         assert data["pods"][0]["error"] == "invalid pod name"
         core_api.read_namespaced_pod_log.assert_not_called()
+
+    @pytest.mark.parametrize("since_seconds", [0, -1, True, 1.5, "60"])
+    def test_rejects_invalid_since_seconds(self, kfp_client, since_seconds):
+        result = get_pipeline_logs(RUN_ID, since_seconds=since_seconds)
+
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "positive integer" in result["error"]
+        kfp_client.get_run.assert_not_called()
 
     @pytest.mark.parametrize("tail_lines", [0, 1001, -5, True])
     def test_rejects_tail_lines_out_of_range(self, kfp_client, tail_lines):
