@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 from tests.common import FAILED, SUCCESS, TestCase, assert_test_case
 
+from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.core.security import (
     _SAFE_KEYS,
     _SENSITIVE_EXACT,
@@ -212,6 +213,18 @@ def test_validate_resource_limits(test_case):
     assert_test_case(test_case, validate_resource_limits)
 
 
+@pytest.mark.parametrize("gpu", [True, False, 1.0, 1.5, "1"])
+def test_validate_resource_limits_rejects_invalid_gpu_types(gpu: object) -> None:
+    result = validate_resource_limits(cpu=None, memory=None, gpu=gpu)  # type: ignore[arg-type]
+    assert result is not None
+    assert result.error_code == ErrorCode.VALIDATION_ERROR
+
+
+@pytest.mark.parametrize("gpu", [0, 1])
+def test_validate_resource_limits_accepts_integer_gpu(gpu: int) -> None:
+    assert validate_resource_limits(cpu=None, memory=None, gpu=gpu) is None
+
+
 # ─── Training bounds validation ──────────────────────────────────────────────
 
 
@@ -306,6 +319,29 @@ def test_validate_training_bounds(test_case):
         assert result is None
     else:
         assert result is not None
+
+
+@pytest.mark.parametrize(
+    "name", ["batch_size", "epochs", "num_nodes", "gpu_per_node", "lora_rank", "lora_alpha"]
+)
+@pytest.mark.parametrize("value", [True, False, 1.0, 1.5, "1"])
+def test_validate_training_bounds_rejects_invalid_integer_types(name: str, value: object) -> None:
+    result = validate_training_bounds(**{name: value})  # type: ignore[arg-type]
+    assert result is not None
+    assert result.error_code == ErrorCode.VALIDATION_ERROR
+    assert name in result.error
+
+
+@pytest.mark.parametrize("value", [True, False, "0.5"])
+def test_validate_training_bounds_rejects_invalid_dropout_types(value: object) -> None:
+    result = validate_training_bounds(lora_dropout=value)  # type: ignore[arg-type]
+    assert result is not None
+    assert result.error_code == ErrorCode.VALIDATION_ERROR
+
+
+@pytest.mark.parametrize("value", [0, 1, 0.5])
+def test_validate_training_bounds_accepts_numeric_dropout(value: int | float) -> None:
+    assert validate_training_bounds(lora_dropout=value) is None
 
 
 # ─── Script safety (AST) ────────────────────────────────────────────────────
