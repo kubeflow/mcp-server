@@ -1229,7 +1229,12 @@ def test_pre_flight_propagates_failed_checks(step: int, code: str) -> None:
         checks = [compat, cluster, estimate, runtimes]
         checks[step].return_value = error
         result = pre_flight(model="test/model")
-        for later in checks[step + 1 :]:
-            later.assert_not_called()
-    assert result == error
-    assert "_meta" not in _inject_meta(result, "pre_flight")
+        if step == 2 and code == "SDK_ERROR":
+            assert result["success"] is True
+            assert result["data"]["estimate"] == error
+            runtimes.assert_called_once()
+        else:
+            for later in checks[step + 1 :]:
+                later.assert_not_called()
+            assert result == error
+            assert "_meta" not in _inject_meta(result, "pre_flight")
