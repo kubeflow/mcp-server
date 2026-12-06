@@ -21,7 +21,9 @@ can fail is useless) and the examples honest.
 
 import asyncio
 import re
+from collections.abc import Iterator
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fastmcp import Client
@@ -32,6 +34,13 @@ from tests.eval.golden.scorer import RULES, load_scenarios, score
 
 SCENARIOS = load_scenarios()
 BAD_CASES = [(s, i) for s in SCENARIOS for i in range(len(s["examples"].get("bad", [])))]
+
+
+@pytest.fixture(autouse=True)
+def _ignore_home_policy() -> Iterator[None]:
+    """A developer's ~/.kf-mcp-policy.yaml must not change the tools these tests see."""
+    with patch("kubeflow_mcp.core.policy._get_cached_policy", return_value={}):
+        yield
 
 
 def _ids(case: Any) -> str:

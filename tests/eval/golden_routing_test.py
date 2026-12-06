@@ -14,9 +14,11 @@
 
 """Semantic-mode routing against a stored baseline (see golden/routing.yaml)."""
 
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from kubeflow_mcp.core import dynamic_tools
@@ -25,7 +27,14 @@ from kubeflow_mcp.core.server import create_server
 ROUTING = yaml.safe_load((Path(__file__).parent / "golden" / "routing.yaml").read_text("utf-8"))
 
 
-def test_routing_matches_baseline():
+@pytest.fixture(autouse=True)
+def _ignore_home_policy() -> Iterator[None]:
+    """A developer's ~/.kf-mcp-policy.yaml must not change the tools these tests see."""
+    with patch("kubeflow_mcp.core.policy._get_cached_policy", return_value={}):
+        yield
+
+
+def test_routing_matches_baseline() -> None:
     create_server(persona="platform-admin", mode="semantic")
     top1 = top3 = 0
     misses = []
@@ -43,7 +52,7 @@ def test_routing_matches_baseline():
     )
 
 
-def test_every_routing_target_is_a_tool():
+def test_every_routing_target_is_a_tool() -> None:
     create_server(persona="platform-admin", mode="semantic")
     unknown = {tool for _, tool in ROUTING["queries"]} - set(dynamic_tools.TOOL_REGISTRY)
     assert not unknown, f"routing.yaml names tools the server does not register: {unknown}"
