@@ -1,0 +1,49 @@
+# Copyright The Kubeflow Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Semantic-mode routing against a stored baseline (see golden/routing.yaml)."""
+
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+from kubeflow_mcp.core import dynamic_tools
+from kubeflow_mcp.core.server import create_server
+
+ROUTING = yaml.safe_load((Path(__file__).parent / "golden" / "routing.yaml").read_text("utf-8"))
+
+
+def test_routing_matches_baseline():
+    create_server(persona="platform-admin", mode="semantic")
+    top1 = top3 = 0
+    misses = []
+    # Keyword fallback only, so the result does not depend on sentence-transformers.
+    with patch.object(dynamic_tools._embedding_cache, "get", return_value=(None, None)):
+        for query, expected in ROUTING["queries"]:
+            names = [t["name"] for t in dynamic_tools.find_tools(query, top_k=3)["tools"]]
+            top1 += names[:1] == [expected]
+            top3 += expected in names
+            if names[:1] != [expected]:
+                misses.append(f"{query!r}: expected {expected}, got {names}")
+
+    assert {"top1": top1, "top3": top3} == ROUTING["baseline"], "\n".join(
+        [f"top-1 {top1}, top-3 {top3} of {len(ROUTING['queries'])}; misses:", *misses]
+    )
+
+
+def test_every_routing_target_is_a_tool():
+    create_server(persona="platform-admin", mode="semantic")
+    unknown = {tool for _, tool in ROUTING["queries"]} - set(dynamic_tools.TOOL_REGISTRY)
+    assert not unknown, f"routing.yaml names tools the server does not register: {unknown}"
