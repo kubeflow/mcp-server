@@ -43,16 +43,21 @@ _DELETE_NOTE = "KFP does not cascade-delete runs or recurring schedules with an 
 
 def _page_has_resources(response: Any, field: str) -> bool:
     """Return whether a bounded list response contains or indicates any resources."""
+    missing = object()
     if isinstance(response, dict):
         resources = response.get(field)
         next_page_token = response.get("next_page_token")
         total_size = response.get("total_size")
     else:
-        resources = getattr(response, field, None)
+        resources = getattr(response, field, missing)
         next_page_token = getattr(response, "next_page_token", None)
         total_size = getattr(response, "total_size", None)
 
-    if not isinstance(resources, list):
+    if resources is missing:
+        raise ValueError(f"KFP dependency response did not contain a '{field}' list")
+    if resources is None:
+        resources = []
+    elif not isinstance(resources, list):
         raise ValueError(f"KFP dependency response did not contain a '{field}' list")
     if resources or next_page_token:
         return True

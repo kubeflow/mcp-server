@@ -17,6 +17,7 @@
 import pytest
 
 from kubeflow_mcp.pipelines.api.experiments import (
+    _page_has_resources,
     create_experiment,
     delete_experiment,
     get_experiment,
@@ -25,6 +26,23 @@ from kubeflow_mcp.pipelines.api.experiments import (
 from kubeflow_mcp.pipelines.conftest import ApiException, make_experiment, make_page
 
 NOT_FOUND = ValueError("Experiment not found: 'churn'. Use create_experiment() to create one.")
+
+
+@pytest.mark.parametrize(
+    ("model_name", "field"),
+    [
+        ("V2beta1ListRunsResponse", "runs"),
+        ("V2beta1ListRecurringRunsResponse", "recurring_runs"),
+    ],
+)
+def test_generated_kfp_client_represents_omitted_empty_lists_as_none(model_name, field):
+    from types import SimpleNamespace
+
+    kfp_server_api = pytest.importorskip("kfp_server_api")
+    response = kfp_server_api.ApiClient().deserialize(SimpleNamespace(data=b"{}"), model_name)
+
+    assert getattr(response, field) is None
+    assert _page_has_resources(response, field) is False
 
 
 class TestListExperiments:
@@ -204,6 +222,21 @@ class TestDeleteExperiment:
         assert recurring_call.kwargs["auth_settings"] == ["Bearer"]
         kfp_client.delete_experiment.assert_not_called()
 
+    def test_omitted_empty_lists_allow_experiment_deletion(self, kfp_client):
+        kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+            "runs", None, total=0
+        )
+        kfp_client._backend.run_api.api_client.call_api.return_value = make_page(
+            "recurring_runs", None, total=0
+        )
+
+        preview = delete_experiment("churn")
+        confirmed = delete_experiment("churn", confirmed=True)
+
+        assert preview["status"] == "preview"
+        assert confirmed["data"]["deleted"] is True
+        kfp_client.delete_experiment.assert_called_once_with("churn")
+
     @pytest.mark.parametrize("confirmed", [False, True])
     @pytest.mark.parametrize("dependency", ["runs", "recurring_runs"])
     def test_refuses_deletion_when_dependencies_exist(self, kfp_client, confirmed, dependency):
@@ -211,8 +244,14 @@ class TestDeleteExperiment:
             kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
                 "runs", [object()], total=1
             )
+            kfp_client._backend.run_api.api_client.call_api.return_value = make_page(
+                "recurring_runs", None, total=0
+            )
             expected_detail = "pipeline runs"
         else:
+            kfp_client._backend.run_api.run_service_list_runs.return_value = make_page(
+                "runs", None, total=0
+            )
             kfp_client._backend.run_api.api_client.call_api.return_value = make_page(
                 "recurring_runs", [object()], total=1
             )
@@ -282,16 +321,32 @@ class TestDeleteExperiment:
         kfp_client.delete_experiment.assert_not_called()
 
     @pytest.mark.parametrize("dependency", ["runs", "recurring_runs"])
-    def test_malformed_dependency_response_fails_closed(self, kfp_client, dependency):
+    @pytest.mark.parametrize("malformed_resources", [{}, "", False, 0, ()])
+    def test_malformed_dependency_response_fails_closed(
+        self, kfp_client, dependency, malformed_resources
+    ):
         malformed_page = make_page(
             "runs" if dependency == "runs" else "recurring_runs",
-            None,
+            malformed_resources,
             total=0,
         )
         if dependency == "runs":
             kfp_client._backend.run_api.run_service_list_runs.return_value = malformed_page
         else:
             kfp_client._backend.run_api.api_client.call_api.return_value = malformed_page
+
+        result = delete_experiment("churn", confirmed=True)
+
+        assert result["error_code"] == "SDK_ERROR"
+        assert "dependency response" in result["error"]
+        kfp_client.delete_experiment.assert_not_called()
+
+    @pytest.mark.parametrize("dependency", ["runs", "recurring_runs"])
+    def test_missing_dependency_response_fails_closed(self, kfp_client, dependency):
+        if dependency == "runs":
+            kfp_client._backend.run_api.run_service_list_runs.return_value = None
+        else:
+            kfp_client._backend.run_api.api_client.call_api.return_value = None
 
         result = delete_experiment("churn", confirmed=True)
 
