@@ -39,12 +39,13 @@ _REDACT_KEY = re.compile(r"(?<!\w)(\w+)\s*[=:]\s*")
 # Supports PEM blocks (BEGIN through END), quoted strings, and tokens with adjacent quoted segments.
 _REDACT_VALUE = re.compile(
     r"""(?x)
-    -----BEGIN\ [A-Z0-9\ -]+-----[\s\S]{1,10000}?-----END\ [A-Z0-9\ -]+-----
+    -----BEGIN\ [A-Z0-9\ -]+-----[\s\S]*?-----END\ [A-Z0-9\ -]+-----
     | (?:(?:bearer|basic|digest|token)\s+)?
       (?:
           [^\s"']
         | "(?:\\[\s\S]|[^"\\])*"
         | '(?:\\[\s\S]|[^'\\])*'
+        | ["'][^\n]*
       )+
     """,
     re.IGNORECASE,
@@ -52,7 +53,7 @@ _REDACT_VALUE = re.compile(
 
 # Standalone private key PEM blocks must also be redacted even without a preceding key
 _STANDALONE_PEM = re.compile(
-    r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----[\s\S]{1,10000}?-----END [A-Z0-9 -]*PRIVATE KEY-----"
+    r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----"
 )
 
 

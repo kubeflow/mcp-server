@@ -274,6 +274,24 @@ class TestRedactText:
         # Authorization with Bearer + quoted token + suffix
         assert _redact_text('Authorization: Bearer "xyz"suffix rest') == "Authorization: *** rest"
 
+    def test_redacts_unmatched_quotes_and_apostrophes(self):
+        # Apostrophe / unclosed single quote in unquoted value must not leak suffix
+        assert _redact_text("password=can'tguess") == "password=***"
+        # Unclosed quote redacts through end of line while preserving subsequent lines
+        assert _redact_text('password="unterminated') == "password=***"
+        assert _redact_text('password="unterminated\nuser=alice') == "password=***\nuser=alice"
+        assert _redact_text("api_key='unterminated rest") == "api_key=***"
+
+    def test_redacts_oversized_pem_blocks(self):
+        long_body = ("A" * 64 + "\n") * 200  # >12,800 chars, exceeding old 10k bound
+        standalone = f"-----BEGIN RSA PRIVATE KEY-----\n{long_body}-----END RSA PRIVATE KEY-----"
+        assert _redact_text(f"err: {standalone} tail") == "err: *** tail"
+
+        assigned_cert = (
+            f"private_key=-----BEGIN CERTIFICATE-----\n{long_body}-----END CERTIFICATE-----"
+        )
+        assert _redact_text(f"{assigned_cert} after") == "private_key=*** after"
+
 
 class TestLogPathsRedactConsistently:
     """Buffer, stderr JSON, and console must agree on the same line."""
