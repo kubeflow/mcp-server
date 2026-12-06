@@ -234,7 +234,7 @@ def list_spark_jobs(
         return ns_err.model_dump()
 
     want = None
-    if status:
+    if status is not None:
         want = status.strip().lower()
         if want not in {s.lower() for s in JOB_STATUSES}:
             return ToolError(

@@ -302,6 +302,13 @@ class TestListJobs:
         assert out["details"]["supported_statuses"] == ["Completed", "Created", "Failed", "Running"]
         mock_spark_client.list_jobs.assert_not_called()
 
+    @pytest.mark.parametrize("status", ["", "   "])
+    def test_empty_status_is_refused_like_list_spark_sessions(self, mock_spark_client, status):
+        """An empty filter is not "no filter": only None lists every job."""
+        out = discovery.list_spark_jobs(status=status)
+        assert out["error_code"] == "VALIDATION_ERROR"
+        mock_spark_client.list_jobs.assert_not_called()
+
     def test_truncated_flag_set_when_limit_cuts(self, mock_spark_client):
         mock_spark_client.list_jobs.return_value = [make_spark_job(f"j{i}") for i in range(5)]
         out = discovery.list_spark_jobs(limit=2)
