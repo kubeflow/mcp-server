@@ -474,13 +474,24 @@ _SPARK_EXTRA_HINT = (
 )
 
 
-def _import_spark_client() -> Any:
-    """Import ``kubeflow.spark.SparkClient`` or raise a friendly ImportError."""
+def _import_spark_attr(*names: str) -> Any:
+    """Import symbol(s) from ``kubeflow.spark`` or raise a friendly ImportError."""
     try:
-        from kubeflow.spark import SparkClient
+        import kubeflow.spark as spark_mod
     except ImportError as e:  # pragma: no cover - exercised via friendly-message test
         raise ImportError(_SPARK_EXTRA_HINT) from e
-    return SparkClient
+    values = tuple(getattr(spark_mod, name) for name in names)
+    return values[0] if len(values) == 1 else values
+
+
+def _import_spark_client() -> Any:
+    """Import ``kubeflow.spark.SparkClient`` or raise a friendly ImportError."""
+    return _import_spark_attr("SparkClient")
+
+
+def import_spark_connect_options() -> tuple[Any, Any, Any, Any]:
+    """Import ``Driver, Executor, Labels, Name`` from ``kubeflow.spark`` with install hint."""
+    return _import_spark_attr("Driver", "Executor", "Labels", "Name")
 
 
 @lru_cache(maxsize=1)

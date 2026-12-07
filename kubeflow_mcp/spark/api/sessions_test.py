@@ -318,6 +318,27 @@ class TestCreateFailsAfterProvisioning:
         assert out["error_code"] == "SDK_ERROR"
         assert "Spark extra" in out["error"]
 
+    def test_missing_pyspark_without_client_mock_returns_extra_hint(self, monkeypatch):
+        """Missing pyspark in a base install must report the install hint, not raw ModuleNotFoundError."""
+        import sys
+
+        from kubeflow_mcp.common.utils import reset_clients
+
+        for mod in list(sys.modules):
+            if mod == "kubeflow.spark" or mod.startswith("kubeflow.spark."):
+                monkeypatch.delitem(sys.modules, mod, raising=False)
+        monkeypatch.setitem(sys.modules, "pyspark", None)
+        reset_clients()
+        try:
+            with patch.object(sessions, "get_spark_session_created_by", return_value=None):
+                out = sessions.create_spark_session(name="etl", namespace="default", confirmed=True)
+        finally:
+            reset_clients()
+
+        assert out["success"] is False
+        assert out["error_code"] == "SDK_ERROR"
+        assert "Spark extra" in out["error"]
+
 
 class TestCreateConflictRecovery:
     @pytest.mark.parametrize("managed", [False, True])
