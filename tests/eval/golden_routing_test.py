@@ -36,23 +36,25 @@ def _ignore_home_policy() -> Iterator[None]:
 
 def test_routing_matches_baseline() -> None:
     create_server(persona="platform-admin", mode="semantic")
-    top1 = top3 = 0
-    misses = []
+    changed = []
+    got = []
     # Keyword fallback only, so the result does not depend on sentence-transformers.
     with patch.object(dynamic_tools._embedding_cache, "get", return_value=(None, None)):
-        for query, expected in ROUTING["queries"]:
+        for query, expected, baseline in ROUTING["queries"]:
             names = [t["name"] for t in dynamic_tools.find_tools(query, top_k=3)["tools"]]
-            top1 += names[:1] == [expected]
-            top3 += expected in names
-            if names[:1] != [expected]:
-                misses.append(f"{query!r}: expected {expected}, got {names}")
+            hit = "top1" if names[:1] == [expected] else "top3" if expected in names else "miss"
+            got.append(hit)
+            if hit != baseline:
+                changed.append(f"{query!r}: {baseline} -> {hit} (expected {expected}, got {names})")
 
-    assert {"top1": top1, "top3": top3} == ROUTING["baseline"], "\n".join(
-        [f"top-1 {top1}, top-3 {top3} of {len(ROUTING['queries'])}; misses:", *misses]
+    top1 = got.count("top1")
+    top3 = top1 + got.count("top3")
+    assert not changed, "\n".join(
+        [f"top-1 {top1}, top-3 {top3} of {len(got)}; changed from routing.yaml:", *changed]
     )
 
 
 def test_every_routing_target_is_a_tool() -> None:
     create_server(persona="platform-admin", mode="semantic")
-    unknown = {tool for _, tool in ROUTING["queries"]} - set(dynamic_tools.TOOL_REGISTRY)
+    unknown = {tool for _, tool, _ in ROUTING["queries"]} - set(dynamic_tools.TOOL_REGISTRY)
     assert not unknown, f"routing.yaml names tools the server does not register: {unknown}"
