@@ -390,8 +390,9 @@ for example `delete` on `trainjobs` in their team's namespace.
 
 - A review answers what RBAC (or the configured authorizer) allows. Admission webhooks and
   policies can still refuse a write later, and those errors are reported as today.
-- Pipelines tools call the Kubeflow Pipelines API server, which authorizes them itself; only
-  `get_pipeline_logs`' pod-log read is checked here.
+- Pipelines tools are not narrowed: they call the Kubeflow Pipelines API server with the
+  server's own credentials, so it authorizes the server, not the caller. Only
+  `get_pipeline_logs`' pod-log read is checked. Limit who can call them with personas or policy.
 - Personas and the namespace policy (`policy.namespaces`) still apply: a call must pass all of them.
 
 ### Resilience
