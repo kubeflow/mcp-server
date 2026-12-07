@@ -31,6 +31,7 @@ tool schema overhead.
 
 import inspect
 import logging
+import re
 import threading
 import warnings
 from collections.abc import Callable
@@ -453,19 +454,44 @@ def find_tools(query: str, top_k: int = 5) -> dict[str, Any]:
     }
 
 
-def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
-    """Fallback keyword search when embeddings unavailable."""
-    query_lower = query.lower()
-    keywords = query_lower.split()
+_KEYWORD_PATTERN = re.compile(r"[a-z0-9]+")
+_KEYWORD_STOP_WORDS = frozenset(
+    "a an and are at be can do for from how in is it me my of on or please the to what with".split()
+)
 
-    scores = {}
+
+def _keyword_match(keyword: str, words: set[str]) -> int:
+    """Give exact matches priority over shared prefixes such as health and healthy."""
+    if keyword in words:
+        return 2
+    # Short prefixes match too many unrelated words.
+    if len(keyword) >= 4 and any(
+        len(word) >= 4 and (word.startswith(keyword) or keyword.startswith(word)) for word in words
+    ):
+        return 1
+    return 0
+
+
+def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
+    """Rank tools by distinct query words, favoring matches in tool names."""
+    keywords = set(_KEYWORD_PATTERN.findall(query.lower())) - _KEYWORD_STOP_WORDS
+
+    scores: dict[str, int] = {}
     for name, info in TOOL_REGISTRY.items():
-        text = f"{name} {info['description']} {info['category']}".lower()
-        score = sum(1 for kw in keywords if kw in text)
+        name_words = set(_KEYWORD_PATTERN.findall(name.lower()))
+        description_words = set(_KEYWORD_PATTERN.findall(info["description"].lower()))
+        category_words = set(_KEYWORD_PATTERN.findall(info["category"].lower()))
+        score = 0
+        for keyword in keywords:
+            name_match = _keyword_match(keyword, name_words)
+            if name_match:
+                score += name_match + 1
+            else:
+                score += max(_keyword_match(keyword, description_words), keyword in category_words)
         if score > 0:
             scores[name] = score
 
-    sorted_tools = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
+    sorted_tools = sorted(scores, key=lambda name: (-scores[name], name))[:top_k]
     return {
         "query": query,
         "mode": "keyword_fallback",
@@ -476,7 +502,7 @@ def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
                 "category": TOOL_REGISTRY[name]["category"],
                 "parameters": _tool_parameters(name),
             }
-            for name, _ in sorted_tools
+            for name in sorted_tools
         ],
         "hint": "Use execute_tool(tool_name, {args}) to run a tool",
     }
