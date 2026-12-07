@@ -19,6 +19,7 @@ Mirrors kubeflow SDK's client structure:
 - OptimizerClient from kubeflow.optimizer
 """
 
+import importlib
 import logging
 import os
 import threading
@@ -477,7 +478,9 @@ _SPARK_EXTRA_HINT = (
 def _import_spark_attr(*names: str) -> Any:
     """Import symbol(s) from ``kubeflow.spark`` or raise a friendly ImportError."""
     try:
-        import kubeflow.spark as spark_mod
+        # Use importlib rather than ``import kubeflow.spark`` so sys.modules overrides
+        # aren't bypassed by a cached ``kubeflow.spark`` package attribute.
+        spark_mod = importlib.import_module("kubeflow.spark")
     except ImportError as e:  # pragma: no cover - exercised via friendly-message test
         raise ImportError(_SPARK_EXTRA_HINT) from e
     values = tuple(getattr(spark_mod, name) for name in names)

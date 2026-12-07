@@ -324,10 +324,22 @@ class TestCreateFailsAfterProvisioning:
 
         from kubeflow_mcp.common.utils import reset_clients
 
+        # In CI the [spark] extra is installed, so earlier tests may have already
+        # populated kubeflow.spark.* and pyspark.* (plus kubeflow.spark attr).
+        # Clear both hierarchies so re-importing kubeflow.spark hits the missing-pyspark path.
         for mod in list(sys.modules):
-            if mod == "kubeflow.spark" or mod.startswith("kubeflow.spark."):
+            if (
+                mod == "kubeflow.spark"
+                or mod.startswith("kubeflow.spark.")
+                or mod == "pyspark"
+                or mod.startswith("pyspark.")
+            ):
                 monkeypatch.delitem(sys.modules, mod, raising=False)
+        kubeflow_pkg = sys.modules.get("kubeflow")
+        if kubeflow_pkg is not None:
+            monkeypatch.delattr(kubeflow_pkg, "spark", raising=False)
         monkeypatch.setitem(sys.modules, "pyspark", None)
+        monkeypatch.setitem(sys.modules, "pyspark.sql", None)
         reset_clients()
         try:
             with patch.object(sessions, "get_spark_session_created_by", return_value=None):
