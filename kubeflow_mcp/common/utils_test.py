@@ -473,3 +473,31 @@ def test_optimizer_namespace_resolves_without_building_an_sdk_client():
     ):
         assert get_optimizer_effective_namespace(None) == "kube-default"
         assert get_optimizer_effective_namespace("explicit") == "explicit"
+
+
+class TestSparkExtraImports:
+    def test_import_spark_connect_options_returns_sdk_symbols(self, monkeypatch):
+        from kubeflow_mcp.common.utils import import_spark_connect_options
+
+        fake_spark = ModuleType("kubeflow.spark")
+        fake_spark.Driver = object()
+        fake_spark.Executor = object()
+        fake_spark.Labels = object()
+        fake_spark.Name = object()
+        monkeypatch.setitem(sys.modules, "kubeflow.spark", fake_spark)
+
+        driver, executor, labels, name = import_spark_connect_options()
+        assert (driver, executor, labels, name) == (
+            fake_spark.Driver,
+            fake_spark.Executor,
+            fake_spark.Labels,
+            fake_spark.Name,
+        )
+
+    def test_import_spark_connect_options_missing_extra_raises_hint(self, monkeypatch):
+        from kubeflow_mcp.common.utils import _SPARK_EXTRA_HINT, import_spark_connect_options
+
+        monkeypatch.setitem(sys.modules, "kubeflow.spark", None)
+        with pytest.raises(ImportError, match="Spark extra") as exc_info:
+            import_spark_connect_options()
+        assert str(exc_info.value) == _SPARK_EXTRA_HINT

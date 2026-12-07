@@ -38,6 +38,7 @@ from kubeflow_mcp.common.utils import (
     get_spark_effective_namespace,
     get_spark_session_created_by,
     get_spark_session_ownership,
+    import_spark_connect_options,
 )
 from kubeflow_mcp.core.policy import get_effective_persona
 from kubeflow_mcp.core.security import (
@@ -364,9 +365,8 @@ def create_spark_session(
 
     creation_id = uuid.uuid4().hex
     try:
-        from kubeflow.spark import Driver, Executor, Labels, Name
-
         client = get_spark_client_for_namespace(namespace)
+        Driver, Executor, Labels, Name = import_spark_connect_options()
 
         executor = None
         if num_executors is not None or executor_resources is not None:
