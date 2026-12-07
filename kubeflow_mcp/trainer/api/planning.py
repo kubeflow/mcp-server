@@ -291,18 +291,16 @@ def _check_trainer_crd(
         if is_k8s_forbidden(e):
             raise
         checks["trainer_crd"] = {"status": "fail", "error": str(e)}
-        # Only a 404 means the CRD is missing. A timeout, 429 or 5xx says nothing
-        # about whether Trainer is installed, so don't tell the agent to install it.
-        if has_k8s_status(e, 404):
-            checks["trainer_api_version"] = {"status": "fail", "error": "CRD not found"}
-            blockers.append(
-                "Kubeflow Trainer CRD not installed. "
-                "Install the Trainer operator first: "
-                "https://www.kubeflow.org/docs/components/trainer/overview/"
-            )
-        else:
+        if not has_k8s_status(e, 404):
             checks["trainer_api_version"] = {"status": "fail", "error": "CRD could not be read"}
             blockers.append(f"Cannot check Kubeflow Trainer CRD: {e}")
+            return False
+        checks["trainer_api_version"] = {"status": "fail", "error": "CRD not found"}
+        blockers.append(
+            "Kubeflow Trainer CRD not installed. "
+            "Install the Trainer operator first: "
+            "https://www.kubeflow.org/docs/components/trainer/overview/"
+        )
         return False
 
 
