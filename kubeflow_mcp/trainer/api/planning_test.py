@@ -25,6 +25,7 @@ from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 from huggingface_hub.utils import hf_raise_for_status
 from packaging.version import Version
 from tests.common import TestCase
+from urllib3.exceptions import MaxRetryError, ReadTimeoutError
 
 from kubeflow_mcp.common.constants import (
     KUBEFLOW_SDK_VERSION_MIN,
@@ -595,6 +596,12 @@ def test_gpu_allocations_require_a_complete_paginated_snapshot(outcome: str) -> 
 # ─── _check_trainer_crd ─────────────────────────────────────────────────────
 
 
+def _api_exception(status: int, reason: str) -> Exception:
+    from kubernetes.client.exceptions import ApiException
+
+    return ApiException(status=status, reason=reason)
+
+
 class TestCheckTrainerCrd:
     def test_check_trainer_crd_passes_when_served_version_matches(self):
         checks = {}
@@ -651,11 +658,19 @@ class TestCheckTrainerCrd:
         assert len(blockers) == 1
         assert MIN_TRAINER_CRD_VERSION in blockers[0]
 
-    def test_check_trainer_crd_fails_when_not_installed(self):
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+    def test_check_trainer_crd_fails_when_not_installed(self, wrapped: bool):
+        from kubernetes.client.exceptions import ApiException
+
+        error: Exception = ApiException(status=404, reason="Not Found")
+        if wrapped:
+            cause = error
+            error = RuntimeError("Kubernetes request failed")
+            error.__cause__ = cause
         checks = {}
         blockers = []
         api_ext_v1 = MagicMock()
-        api_ext_v1.read_custom_resource_definition.side_effect = RuntimeError("CRD not found")
+        api_ext_v1.read_custom_resource_definition.side_effect = error
 
         with patch("kubernetes.client.ApiextensionsV1Api", return_value=api_ext_v1):
             installed = _check_trainer_crd(
@@ -667,9 +682,42 @@ class TestCheckTrainerCrd:
 
         assert installed is False
         assert checks["trainer_crd"]["status"] == "fail"
-        assert checks["trainer_api_version"]["status"] == "fail"
+        assert checks["trainer_api_version"] == {"status": "fail", "error": "CRD not found"}
         assert len(blockers) == 1
         assert "Kubeflow Trainer CRD not installed" in blockers[0]
+
+    @pytest.mark.parametrize(
+        "make_error",
+        [
+            lambda: _api_exception(429, "Too Many Requests"),
+            lambda: _api_exception(500, "Internal Server Error"),
+            lambda: _api_exception(503, "Service Unavailable"),
+            lambda: ReadTimeoutError(None, "/apis", "Read timed out."),
+            lambda: MaxRetryError(None, "/apis", ConnectionRefusedError("refused")),
+        ],
+        ids=["throttled", "server-error", "unavailable", "read-timeout", "unreachable"],
+    )
+    def test_check_trainer_crd_does_not_report_missing_crd_when_read_fails(self, make_error):
+        checks = {}
+        blockers = []
+        api_ext_v1 = MagicMock()
+        api_ext_v1.read_custom_resource_definition.side_effect = make_error()
+
+        with patch("kubernetes.client.ApiextensionsV1Api", return_value=api_ext_v1):
+            installed = _check_trainer_crd(
+                checks,
+                blockers,
+                get_custom_objects_api=lambda: MagicMock(api_client=MagicMock()),
+                timeout=5,
+            )
+
+        # The CRD may well be installed; the check just could not tell.
+        assert installed is False
+        assert checks["trainer_crd"]["status"] == "fail"
+        assert checks["trainer_api_version"]["error"] != "CRD not found"
+        assert len(blockers) == 1
+        assert blockers[0].startswith("Cannot check Kubeflow Trainer CRD")
+        assert "not installed" not in blockers[0]
 
 
 # ─── _check_sdk_version edge cases ──────────────────────────────────────────
