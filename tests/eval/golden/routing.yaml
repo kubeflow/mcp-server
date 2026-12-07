@@ -1,0 +1,34 @@
+# Routing check for semantic mode (Tier 2, step 1): one plain request per trainer
+# and health tool, with the tool find_tools should return. Scored without
+# embeddings (the keyword fallback, which is what runs when sentence-transformers
+# is not installed), so the scores are deterministic.
+#
+# The third column is each query's result on main: top1, top3 (in the top 3 but
+# not first) or miss. A change to tool names, descriptions or the search that
+# moves any query fails routing_test.py, even when the totals (top-1 8, top-3 15)
+# stay the same. A drop is a regression; a rise means update the row on purpose.
+
+queries:
+  - ["Is my cluster ready to fine-tune llama 3?", pre_flight, miss]
+  - ["Which Kubernetes version and Trainer CRD version do I have?", check_compatibility, top1]
+  - ["How many GPUs are free in the cluster?", get_cluster_resources, top1]
+  - ["How much GPU memory do I need for gemma-7b?", estimate_resources, top1]
+  - ["Show me all my training jobs", list_training_jobs, top3]
+  - ["What is the status of job llama-ft-1?", get_training_job, miss]
+  - ["Which training runtimes are installed?", list_runtimes, top3]
+  - ["What container image does the torch-distributed runtime use?", get_runtime, miss]
+  - ["Fine-tune gemma-2b on the alpaca dataset with LoRA", fine_tune, top1]
+  - ["Run my own PyTorch training script on 2 nodes", run_custom_training, top1]
+  - ["Launch a training job from my docker image", run_container_training, top3]
+  - ["Show the logs of job llama-ft-1", get_training_logs, top1]
+  - ["Why is my job stuck in pending?", get_training_events, miss]
+  - ["Block until my job finishes", wait_for_training, top1]
+  - ["Delete the job llama-ft-1", delete_training_job, top3]
+  - ["Pause training job llama-ft-1", update_training_job, miss]
+  - ["Is the MCP server healthy?", health_check, miss]
+  - ["Show recent errors from the MCP server", get_server_logs, top3]
+  - ["Describe the TrainJob custom resource definition", inspect_crd, miss]
+  - ["Is the trainer controller pod running?", inspect_controller, top3]
+  - ["Change the image in the torchtune runtime", patch_runtime, top3]
+  - ["Create a new ClusterTrainingRuntime", create_runtime, top1]
+  - ["Remove the old runtime", delete_runtime, miss]
