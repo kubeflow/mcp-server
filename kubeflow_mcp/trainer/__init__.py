@@ -440,7 +440,8 @@ CLIENT_TOOL_PERMISSIONS: dict[str, tuple[ToolPermission, ...]] = {
     "check_compatibility": (_CRD_GET, _NODES_LIST),
     "get_cluster_resources": (_NODES_LIST,),
     "estimate_resources": (),  # reads model configs from Hugging Face only
-    "fine_tune": (_NODES_LIST, *_JOB_CREATE),  # nodes: the GPU check
+    # The preview's GPU check also lists nodes, but skips the check when that fails.
+    "fine_tune": _JOB_CREATE,
     "run_custom_training": _JOB_CREATE,
     "run_container_training": _JOB_CREATE,
     "list_training_jobs": (
