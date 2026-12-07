@@ -536,3 +536,37 @@ def test_find_tools_listing_all_points_to_parameter_lookup():
 
     assert all("parameters" not in t for t in result["tools"])
     assert "parameters" in result["hint"]
+
+
+def _keyword_names(query: str, top_k: int = 3) -> list[str]:
+    return [t["name"] for t in dynamic_tools._keyword_search(query, top_k)["tools"]]
+
+
+def test_keyword_search_ignores_common_words():
+    dynamic_tools.init_dynamic_tools([probe_tool, failing_tool], {})
+
+    # Every word but "probe" is a stop word, so only probe_tool matches.
+    assert _keyword_names("Is the probe for my job?") == ["probe_tool"]
+    assert _keyword_names("is the my") == []
+
+
+@pytest.mark.parametrize(
+    ("query", "expected", "top"),
+    [
+        # From #680: fine_tune used to come first for these.
+        ("Is the MCP server healthy?", "health_check", 1),
+        ("Delete the job llama-ft-1", "delete_training_job", 1),
+        ("Pause training job llama-ft-1", "update_training_job", 3),
+        # A common word ("training") must not push out the tool the query names.
+        ("Which training runtimes are installed?", "list_runtimes", 1),
+        ("Launch a training job from my docker image", "run_container_training", 1),
+    ],
+)
+def test_keyword_search_ranks_real_trainer_tools(monkeypatch, query, expected, top):
+    from kubeflow_mcp.core import policy
+    from kubeflow_mcp.core.server import create_server
+
+    monkeypatch.setattr(policy, "_get_cached_policy", lambda: {})
+    create_server(persona="platform-admin", mode="semantic")
+
+    assert expected in _keyword_names(query)[:top]
