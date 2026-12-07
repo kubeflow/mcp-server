@@ -218,6 +218,11 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `--log-format` | `console` \| `json` | Auto-detected if omitted |
 | `--no-banner` | flag | Suppress the startup banner |
 
+You can ask `find_tools` a question in plain language. For example, “Is the MCP server
+healthy?” brings up `health_check`. When embeddings are unavailable, `find_tools` looks
+for keywords, gives matches in tool names more weight, and skips common words like
+“the” and “my.”
+
 <details>
 <summary><b>Environment Variables & HTTP Authentication</b></summary>
 

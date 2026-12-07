@@ -25,8 +25,9 @@ from fastmcp import Client, FastMCP
 from pydantic import Field
 
 from kubeflow_mcp.common.constants import ErrorCode
-from kubeflow_mcp.core import dynamic_tools
+from kubeflow_mcp.core import dynamic_tools, policy
 from kubeflow_mcp.core.resilience import CircuitState, get_breaker
+from kubeflow_mcp.core.server import create_server
 
 _calls: list[str] = []
 
@@ -77,6 +78,37 @@ def test_find_tools_falls_back_to_keywords_when_model_cannot_load(offline_model)
 
     assert result["mode"] == "keyword_fallback"
     assert result["tools"][0]["name"] == "probe_tool"
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("Is the MCP server healthy?", "health_check"),
+        ("Delete the job llama-ft-1", "delete_training_job"),
+        ("Suspend training job llama-ft-1", "update_training_job"),
+    ],
+)
+def test_find_tools_ranks_keyword_requests(
+    monkeypatch: pytest.MonkeyPatch, offline_model: list[int], query: str, expected: str
+) -> None:
+    monkeypatch.setattr(policy, "_effective_persona", "readonly")
+    create_server(persona="platform-admin", mode="semantic")
+
+    result = dynamic_tools.find_tools(query, top_k=3)
+
+    assert result["mode"] == "keyword_fallback"
+    assert result["tools"][0]["name"] == expected
+
+
+@pytest.mark.parametrize("query", ["Is this the one?", "rob", "?!"])
+def test_keyword_search_ignores_unmatched_queries(offline_model: list[int], query: str) -> None:
+    assert dynamic_tools.find_tools(query)["tools"] == []
+
+
+def test_keyword_search_breaks_ties_by_name(offline_model: list[int]) -> None:
+    result = dynamic_tools.find_tools("tool tool", top_k=1)
+
+    assert [tool["name"] for tool in result["tools"]] == ["failing_tool"]
 
 
 @pytest.fixture
