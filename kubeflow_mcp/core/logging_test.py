@@ -215,6 +215,23 @@ class TestRedactText:
     def test_plain_message_untouched(self):
         assert _redact_text("tool_call completed in 12ms") == "tool_call completed in 12ms"
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "fetching from https://user:FAKEpw@pypi.corp/simple",
+            "connect postgres://app:FAKEpw@db:5432/prod failed",
+        ],
+    )
+    def test_url_password_removed(self, text):
+        # A password inside a URL has no credential key before it; the value-level
+        # pass must still catch it.
+        result = _redact_text(text)
+        assert "FAKEpw" not in result
+        assert ":***@" in result
+
+    def test_url_without_credentials_untouched(self):
+        assert _redact_text("GET https://pypi.org/simple ok") == "GET https://pypi.org/simple ok"
+
     def test_word_ending_in_keyword_not_matched(self):
         # image_pull_secrets is a parameter name, not a credential assignment.
         assert _redact_text("image_pull_secrets not set") == "image_pull_secrets not set"

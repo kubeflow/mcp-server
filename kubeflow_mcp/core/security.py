@@ -531,6 +531,20 @@ _SENSITIVE_SUBSTRINGS = {
 }
 _SAFE_KEYS = {"public_key", "keyword", "key_format", "key_name"}
 
+# A password embedded in a URL (``scheme://user:password@host``, or with an empty
+# user as in ``redis://:password@host``) has no credential key in front of it, so the
+# per-key checks below never see it. Mask the password while keeping the scheme,
+# user, and host readable. Lengths are bounded so the pattern cannot backtrack badly
+# on a long non-matching string.
+_URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^\s:/@]{0,256}):[^\s/@]{1,256}@")
+
+
+def _mask_value(value: Any) -> Any:
+    """Mask credentials embedded inside a scalar value (currently URL passwords)."""
+    if isinstance(value, str):
+        return _URL_CREDENTIALS.sub(r"\1:***@", value)
+    return value
+
 
 def is_sensitive_key(key: str) -> bool:
     """Return True when a key names a credential, e.g. ``api_key`` or ``accessToken``.
@@ -552,16 +566,26 @@ def mask_sensitive_data(data: dict[str, Any]) -> dict[str, Any]:
     """Mask sensitive fields in data for logging."""
     result: dict[str, Any] = {}
 
+    # Kubernetes EnvVar shape: ``{"name": "<SECRET_NAME>", "value": "<secret>"}``.
+    # The credential's identity is in ``name``; its value sits under the harmless
+    # key ``value``, which the per-key check below would otherwise pass through.
+    name = data.get("name")
+    env_secret = isinstance(name, str) and is_sensitive_key(name) and "value" in data
+
     for k, v in data.items():
-        if k.lower() in _SAFE_KEYS:
+        if k == "value" and env_secret:
+            result[k] = "***"
+        elif k.lower() in _SAFE_KEYS:
             result[k] = v
         elif is_sensitive_key(k):
             result[k] = "***"
         elif isinstance(v, dict):
             result[k] = mask_sensitive_data(v)
         elif isinstance(v, list):
-            result[k] = [mask_sensitive_data(i) if isinstance(i, dict) else i for i in v]
+            result[k] = [
+                mask_sensitive_data(i) if isinstance(i, dict) else _mask_value(i) for i in v
+            ]
         else:
-            result[k] = v
+            result[k] = _mask_value(v)
 
     return result

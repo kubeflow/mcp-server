@@ -511,6 +511,51 @@ def test_mask_sensitive_data_recurses_into_lists():
     assert result["items"][1]["model"] == "y"
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://user:FAKEpw@pypi.corp/simple",
+        "postgres://app:FAKEpw@db:5432/prod",
+        "s3://AKIA:FAKEpw@bucket/model",
+        "rediss://default:FAKEpw@cache:6379/0",
+        "redis://:FAKEpw@cache:6379/0",
+    ],
+)
+def test_mask_sensitive_data_masks_password_in_url_value(value):
+    """A password in a URL has no credential key in front of it, so it must be
+    masked by value, not by key name."""
+    result = mask_sensitive_data({"endpoint": value})
+    assert "FAKEpw" not in result["endpoint"]
+    assert result["endpoint"].count(":***@") == 1
+    assert result["endpoint"].startswith(value.split("://", 1)[0] + "://")
+
+
+def test_mask_sensitive_data_keeps_url_without_credentials():
+    url = "https://pypi.org/simple"
+    assert mask_sensitive_data({"index": url})["index"] == url
+
+
+def test_mask_sensitive_data_masks_password_in_url_inside_list():
+    result = mask_sensitive_data({"pip_index_urls": ["https://u:FAKEpw@pypi.corp/simple"]})
+    assert "FAKEpw" not in result["pip_index_urls"][0]
+
+
+def test_mask_sensitive_data_masks_k8s_env_pair_with_sensitive_name():
+    """Kubernetes EnvVar entries carry the name in ``name`` and the secret in
+    ``value``; the credential name is not a dict key, so mask by the name field."""
+    result = mask_sensitive_data(
+        {
+            "env": [
+                {"name": "AWS_SECRET_ACCESS_KEY", "value": "FAKEpw"},
+                {"name": "LR", "value": "0.1"},
+            ]
+        }
+    )
+    assert result["env"][0]["value"] == "***"
+    assert result["env"][0]["name"] == "AWS_SECRET_ACCESS_KEY"
+    assert result["env"][1] == {"name": "LR", "value": "0.1"}
+
+
 def test_mask_sensitive_data_masks_sensitive_exact_fields() -> None:
     """Regression from main: bare token / api_token / S3 secret keys must mask."""
     data = {

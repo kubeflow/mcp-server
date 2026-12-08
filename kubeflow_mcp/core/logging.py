@@ -24,7 +24,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
-from kubeflow_mcp.core.security import is_sensitive_key, mask_sensitive_data
+from kubeflow_mcp.core.security import _mask_value, is_sensitive_key, mask_sensitive_data
 from kubeflow_mcp.core.telemetry import current_trace_ids
 
 correlation_id: ContextVar[str] = ContextVar("correlation_id", default="")
@@ -58,7 +58,9 @@ def _redact_text(text: str) -> str:
         pieces.append("***")
         pos = value.end()
     pieces.append(text[pos:])
-    return "".join(pieces)
+    # Catch passwords embedded in URLs (scheme://user:password@host), which have no
+    # credential key in front of them for the loop above to key off.
+    return _mask_value("".join(pieces))
 
 
 def _redact_dict(d: Any) -> Any:
