@@ -652,10 +652,12 @@ class TestCheckTrainerCrd:
         assert MIN_TRAINER_CRD_VERSION in blockers[0]
 
     def test_check_trainer_crd_fails_when_not_installed(self):
+        from kubernetes.client.exceptions import ApiException
+
         checks = {}
         blockers = []
         api_ext_v1 = MagicMock()
-        api_ext_v1.read_custom_resource_definition.side_effect = RuntimeError("CRD not found")
+        api_ext_v1.read_custom_resource_definition.side_effect = ApiException(status=404)
 
         with patch("kubernetes.client.ApiextensionsV1Api", return_value=api_ext_v1):
             installed = _check_trainer_crd(
@@ -670,6 +672,30 @@ class TestCheckTrainerCrd:
         assert checks["trainer_api_version"]["status"] == "fail"
         assert len(blockers) == 1
         assert "Kubeflow Trainer CRD not installed" in blockers[0]
+
+    def test_check_trainer_crd_reports_unreachable_api_server(self, caplog):
+        from urllib3.exceptions import MaxRetryError
+
+        checks = {}
+        blockers = []
+        api_ext_v1 = MagicMock()
+        api_ext_v1.read_custom_resource_definition.side_effect = MaxRetryError(
+            pool=None, url="/apis/apiextensions.k8s.io/v1"
+        )
+
+        with patch("kubernetes.client.ApiextensionsV1Api", return_value=api_ext_v1):
+            installed = _check_trainer_crd(
+                checks,
+                blockers,
+                get_custom_objects_api=lambda: MagicMock(api_client=MagicMock()),
+                timeout=5,
+            )
+
+        assert installed is False
+        assert checks["trainer_api_version"]["error"] == "CRD could not be read"
+        assert len(blockers) == 1
+        assert blockers[0].startswith("Cannot check Kubeflow Trainer CRD:")
+        assert "cannot read the Trainer CRD" in caplog.text
 
 
 # ─── _check_sdk_version edge cases ──────────────────────────────────────────
@@ -1200,6 +1226,9 @@ def test_compatibility_classifies_required_api_failures(
         assert result["data"]["compatible"] is False
         key = "kubernetes_version" if check == "version" else "trainer_crd"
         assert result["data"]["checks"][key]["status"] == "fail"
+        if check == "crd":
+            expected = "CRD not installed" if status == 404 else "Cannot check Kubeflow Trainer CRD"
+            assert any(expected in blocker for blocker in result["data"]["blockers"])
 
 
 @pytest.mark.parametrize("step", range(4), ids=["compatibility", "cluster", "estimate", "runtimes"])
