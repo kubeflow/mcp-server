@@ -111,9 +111,11 @@ class ToolPermission(NamedTuple):
     group: str  # "" is the core API group
     resource: str  # plural, optionally with a subresource, e.g. "pods/log"
     cluster_wide: bool = False  # cluster-scoped, or across all namespaces
-    # Parameter that triggers the request; None means every call makes it.
+    # Parameter that triggers the request; None means every call makes it. A call sets
+    # a boolean parameter when it is true, and any other parameter when it is not None
+    # (an empty string counts as set).
     when: str | None = None
-    # Parameter whose absence triggers the request (it is skipped when the argument is set).
+    # Parameter whose absence triggers the request: it is skipped when the call sets it.
     unless: str | None = None
     # Parameter holding the name of the object requested, so RBAC rules limited by
     # resourceNames can match. Set only when a given argument is used unchanged; when
