@@ -155,6 +155,86 @@ def test_load_config_env_overrides_file(tmp_path):
     assert cfg.server.persona == "platform-admin"
 
 
+@pytest.mark.parametrize("field", ["allowed_hosts", "allowed_origins"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "localhost",
+        123,
+        True,
+        None,
+        {"host": "localhost"},
+        ["localhost", 123],
+        ["localhost", None],
+        [["localhost"]],
+    ],
+    ids=[
+        "string",
+        "integer",
+        "boolean",
+        "null",
+        "mapping",
+        "mixed-list",
+        "null-item",
+        "nested-list",
+    ],
+)
+def test_load_config_rejects_invalid_security_allowlists_in_file(
+    tmp_path, monkeypatch, field, value
+):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump({"security": {field: value}}))
+    monkeypatch.delenv("KUBEFLOW_MCP_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("KUBEFLOW_MCP_ALLOWED_ORIGINS", raising=False)
+
+    with pytest.raises(
+        ValueError,
+        match=rf"security\.{field} in configuration must be a list of strings",
+    ):
+        load_config(config_path=config_file)
+
+
+@pytest.mark.parametrize("field", ["allowed_hosts", "allowed_origins"])
+def test_load_config_accepts_security_allowlist_in_file(tmp_path, monkeypatch, field):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump({"security": {field: ["localhost", "example.com:*"]}}))
+    monkeypatch.delenv("KUBEFLOW_MCP_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("KUBEFLOW_MCP_ALLOWED_ORIGINS", raising=False)
+
+    cfg = load_config(config_path=config_file)
+
+    assert getattr(cfg.security, field) == ["localhost", "example.com:*"]
+
+
+@pytest.mark.parametrize(
+    ("field", "env_name", "env_value", "expected"),
+    [
+        (
+            "allowed_hosts",
+            "KUBEFLOW_MCP_ALLOWED_HOSTS",
+            "mcp.example.com, mcp.example.com:*",
+            ["mcp.example.com", "mcp.example.com:*"],
+        ),
+        (
+            "allowed_origins",
+            "KUBEFLOW_MCP_ALLOWED_ORIGINS",
+            "https://mcp.example.com",
+            ["https://mcp.example.com"],
+        ),
+    ],
+)
+def test_load_config_env_overrides_invalid_security_allowlist_in_file(
+    tmp_path, monkeypatch, field, env_name, env_value, expected
+):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump({"security": {field: "localhost"}}))
+    monkeypatch.setenv(env_name, env_value)
+
+    cfg = load_config(config_path=config_file)
+
+    assert getattr(cfg.security, field) == expected
+
+
 @pytest.mark.parametrize(
     ("contents", "message"),
     [
