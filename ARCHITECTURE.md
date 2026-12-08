@@ -354,7 +354,11 @@ narrows what a caller can do.
 - **Caller.** User and groups come from the verified JWT: claims `sub` and `groups` by
   default (`authz.user_claim`, `authz.groups_claim`), with optional `authz.username_prefix` /
   `authz.groups_prefix` to match the API server's `--oidc-username-prefix` /
-  `--oidc-groups-prefix`, plus `system:authenticated`. Names Kubernetes reserves are never
+  `--oidc-groups-prefix`, plus `system:authenticated`. The prefixes must name users and
+  groups exactly as the API server does: without `--oidc-username-prefix`, it prefixes any
+  username claim other than `email` with the issuer URL and `#`, so set
+  `authz.username_prefix` to `<issuer URL>#` there, or RoleBindings will not match and
+  every call is refused. Names Kubernetes reserves are never
   taken from a token: a user starting with `system:` is refused and such groups are dropped,
   so a token cannot claim `system:masters` or a ServiceAccount. The mode needs JWT auth: the
   server refuses to start with it under stdio, a shared API key, or no auth.
@@ -371,8 +375,13 @@ narrows what a caller can do.
   cannot be resolved refuses the call.
 - **Cache.** A decision is reused for the same caller, permission and object for `authz.cache_ttl`
   seconds (default 30, `0` turns it off), so an RBAC change can take that long to apply.
-- **Audit.** Refusals are logged as `authz_denied` / `authz_unavailable` events with
-  `"audit": true`, the user and the missing permissions.
+- **Rate limit.** Reviews sent to the API server are limited at the server's
+  `resilience.rate_limit` / `rate_capacity`, counted per review, apart from the tool-call
+  limit (a refused call never reaches that one). Cached answers do not count. When the
+  limit is reached the call is refused with `RATE_LIMITED`.
+- **Audit.** Refusals are logged as `authz_denied`, `authz_unavailable` and
+  `authz_rate_limited` events with `"audit": true` and the user; `authz_denied` also lists
+  the missing permissions.
 
 The server's own account needs one more rule:
 

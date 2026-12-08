@@ -41,6 +41,8 @@ Example config file (~/.kubeflow-mcp.yaml):
             mode: sar                 # none (default) or sar
             # user_claim: sub
             # groups_claim: groups
+            # username_prefix: ""     # as the API server's --oidc-username-prefix
+            # groups_prefix: ""       # as the API server's --oidc-groups-prefix
             # cache_ttl: 30
 
         resilience:
