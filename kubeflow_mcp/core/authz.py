@@ -211,6 +211,7 @@ class SubjectAccessReviewer:
         self._clock = clock
         self._limiter = limiter
         self._cache: dict[tuple[Any, ...], tuple[float, bool]] = {}
+        self._evicted_at = float("-inf")
         self._lock = threading.Lock()
 
     def missing(self, identity: CallerIdentity, checks: list[Check]) -> list[str]:
@@ -231,16 +232,19 @@ class SubjectAccessReviewer:
         allowed = self._ask(identity, check)
         if self._ttl > 0:
             with self._lock:
-                if len(self._cache) >= MAX_CACHE_ENTRIES:
-                    self._evict(now)
                 # Reviews run outside the lock: one that started earlier (say, before a
                 # permission was revoked) must not replace the answer of a later one.
+                # An eviction since this review started may have dropped that later
+                # answer, so such a review is not cached at all.
                 stored = self._cache.get(key)
-                if stored is None or stored[0] <= now:
+                if now > self._evicted_at and (stored is None or stored[0] <= now):
+                    if stored is None and len(self._cache) >= MAX_CACHE_ENTRIES:
+                        self._evict()
                     self._cache[key] = (now, allowed)
         return allowed
 
-    def _evict(self, now: float) -> None:
+    def _evict(self) -> None:
+        now = self._evicted_at = self._clock()
         self._cache = {k: v for k, v in self._cache.items() if now - v[0] < self._ttl}
         if len(self._cache) >= MAX_CACHE_ENTRIES:
             self._cache.clear()

@@ -301,29 +301,40 @@ class TestReviewer:
         reviewer = SubjectAccessReviewer(lambda: PartlyFailedApi(), cache_ttl=0)
         assert reviewer.missing(ALICE, [Check(GET_JOB, "ns")]) == []
 
-    def test_an_older_review_does_not_replace_a_newer_answer(self):
-        """A slow allow that started before a revocation must not overwrite the later deny."""
+    @pytest.mark.parametrize("full_cache", [False, True])
+    def test_an_older_review_does_not_replace_a_newer_answer(self, full_cache, monkeypatch):
+        """A slow allow that started before a revocation must not overwrite the later deny,
+        also when storing it finds the cache full and evicts that deny."""
+        if full_cache:
+            monkeypatch.setattr("kubeflow_mcp.core.authz.MAX_CACHE_ENTRIES", 2)
         now = [0.0]
         reviewer = None
+        slow = []
 
         class RevokedMidwayApi(FakeAuthorizationApi):
             def create_subject_access_review(self, review, **kwargs):
-                if not self.reviews:
+                if not slow and review.spec.resource_attributes.namespace == "ns":
+                    slow.append(review)
                     self.reviews.append(review)
                     # While this (allowing) review is in flight, the permission is
                     # revoked and a later call stores the new answer.
                     now[0] = 5.0
                     self.allowed = set()
                     assert reviewer.missing(ALICE, [Check(GET_JOB, "ns")]) != []
+                    if full_cache:  # another call fills the cache, which drops that deny
+                        reviewer.missing(ALICE, [Check(GET_JOB, "third")])
+                        assert len(reviewer._cache) == 1
                     return SimpleNamespace(status=SimpleNamespace(allowed=True, denied=False))
                 return super().create_subject_access_review(review, **kwargs)
 
         api = RevokedMidwayApi(allowed={("alice", "get", "trainjobs", "ns")})
         reviewer = SubjectAccessReviewer(lambda: api, cache_ttl=30, clock=lambda: now[0])
+        if full_cache:
+            reviewer.missing(ALICE, [Check(GET_JOB, "other")])
         reviewer.missing(ALICE, [Check(GET_JOB, "ns")])
         now[0] = 6.0
         assert reviewer.missing(ALICE, [Check(GET_JOB, "ns")]) != []
-        assert len(api.reviews) == 2
+        assert len(api.reviews) == (5 if full_cache else 2)
 
     def test_cache_reuses_a_decision_until_it_expires(self):
         api = FakeAuthorizationApi(allowed={("alice", "get", "trainjobs", "ns")})
