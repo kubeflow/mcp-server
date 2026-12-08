@@ -395,6 +395,9 @@ class SarAuthorizationMiddleware(Middleware):
     ) -> list[str]:
         resolver = self._resolvers.get(tool) or _no_default_namespace
         try:
+            namespace_of = _NAMESPACE_ARGUMENT.get(tool)
+            if namespace_of is not None:
+                arguments = {**arguments, "namespace": namespace_of(arguments)}
             checks = required_checks(
                 self._permissions[tool], arguments, resolver, self._bool_params.get(tool, ())
             )
@@ -421,6 +424,19 @@ def _namespace_resolvers() -> dict[str, Callable[[str | None], str]]:
         "pipelines": utils.get_pipelines_effective_namespace,
         "optimizer": utils.get_optimizer_effective_namespace,
     }
+
+
+def _spec_namespace(arguments: Mapping[str, Any]) -> Any:
+    from kubeflow_mcp.optimizer.api.optimization import spec_target_namespace
+
+    return spec_target_namespace(arguments.get("namespace"), arguments.get("spec"))
+
+
+# Tools that can take their namespace from another argument: the check reviews the
+# namespace the tool will use, worked out by the tool's own function.
+_NAMESPACE_ARGUMENT: dict[str, Callable[[Mapping[str, Any]], Any]] = {
+    "create_hpo_experiment_from_spec": _spec_namespace,
+}
 
 
 def _controller_namespace(namespace: str | None) -> str | None:
