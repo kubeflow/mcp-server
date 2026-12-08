@@ -43,6 +43,7 @@ from pydantic import TypeAdapter, ValidationError
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import ToolError, ToolPermission
 from kubeflow_mcp.core.config import AuthzConfig
+from kubeflow_mcp.core.resilience import RateLimiter
 from kubeflow_mcp.core.security import validate_namespace
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,10 @@ class Check(NamedTuple):
 
 class AuthzError(Exception):
     """A decision could not be made, so the call is refused."""
+
+
+class ReviewsRateLimited(AuthzError):
+    """Too many reviews were sent recently; the call is refused, not denied."""
 
 
 class InvalidArguments(ValueError):
@@ -187,17 +192,24 @@ def describe(permission: ToolPermission, namespace: str | None, name: str | None
 
 
 class SubjectAccessReviewer:
-    """Ask the API server whether a caller may make a request, with a short cache."""
+    """Ask the API server whether a caller may make a request, with a short cache.
+
+    Callers choose namespaces and object names, so they decide which checks miss the
+    cache. ``limiter`` bounds the reviews that actually reach the API server; a call
+    that would need one more is refused as rate limited. Cached answers are free.
+    """
 
     def __init__(
         self,
         api_factory: Callable[[], Any],
         cache_ttl: float,
         clock: Callable[[], float] = time.monotonic,
+        limiter: RateLimiter | None = None,
     ) -> None:
         self._api_factory = api_factory
         self._ttl = cache_ttl
         self._clock = clock
+        self._limiter = limiter
         self._cache: dict[tuple[Any, ...], tuple[float, bool]] = {}
         self._lock = threading.Lock()
 
@@ -214,6 +226,8 @@ class SubjectAccessReviewer:
                 hit = self._cache.get(key)
             if hit is not None and now - hit[0] < self._ttl:
                 return hit[1]
+        if self._limiter is not None and not self._limiter.acquire():
+            raise ReviewsRateLimited("too many authorization checks, retry after a brief pause")
         allowed = self._ask(identity, check)
         if self._ttl > 0:
             with self._lock:
@@ -348,9 +362,16 @@ class SarAuthorizationMiddleware(Middleware):
             missing = await anyio.to_thread.run_sync(self._check, tool, arguments, identity)
         except InvalidArguments as e:
             return _refuse(str(e), error_code=ErrorCode.VALIDATION_ERROR)
+        except ReviewsRateLimited as e:
+            logger.warning(
+                "authz_rate_limited",
+                extra={"audit": True, "tool": tool, "user": identity.user, "error": str(e)},
+            )
+            return _refuse(f"Cannot authorize '{tool}': {e}", error_code=ErrorCode.RATE_LIMITED)
         except AuthzError as e:
             logger.warning(
-                "authz_unavailable", extra={"audit": True, "tool": tool, "error": str(e)}
+                "authz_unavailable",
+                extra={"audit": True, "tool": tool, "user": identity.user, "error": str(e)},
             )
             return _refuse(f"Cannot authorize '{tool}': {e}")
         if missing:
@@ -422,8 +443,12 @@ def build_authz_middleware(
     loaded_modules: Mapping[str, Any],
     auth_provider: Any,
     registered: Collection[str],
+    review_limiter: RateLimiter | None = None,
 ) -> SarAuthorizationMiddleware:
     """Build the middleware for the loaded clients; refuse a setup that cannot work.
+
+    ``review_limiter`` bounds the SubjectAccessReviews sent to the API server. A call
+    the check refuses never reaches the tools' rate limiter, so this one is separate.
 
     Raises:
         ValueError: when there is no per-caller identity to check (no auth, or a shared
@@ -463,7 +488,7 @@ def build_authz_middleware(
         config,
         permissions,
         tool_resolvers,
-        SubjectAccessReviewer(get_authorization_api, config.cache_ttl),
+        SubjectAccessReviewer(get_authorization_api, config.cache_ttl, limiter=review_limiter),
         _verified_claims,
         bool_params,
     )

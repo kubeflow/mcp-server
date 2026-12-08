@@ -24,6 +24,7 @@ from kubeflow_mcp.core.authz import (
     CallerIdentity,
     Check,
     InvalidArguments,
+    ReviewsRateLimited,
     SarAuthorizationMiddleware,
     SubjectAccessReviewer,
     _controller_namespace,
@@ -32,6 +33,7 @@ from kubeflow_mcp.core.authz import (
     required_checks,
 )
 from kubeflow_mcp.core.config import AuthzConfig
+from kubeflow_mcp.core.resilience import RateLimiter
 
 DELETE_JOB = ToolPermission("delete", "trainer.kubeflow.org", "trainjobs")
 GET_JOB = ToolPermission("get", "trainer.kubeflow.org", "trainjobs")
@@ -363,6 +365,21 @@ class TestReviewer:
             reviewer.missing(ALICE, [Check(GET_JOB, f"ns-{i}")])
         assert len(reviewer._cache) <= 10
 
+    def test_limiter_bounds_reviews_sent_but_not_cached_answers(self):
+        api = FakeAuthorizationApi(allowed={("alice", "get", "trainjobs", "ns")})
+        reviewer = SubjectAccessReviewer(
+            lambda: api,
+            cache_ttl=30,
+            clock=lambda: 0.0,
+            limiter=RateLimiter(rate=0.001, capacity=2),
+        )
+        for _ in range(5):  # one review, then cached answers that cost nothing
+            assert reviewer.missing(ALICE, [Check(GET_JOB, "ns")]) == []
+        reviewer.missing(ALICE, [Check(GET_JOB, "other")])
+        with pytest.raises(ReviewsRateLimited):
+            reviewer.missing(ALICE, [Check(GET_JOB, "third")])
+        assert len(api.reviews) == 2
+
     def test_zero_ttl_never_caches(self):
         api = FakeAuthorizationApi()
         reviewer = SubjectAccessReviewer(lambda: api, cache_ttl=0, clock=lambda: 0.0)
@@ -371,7 +388,7 @@ class TestReviewer:
         assert len(api.reviews) == 2
 
 
-def _server(api, claims, calls, empty=False):
+def _server(api, claims, calls, empty=False, limiter=None):
     """A server with one guarded tool, execute_tool and an unguarded meta-tool."""
     mcp = FastMCP("authz-test")
 
@@ -394,7 +411,7 @@ def _server(api, claims, calls, empty=False):
             AuthzConfig(mode="sar"),
             {"delete_training_job": (DELETE_JOB,), **({"find_tools": ()} if empty else {})},
             {"delete_training_job": _default_namespace},
-            SubjectAccessReviewer(lambda: api, cache_ttl=0),
+            SubjectAccessReviewer(lambda: api, cache_ttl=0, limiter=limiter),
             lambda: claims,
         )
     )
@@ -491,19 +508,47 @@ class TestMiddleware:
         assert result.is_error and calls == []
         assert "no usable verified identity" in result.structured_content["error"]
 
-    async def test_review_failure_refuses_the_call(self):
+    async def test_review_failure_refuses_the_call(self, caplog):
         calls = []
         error = RuntimeError("HTTP response body: internal detail")
         mcp = _server(FakeAuthorizationApi(error=error), {"sub": "alice"}, calls)
-        async with Client(mcp) as client:
-            result = await client.call_tool(
-                "delete_training_job", {"name": "j", "namespace": "team-a"}, raise_on_error=False
-            )
+        with caplog.at_level("WARNING", logger="kubeflow_mcp.core.authz"):
+            async with Client(mcp) as client:
+                result = await client.call_tool(
+                    "delete_training_job",
+                    {"name": "j", "namespace": "team-a"},
+                    raise_on_error=False,
+                )
         assert result.is_error and calls == []
         assert result.structured_content["error_code"] == "PERMISSION_DENIED"
         # The API server's response stays in the server log, not in the refusal.
         assert "internal detail" not in str(result.structured_content)
         assert "internal detail" not in result.content[0].text
+        records = [r for r in caplog.records if r.getMessage() == "authz_unavailable"]
+        assert len(records) == 1 and records[0].audit is True and records[0].user == "alice"
+
+    async def test_too_many_reviews_refuse_the_call_as_rate_limited(self, caplog):
+        """New namespaces always miss the cache, so the reviews they cost are limited."""
+        calls = []
+        api = FakeAuthorizationApi(ALLOW_ALICE)
+        limiter = RateLimiter(rate=0.001, capacity=2)
+        mcp = _server(api, {"sub": "bob"}, calls, limiter=limiter)
+        with caplog.at_level("WARNING", logger="kubeflow_mcp.core.authz"):
+            async with Client(mcp) as client:
+                codes = [
+                    (
+                        await client.call_tool(
+                            "delete_training_job",
+                            {"name": "j", "namespace": f"ns-{i}"},
+                            raise_on_error=False,
+                        )
+                    ).structured_content["error_code"]
+                    for i in range(4)
+                ]
+        assert codes == ["PERMISSION_DENIED", "PERMISSION_DENIED", "RATE_LIMITED", "RATE_LIMITED"]
+        assert len(api.reviews) == 2 and calls == []
+        records = [r for r in caplog.records if r.getMessage() == "authz_rate_limited"]
+        assert len(records) == 2 and records[0].audit is True and records[0].user == "bob"
 
     async def test_execute_tool_cannot_reach_a_tool_this_server_did_not_register(self):
         """The registry behind execute_tool is process-wide; another server's tool is refused."""

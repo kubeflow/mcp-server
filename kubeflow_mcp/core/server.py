@@ -549,8 +549,15 @@ def create_server(  # noqa: C901
     # not reveal what it would need. Raises here, at startup, without JWT auth.
     authz_middleware = None
     if authz is not None and authz.mode == "sar":
+        # Same rate as tool calls, counted per review sent: refused calls never reach
+        # the tools' limiter, so without this a caller could send reviews unbounded.
+        review_limiter = (
+            RateLimiter(rate=_rate_limiter.rate, capacity=_rate_limiter.capacity)
+            if _rate_limiter is not None
+            else None
+        )
         authz_middleware = build_authz_middleware(
-            authz, loaded_modules, auth_provider, final_allowed
+            authz, loaded_modules, auth_provider, final_allowed, review_limiter
         )
     mcp_kwargs: dict[str, Any] = {"instructions": instructions}
     if auth_provider is not None:

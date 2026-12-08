@@ -147,6 +147,24 @@ async def test_hidden_tool_is_not_checked(mode, k8s, rbac):
     assert rbac.reviews == [] and k8s.calls == []
 
 
+async def test_refused_calls_cannot_send_reviews_without_limit(k8s, rbac, monkeypatch):
+    """A refused call never reaches the tools' rate limiter, so its reviews are limited."""
+    from kubeflow_mcp.core import server as server_module
+    from kubeflow_mcp.core.resilience import RateLimiter
+
+    monkeypatch.setattr(server_module, "_rate_limiter", RateLimiter(rate=0.001, capacity=3))
+    server = _server("bob")
+    codes = []
+    for i in range(3):  # a new namespace each time, so the cache never helps
+        result = await _call(
+            server, "delete_training_job", {**DELETE, "namespace": f"ns-{i}"}, "full"
+        )
+        codes.append(payload(result).get("error_code"))
+    # delete_training_job needs two reviews (get, delete): the third token runs out mid-call.
+    assert codes == ["PERMISSION_DENIED", "RATE_LIMITED", "RATE_LIMITED"]
+    assert len(rbac.reviews) == 3 and k8s.calls == []
+
+
 async def test_call_without_a_verified_user_is_refused(k8s, rbac):
     result = await _call(_server(None), "list_training_jobs", {"namespace": "team-a"}, "full")
     assert payload(result).get("error_code") == "PERMISSION_DENIED"
