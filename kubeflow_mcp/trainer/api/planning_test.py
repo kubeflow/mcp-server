@@ -673,6 +673,30 @@ class TestCheckTrainerCrd:
         assert len(blockers) == 1
         assert "Kubeflow Trainer CRD not installed" in blockers[0]
 
+    def test_check_trainer_crd_reports_unreachable_api_server(self, caplog):
+        from urllib3.exceptions import MaxRetryError
+
+        checks = {}
+        blockers = []
+        api_ext_v1 = MagicMock()
+        api_ext_v1.read_custom_resource_definition.side_effect = MaxRetryError(
+            pool=None, url="/apis/apiextensions.k8s.io/v1"
+        )
+
+        with patch("kubernetes.client.ApiextensionsV1Api", return_value=api_ext_v1):
+            installed = _check_trainer_crd(
+                checks,
+                blockers,
+                get_custom_objects_api=lambda: MagicMock(api_client=MagicMock()),
+                timeout=5,
+            )
+
+        assert installed is False
+        assert checks["trainer_api_version"]["error"] == "CRD could not be read"
+        assert len(blockers) == 1
+        assert blockers[0].startswith("Cannot check Kubeflow Trainer CRD:")
+        assert "cannot read the Trainer CRD" in caplog.text
+
 
 # ─── _check_sdk_version edge cases ──────────────────────────────────────────
 

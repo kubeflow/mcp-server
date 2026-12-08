@@ -292,6 +292,7 @@ def _check_trainer_crd(
             raise
         checks["trainer_crd"] = {"status": "fail", "error": str(e)}
         if not has_k8s_status(e, 404):
+            logger.warning("pre_flight: cannot read the Trainer CRD", exc_info=True)
             checks["trainer_api_version"] = {"status": "fail", "error": "CRD could not be read"}
             blockers.append(f"Cannot check Kubeflow Trainer CRD: {e}")
             return False
