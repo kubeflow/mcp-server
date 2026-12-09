@@ -594,6 +594,55 @@ def test_from_spec_explicit_namespace_wins():
     assert result["config"]["metadata"]["namespace"] == "explicit"
 
 
+@pytest.mark.parametrize(
+    ("namespace", "in_spec", "expected"),
+    [(None, "team-b", "team-b"), ("team-c", "team-b", "team-c"), (None, None, "team-a")],
+)
+async def test_from_spec_is_reviewed_in_the_namespace_it_creates_in(namespace, in_spec, expected):
+    """With --authz sar, the review and the create use the same namespace: the argument,
+    else the manifest's, else the default."""
+    from types import SimpleNamespace
+
+    from fastmcp import Client, FastMCP
+
+    from kubeflow_mcp.core.authz import SarAuthorizationMiddleware, SubjectAccessReviewer
+    from kubeflow_mcp.core.config import AuthzConfig
+    from kubeflow_mcp.optimizer import CLIENT_TOOL_PERMISSIONS
+
+    reviewed = []
+
+    class Api:
+        def create_subject_access_review(self, review, **kwargs):
+            reviewed.append(review.spec.resource_attributes.namespace)
+            return SimpleNamespace(status=SimpleNamespace(allowed=True, denied=False))
+
+    def default_namespace(ns):
+        return ns or "team-a"
+
+    mcp = FastMCP("authz-spec-test")
+    mcp.tool()(opt.create_hpo_experiment_from_spec)
+    mcp.add_middleware(
+        SarAuthorizationMiddleware(
+            AuthzConfig(mode="sar"),
+            CLIENT_TOOL_PERMISSIONS,
+            {"create_hpo_experiment_from_spec": default_namespace},
+            SubjectAccessReviewer(Api, cache_ttl=0),
+            lambda: {"sub": "alice"},
+        )
+    )
+    arguments = {"spec": _manifest(namespace=in_spec) if in_spec else _manifest()}
+    if namespace:
+        arguments["namespace"] = namespace
+    with (
+        patch(f"{_UTILS}.get_optimizer_effective_namespace", side_effect=default_namespace),
+        patch(f"{_UTILS}.get_custom_objects_api", return_value=MagicMock()),
+    ):
+        async with Client(mcp) as client:
+            result = await client.call_tool("create_hpo_experiment_from_spec", arguments)
+    assert reviewed == [expected]
+    assert result.structured_content["config"]["metadata"]["namespace"] == expected
+
+
 # ─── Trial image validation ─────────────────────────────────────────────────
 
 
