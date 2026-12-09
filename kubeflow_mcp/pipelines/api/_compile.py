@@ -213,7 +213,7 @@ class _PipelineCodeChecker:
         self.aliases: dict[str, str] = {}
         self.constants: dict[str, Any] = {}
         self.components: dict[str, dict[str, Any]] = {}
-        self.pipelines: list[tuple[ast.FunctionDef, dict[str, Any]]] = []
+        self.pipelines: list[tuple[ast.FunctionDef, dict[str, Any], list[dict[str, Any]]]] = []
         self.errors: list[str] = []
 
     # ── name resolution ────────────────────────────────────────────────────
@@ -342,7 +342,7 @@ class _PipelineCodeChecker:
         kind, options = self.decorator_kind(func)
         if func.name in self.aliases or func.name in self.constants or func.name in self.components:
             raise _CodeError(func, f"name '{func.name}' is defined twice")
-        self.check_signature(func)
+        parameters = self.check_signature(func)
         if kind == "component":
             self.components[func.name] = {
                 "name": func.name,
@@ -350,20 +350,31 @@ class _PipelineCodeChecker:
                 "packages_to_install": options.get("packages_to_install") or [],
             }
             return
-        self.pipelines.append((func, options))
+        self.pipelines.append((func, options, parameters))
         scope = {a.arg for a in [*func.args.args, *func.args.kwonlyargs]}
         _PipelineBodyChecker(self, scope).check_block(func.body, allow_docstring=True)
 
-    def check_signature(self, func: ast.FunctionDef) -> None:
+    def check_signature(self, func: ast.FunctionDef) -> list[dict[str, Any]]:
         args = func.args
         if args.vararg or args.kwarg or args.posonlyargs:
             raise _CodeError(func, f"'{func.name}' may only take named parameters")
         for arg in [*args.args, *args.kwonlyargs]:
             self.check_annotation(arg.annotation, func.name)
         self.check_annotation(func.returns, func.name)
-        for default in [*args.defaults, *args.kw_defaults]:
-            if default is not None:
-                self.static_value(default)
+        defaults = [None] * (len(args.args) - len(args.defaults)) + list(args.defaults)
+        params_with_defaults = [
+            *zip(args.args, defaults, strict=True),
+            *zip(args.kwonlyargs, args.kw_defaults, strict=True),
+        ]
+        return [
+            {
+                "name": arg.arg,
+                "type": ast.unparse(arg.annotation) if arg.annotation is not None else None,
+                "default": self.static_value(default) if default is not None else None,
+                "required": default is None,
+            }
+            for arg, default in params_with_defaults
+        ]
 
     def check_annotation(self, node: ast.AST | None, func_name: str) -> None:
         """Accept KFP parameter and artifact types; annotations run at definition time."""
@@ -667,21 +678,7 @@ def check_pipeline_code(code: Any) -> tuple[PipelineCodeSummary | None, ToolErro
             hint="Read pipelines://guides/authoring for the accepted pipeline shape",
         )
 
-    func, options = checker.pipelines[0]
-    defaults = [None] * (len(func.args.args) - len(func.args.defaults)) + list(func.args.defaults)
-    params_with_defaults = [
-        *zip(func.args.args, defaults, strict=True),
-        *zip(func.args.kwonlyargs, func.args.kw_defaults, strict=True),
-    ]
-    parameters = [
-        {
-            "name": arg.arg,
-            "type": ast.unparse(arg.annotation) if arg.annotation is not None else None,
-            "default": checker.static_value(default) if default is not None else None,
-            "required": default is None,
-        }
-        for arg, default in params_with_defaults
-    ]
+    func, options, parameters = checker.pipelines[0]
     safe, reason = is_safe_python_code(code)
     name = options.get("name")
     return PipelineCodeSummary(
@@ -793,7 +790,11 @@ def _read_compiled(output: str) -> tuple[CompiledPipeline | None, ToolError | No
 
 def _accelerator_count(resources: dict[str, Any]) -> int:
     accelerator = resources.get("accelerator") or {}
-    raw = accelerator.get("resourceCount") or accelerator.get("count") or 0
+    raw = accelerator.get("resourceCount")
+    if raw is None:
+        raw = accelerator.get("count")
+    if raw is None:
+        return 0
     if isinstance(raw, bool):
         return -1
     try:
