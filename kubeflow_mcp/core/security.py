@@ -534,9 +534,12 @@ _SAFE_KEYS = {"public_key", "keyword", "key_format", "key_name"}
 # A password embedded in a URL (``scheme://user:password@host``, or with an empty
 # user as in ``redis://:password@host``) has no credential key in front of it, so the
 # per-key checks below never see it. Mask the password while keeping the scheme,
-# user, and host readable. Lengths are bounded so the pattern cannot backtrack badly
-# on a long non-matching string.
-_URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^\s:/@]{0,256}):[^\s/@]{1,256}@")
+# user, and host readable. The user part stops at ``?`` and ``#``, so a query or a
+# fragment is not read as a user name; the password part accepts them, so an
+# unencoded one in a password is still masked. Neither part can contain ``/``, which
+# every ``://`` has, so a scan stops before the next candidate URL and matching stays
+# linear without a length cap.
+_URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^\s:/@?#]*):[^\s/@]+@")
 
 
 def _mask_value(value: Any) -> Any:
@@ -544,6 +547,19 @@ def _mask_value(value: Any) -> Any:
     if isinstance(value, str):
         return _URL_CREDENTIALS.sub(r"\1:***@", value)
     return value
+
+
+def _mask_list(items: list[Any]) -> list[Any]:
+    """Mask list elements. Lists can nest, e.g. in ``run_custom_training`` func_args."""
+    masked: list[Any] = []
+    for item in items:
+        if isinstance(item, dict):
+            masked.append(mask_sensitive_data(item))
+        elif isinstance(item, list):
+            masked.append(_mask_list(item))
+        else:
+            masked.append(_mask_value(item))
+    return masked
 
 
 def is_sensitive_key(key: str) -> bool:
@@ -582,9 +598,7 @@ def mask_sensitive_data(data: dict[str, Any]) -> dict[str, Any]:
         elif isinstance(v, dict):
             result[k] = mask_sensitive_data(v)
         elif isinstance(v, list):
-            result[k] = [
-                mask_sensitive_data(i) if isinstance(i, dict) else _mask_value(i) for i in v
-            ]
+            result[k] = _mask_list(v)
         else:
             result[k] = _mask_value(v)
 

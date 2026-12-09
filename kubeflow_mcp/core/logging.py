@@ -46,6 +46,10 @@ def _redact_text(text: str) -> str:
     the same check ``mask_sensitive_data`` uses. A value that follows a harmless
     key is still scanned, which is how ``user: password=hunter2`` gets caught.
     """
+    # Passwords embedded in URLs (scheme://user:password@host) have no credential
+    # key in front of them. Mask them first: a key inside the password, as in
+    # ``u:pw;token=x@host``, would otherwise take the ``@`` the URL pattern needs.
+    text = _mask_value(text)
     pieces: list[str] = []
     pos = 0
     for key in _REDACT_KEY.finditer(text):
@@ -58,9 +62,7 @@ def _redact_text(text: str) -> str:
         pieces.append("***")
         pos = value.end()
     pieces.append(text[pos:])
-    # Catch passwords embedded in URLs (scheme://user:password@host), which have no
-    # credential key in front of them for the loop above to key off.
-    return _mask_value("".join(pieces))
+    return "".join(pieces)
 
 
 def _redact_dict(d: Any) -> Any:

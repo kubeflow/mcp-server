@@ -232,6 +232,16 @@ class TestRedactText:
     def test_url_without_credentials_untouched(self):
         assert _redact_text("GET https://pypi.org/simple ok") == "GET https://pypi.org/simple ok"
 
+    def test_url_password_containing_a_key_removed(self):
+        # The URL pass runs first: a key pass running first would take ``token=...``
+        # up to the ``@`` and leave the start of the password in clear.
+        result = _redact_text("GET https://u:FAKEpw;token=x@host/path")
+        assert result == "GET https://u:***@host/path"
+
+    def test_long_url_password_removed(self):
+        secret = "A" * 1000
+        assert _redact_text(f"connect https://u:{secret}@db/x") == "connect https://u:***@db/x"
+
     def test_word_ending_in_keyword_not_matched(self):
         # image_pull_secrets is a parameter name, not a credential assignment.
         assert _redact_text("image_pull_secrets not set") == "image_pull_secrets not set"

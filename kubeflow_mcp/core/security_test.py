@@ -556,6 +556,41 @@ def test_mask_sensitive_data_masks_k8s_env_pair_with_sensitive_name():
     assert result["env"][1] == {"name": "LR", "value": "0.1"}
 
 
+def test_mask_sensitive_data_masks_env_pair_in_nested_list():
+    """func_args values are arbitrary JSON, so an env entry can sit in a list of lists."""
+    pair = {"name": "AWS_SECRET_ACCESS_KEY", "value": "FAKEpw"}
+    result = mask_sensitive_data({"items": [[pair], ["https://u:FAKEpw@h"]]})
+    assert result == {
+        "items": [[{"name": "AWS_SECRET_ACCESS_KEY", "value": "***"}], ["https://u:***@h"]]
+    }
+
+
+def test_mask_sensitive_data_masks_long_url_credentials():
+    """No length cap: a long password (a JWT, say) or user name is still masked."""
+    password, user = "A" * 1000, "U" * 300
+    masked = mask_sensitive_data(
+        {"a": f"https://u:{password}@h/x", "b": f"https://{user}:FAKEpw@h/x"}
+    )
+    assert masked == {"a": "https://u:***@h/x", "b": f"https://{user}:***@h/x"}
+
+
+def test_url_credential_masking_stays_linear():
+    """Long input with no ``@``: a pattern that backtracks badly would take minutes."""
+    for text in ("a://" + "x" * 200_000, "a://:" + "x" * 200_000, "a://u:" * 50_000):
+        assert mask_sensitive_data({"u": text})["u"] == text
+
+
+@pytest.mark.parametrize("url", ["https://example.com?q=a:b@c", "https://example.com#a:b@c"])
+def test_mask_sensitive_data_keeps_query_and_fragment(url):
+    """``?`` and ``#`` end the authority, so what follows them is not a user name."""
+    assert mask_sensitive_data({"u": url})["u"] == url
+
+
+def test_mask_sensitive_data_masks_password_with_query_characters():
+    """An unencoded ``?`` or ``#`` inside a password does not end the match."""
+    assert mask_sensitive_data({"u": "https://u:FAKE?pw#1@h"})["u"] == "https://u:***@h"
+
+
 def test_mask_sensitive_data_masks_sensitive_exact_fields() -> None:
     """Regression from main: bare token / api_token / S3 secret keys must mask."""
     data = {
