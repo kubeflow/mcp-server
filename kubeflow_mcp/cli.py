@@ -259,6 +259,11 @@ def status() -> None:
 
             module = importlib.import_module(module_path)
             info = getattr(module, "MODULE_INFO", {})
+            # Clients behind an optional extra import their SDK lazily, so the module
+            # loads without it. Import the SDK client to see if the extra is installed.
+            if "extra" in info:
+                sdk_module, _, sdk_class = info["sdk_client"].rpartition(".")
+                getattr(importlib.import_module(sdk_module), sdk_class)
             status = info.get("status", "unknown")
             tools = len(getattr(module, "TOOLS", []))
             click.echo(f"  {name}: {status} ({tools} tools)")
