@@ -99,7 +99,10 @@ def _make_serve_mocks(config=None):
     mock_configure_circuit_breaker = MagicMock()
     mock_setup_tracing = MagicMock(return_value=False)
 
+    from kubeflow_mcp.core.server import CLIENT_MODULES
+
     fake_server_mod = MagicMock()
+    fake_server_mod.CLIENT_MODULES = CLIENT_MODULES
     fake_server_mod.create_server = mock_create_server
     fake_server_mod.configure_resilience = mock_configure_resilience
     fake_logging_mod = MagicMock()
@@ -155,6 +158,28 @@ def test_serve_rejects_unknown_persona_from_env_or_config():
 
     assert result.exit_code == 2
     assert "Unknown persona: bogus" in result.output
+    assert "Traceback" not in result.output
+    mock_create_server.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("args", "cfg_clients", "expected_unknown"),
+    [
+        (["serve", "--clients", "trainer,typo"], None, "typo"),
+        (["serve"], ["bogus"], "bogus"),
+    ],
+    ids=["cli-flag", "env-or-config"],
+)
+def test_serve_rejects_unknown_clients(args, cfg_clients, expected_unknown):
+    """Unknown client names fail fast with a usage error instead of starting degraded."""
+    cfg = _make_default_config(clients=cfg_clients) if cfg_clients is not None else None
+    _, mock_create_server, modules_patch = _make_serve_mocks(config=cfg)
+
+    with patch.dict(sys.modules, modules_patch):
+        result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 2
+    assert f"Unknown client(s): {expected_unknown}" in result.output
     assert "Traceback" not in result.output
     mock_create_server.assert_not_called()
 

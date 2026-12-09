@@ -124,7 +124,7 @@ def serve(
     from kubeflow_mcp.core.logging import setup_logging
     from kubeflow_mcp.core.policy import PolicyFileError, get_allowed_tools
     from kubeflow_mcp.core.resilience import configure_circuit_breaker
-    from kubeflow_mcp.core.server import configure_resilience, create_server
+    from kubeflow_mcp.core.server import CLIENT_MODULES, configure_resilience, create_server
     from kubeflow_mcp.core.telemetry import setup_tracing
 
     try:
@@ -133,6 +133,14 @@ def serve(
         raise click.ClickException(str(e)) from e
 
     clients = clients or ",".join(cfg.server.clients)
+    client_list = [c.strip() for c in clients.split(",") if c.strip()]
+    unknown_clients = [c for c in client_list if c not in CLIENT_MODULES]
+    if unknown_clients:
+        available = ", ".join(sorted(CLIENT_MODULES))
+        raise click.BadParameter(
+            f"Unknown client(s): {', '.join(unknown_clients)}. Available: {available}",
+            param_hint="clients",
+        )
     persona = persona or cfg.server.persona
     # Checked here, whatever the source, so a typo from the env var or config file gets
     # the same usage error as --persona, and custom policy-file personas work from all three.
