@@ -669,6 +669,10 @@ def check_pipeline_code(code: Any) -> tuple[PipelineCodeSummary | None, ToolErro
 
     func, options = checker.pipelines[0]
     defaults = [None] * (len(func.args.args) - len(func.args.defaults)) + list(func.args.defaults)
+    params_with_defaults = [
+        *zip(func.args.args, defaults, strict=True),
+        *zip(func.args.kwonlyargs, func.args.kw_defaults, strict=True),
+    ]
     parameters = [
         {
             "name": arg.arg,
@@ -676,7 +680,7 @@ def check_pipeline_code(code: Any) -> tuple[PipelineCodeSummary | None, ToolErro
             "default": checker.static_value(default) if default is not None else None,
             "required": default is None,
         }
-        for arg, default in zip(func.args.args, defaults, strict=True)
+        for arg, default in params_with_defaults
     ]
     safe, reason = is_safe_python_code(code)
     name = options.get("name")
@@ -790,9 +794,11 @@ def _read_compiled(output: str) -> tuple[CompiledPipeline | None, ToolError | No
 def _accelerator_count(resources: dict[str, Any]) -> int:
     accelerator = resources.get("accelerator") or {}
     raw = accelerator.get("resourceCount") or accelerator.get("count") or 0
+    if isinstance(raw, bool):
+        return -1
     try:
         return int(float(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return -1
 
 

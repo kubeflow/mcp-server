@@ -105,6 +105,17 @@ class TestAccepted:
             {"name": "n", "type": "int", "default": None, "required": True}
         ]
 
+    def test_keyword_only_parameters_are_reported(self):
+        summary, err = check_pipeline_code(
+            _pipeline("step(x=a)", params="a: int, *, b: str = 'x', c: int")
+        )
+        assert err is None
+        assert summary.parameters == [
+            {"name": "a", "type": "int", "default": None, "required": True},
+            {"name": "b", "type": "str", "default": "x", "required": False},
+            {"name": "c", "type": "int", "default": None, "required": True},
+        ]
+
     @pytest.mark.parametrize(
         "body",
         [
@@ -705,6 +716,18 @@ class TestInspectSpec:
             ),
             (
                 {"image": "python:3.11", "resources": {"accelerator": {"count": "lots"}}},
+                "-1 accelerators",
+            ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"count": "inf"}}},
+                "-1 accelerators",
+            ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"count": float("-inf")}}},
+                "-1 accelerators",
+            ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"count": True}}},
                 "-1 accelerators",
             ),
         ],
