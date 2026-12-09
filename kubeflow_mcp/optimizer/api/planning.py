@@ -238,7 +238,13 @@ def _check_webhook() -> CheckResult:
                     "feasibleSpace": {"min": "0.1", "max": "0.2"},
                 }
             ],
-            "trialTemplate": {"primaryContainerName": "probe", "trialSpec": {}},
+            # Katib's mutating defaulter rejects a trialSpec without a kind, and mutating
+            # webhooks run first, so without one the validator, which checks the
+            # namespace label, would never see the probe.
+            "trialTemplate": {
+                "primaryContainerName": "probe",
+                "trialSpec": {"apiVersion": "batch/v1", "kind": "Job"},
+            },
         },
     }
 
