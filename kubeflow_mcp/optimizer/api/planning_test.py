@@ -246,6 +246,20 @@ def test_pre_flight_webhook_probe_is_a_dry_run():
     assert kwargs["plural"] == "experiments"
 
 
+def test_pre_flight_probe_gets_past_the_katib_defaulter():
+    """Regression: Katib's mutating defaulter rejects a trialSpec with no kind
+    ("Object 'Kind' is missing"). Mutating webhooks run before validating ones, so
+    such a probe never reached the validator that checks the namespace label, and
+    pre-flight reported ready for a namespace where every create is rejected."""
+    apiext, core = _healthy_cluster()
+    webhook = _katib_webhook()
+    with _patch(apiext, core, webhook=webhook):
+        katib_pre_flight()
+    body = webhook.create_namespaced_custom_object.call_args.kwargs["body"]
+    trial_spec = body["spec"]["trialTemplate"]["trialSpec"]
+    assert trial_spec.get("apiVersion") and trial_spec.get("kind")
+
+
 @pytest.mark.parametrize("status", [400, 422])
 def test_pre_flight_katib_rejecting_the_probe_counts_as_reachable(status):
     """Katib refusing the deliberately incomplete probe proves its webhook answered."""
