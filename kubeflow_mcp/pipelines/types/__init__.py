@@ -20,7 +20,12 @@ nested models. These helpers read them with ``getattr`` so this module loads wit
 """
 
 import json
+from datetime import datetime, timezone
 from typing import Any
+
+# The KFP API reports a time that is not set yet (a running run's finished_at, an
+# experiment's last_run_created_at before its first run) as the Unix epoch.
+_UNSET_TIME = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 # A run can carry many tasks; the agent needs their states, not an unbounded list.
 MAX_TASKS = 50
@@ -30,6 +35,10 @@ MAX_PARAMETER_CHARS = 10_000
 
 
 def _iso(value: Any) -> Any:
+    if isinstance(value, datetime):
+        utc = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        if utc == _UNSET_TIME:
+            return None
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 
