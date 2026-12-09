@@ -105,7 +105,7 @@ class TestAccepted:
             {"name": "n", "type": "int", "default": None, "required": True}
         ]
 
-    def test_keyword_only_parameters_are_reported(self):
+    def test_keyword_only_parameters_are_reported(self) -> None:
         summary, err = check_pipeline_code(
             _pipeline("step(x=a)", params="a: int, *, b: str = 'x', c: int")
         )
@@ -116,7 +116,7 @@ class TestAccepted:
             {"name": "c", "type": "int", "default": None, "required": True},
         ]
 
-    def test_default_constants_are_captured_at_definition_time(self):
+    def test_default_constants_are_captured_at_definition_time(self) -> None:
         code = textwrap.dedent(
             """
             from kfp import dsl
@@ -780,7 +780,7 @@ class TestInspectSpec:
             {"resourceCount": 0},
         ],
     )
-    def test_zero_accelerator_count_is_accepted(self, accelerator):
+    def test_zero_accelerator_count_is_accepted(self, accelerator: dict[str, int]) -> None:
         summary, err = inspect_pipeline_spec(
             _spec(
                 executors={
