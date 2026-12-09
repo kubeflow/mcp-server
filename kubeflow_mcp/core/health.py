@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from kubeflow_mcp.common.constants import ErrorCode
-from kubeflow_mcp.common.types import ToolError, ToolResponse
+from kubeflow_mcp.common.types import ToolError, ToolResponse, has_k8s_status
 from kubeflow_mcp.core.logging import get_log_buffer
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,12 @@ def health_check() -> dict[str, Any]:
         v1.list_namespace(limit=1, _request_timeout=K8S_TIMEOUT)
         k8s_ok = True
     except Exception as e:
-        logger.warning(f"K8s health check failed: {e}")
+        # A 403 is an answer from the API server with accepted credentials; listing
+        # namespaces just needs a ClusterRole that namespace-scoped RBAC does not grant.
+        if has_k8s_status(e, 403):
+            k8s_ok = True
+        else:
+            logger.warning(f"K8s health check failed: {e}")
 
     return ToolResponse(
         data={
