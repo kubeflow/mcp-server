@@ -70,6 +70,29 @@ def _require_mcp_ownership(name: str, namespace: str, hint: str) -> ToolError | 
     return None
 
 
+def _finished_condition(name: str, namespace: str) -> str | None:
+    """Return ``Complete`` or ``Failed`` if the TrainJob has finished, else ``None``.
+
+    API errors propagate, so a missing job is reported as not found by the caller.
+    """
+    job = mcp_utils.get_trainer_custom_objects_api().get_namespaced_custom_object(
+        group=trainer_constants.GROUP,
+        version=trainer_constants.VERSION,
+        namespace=namespace,
+        plural=trainer_constants.TRAINJOB_PLURAL,
+        name=name,
+        _request_timeout=mcp_utils.K8S_TIMEOUT,
+    )
+    for condition in (job.get("status") or {}).get("conditions") or []:
+        finished = condition.get("type") in (
+            trainer_constants.TRAINJOB_COMPLETE,
+            trainer_constants.TRAINJOB_FAILED,
+        )
+        if finished and condition.get("status") == "True":
+            return condition["type"]
+    return None
+
+
 def delete_training_job(
     name: str,
     namespace: str | None = None,
@@ -189,6 +212,16 @@ def update_training_job(
         )
         if owner_err is not None:
             return owner_err.model_dump()
+
+        # Trainer accepts spec.suspend on a finished job but neither pauses nor reruns
+        # it, so the job would be reported as suspended or resumed when nothing ran.
+        finished = _finished_condition(name, ns)
+        if finished is not None:
+            return ToolError(
+                error=f"Training job '{name}' has already finished ({finished}); "
+                f"there is nothing to {action}",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            ).model_dump()
 
         if not confirmed:
             return PreviewResponse(
