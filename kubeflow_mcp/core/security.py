@@ -557,11 +557,18 @@ def mask_sensitive_data(data: dict[str, Any]) -> dict[str, Any]:
             result[k] = v
         elif is_sensitive_key(k):
             result[k] = "***"
-        elif isinstance(v, dict):
-            result[k] = mask_sensitive_data(v)
-        elif isinstance(v, list):
-            result[k] = [mask_sensitive_data(i) if isinstance(i, dict) else i for i in v]
+        elif isinstance(v, (dict, list)):
+            result[k] = _mask_nested(v)
         else:
             result[k] = v
 
     return result
+
+
+def _mask_nested(value: Any) -> Any:
+    """Recursively mask dicts and lists, leaving other values untouched."""
+    if isinstance(value, dict):
+        return mask_sensitive_data(value)
+    if isinstance(value, list):
+        return [_mask_nested(item) for item in value]
+    return value

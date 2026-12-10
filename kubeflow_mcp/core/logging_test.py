@@ -55,6 +55,10 @@ class TestRedactDict:
         result = _redact_dict({"steps": [{"password": "hunter2"}, {"name": "ok"}]})
         assert result == {"steps": [{"password": "***"}, {"name": "ok"}]}
 
+    def test_redacts_dict_inside_nested_list(self) -> None:
+        result = _redact_dict({"steps": [[{"password": "hunter2"}]]})
+        assert result == {"steps": [[{"password": "***"}]]}
+
     def test_redacts_non_string_sensitive_values(self):
         # Sensitive keys should be redacted regardless of value type.
         result = _redact_dict({"token": 12345, "secret": None})
