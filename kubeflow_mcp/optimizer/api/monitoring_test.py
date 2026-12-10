@@ -259,6 +259,23 @@ def test_logs_come_from_the_metrics_collector_of_any_workload(katib, kind, workl
     assert data["lines"] == 2
 
 
+@pytest.mark.parametrize(
+    ("log", "lines"),
+    [("epoch 1\naccuracy=0.93\n", 2), ("hello\n", 1), ("a\n\nb\n", 3)],
+)
+def test_logs_line_count_ignores_the_trailing_newline(katib, log, lines):
+    """Container logs end with a newline, which must not count as an extra line."""
+    katib.add_experiment(experiment_cr())
+    katib.add_trials(trial_cr("t1"))
+    katib.core.pods.append(_trial_pod("t1"))
+    katib.core.logs[("t1-pod", _COLLECTOR)] = log
+
+    data = monitoring.get_hpo_experiment_trial_logs("exp-1", trial="t1")["data"]
+
+    assert data["logs"] == log
+    assert data["lines"] == lines
+
+
 def test_logs_are_bounded_on_the_api_server(katib):
     katib.add_experiment(experiment_cr())
     katib.add_trials(trial_cr("t1"))

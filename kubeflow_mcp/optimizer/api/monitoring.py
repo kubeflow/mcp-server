@@ -404,7 +404,7 @@ def get_hpo_experiment_trial_logs(
             "pod": pod.metadata.name,
             "container": container,
             "logs": sanitized,
-            "lines": len(sanitized.split("\n")) if sanitized else 0,
+            "lines": len(sanitized.splitlines()),
         }
 
         hint = extract_failure_hint(logs)
