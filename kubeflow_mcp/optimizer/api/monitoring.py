@@ -292,6 +292,8 @@ def wait_for_hpo_experiment(
         deadline = time.monotonic() + timeout_seconds
         while True:
             summary = experiment_summary_from_cr(_katib.read_experiment(name, ns))
+            # Cancelled while reading the experiment: end as cancelled, not as reached.
+            raise_if_cancelled()
             if summary["status"] in _TERMINAL_PHASES:
                 summary.pop("name")
                 summary.pop("creation_timestamp")

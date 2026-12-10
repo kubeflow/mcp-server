@@ -169,6 +169,32 @@ async def test_blocking_calls_past_the_limit_wait_for_a_slot(monkeypatch):
     assert running[0] == 3
 
 
+async def test_a_call_cancelled_while_waiting_for_a_slot_never_runs(monkeypatch):
+    monkeypatch.setattr(long_running, "MAX_CONCURRENT_BLOCKING_CALLS", 1)
+    started: list[str] = []
+    release = threading.Event()
+
+    def tool(name: str) -> None:
+        started.append(name)
+        release.wait(5)
+
+    wrapper = offload(tool, is_blocking=_always)
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            try:
+                tg.start_soon(lambda: wrapper(name="running"))
+                await _until(lambda: started == ["running"])
+                async with anyio.create_task_group() as queued:
+                    queued.start_soon(lambda: wrapper(name="queued"))
+                    await _until(lambda: get_blocking_limiter().statistics().tasks_waiting == 1)
+                    queued.cancel_scope.cancel()
+                # The cancelled call gave up its place without waiting for a slot.
+                assert get_blocking_limiter().statistics().tasks_waiting == 0
+            finally:
+                release.set()
+    assert started == ["running"]
+
+
 async def test_cancelling_the_call_stops_the_tool_and_frees_its_slot():
     polls = [0]
     seen: list[str] = []
@@ -217,17 +243,26 @@ async def test_report_progress_sends_elapsed_time_and_message(monkeypatch):
     assert 0 <= sent[0][0] < sent[1][0]
 
 
-async def test_progress_errors_do_not_fail_the_tool(monkeypatch):
+async def test_progress_errors_do_not_fail_the_tool(monkeypatch, caplog):
+    attempts: list[str | None] = []
+
     async def broken(progress: float, total: float | None, message: str | None) -> None:
+        attempts.append(message)
         raise RuntimeError("stream closed")
 
     monkeypatch.setattr(long_running, "_progress_sender", lambda: broken)
+    caplog.set_level(logging.WARNING, logger=long_running.__name__)
 
     def tool() -> str:
+        report_progress("Created")
         report_progress("Running")
         return "done"
 
     assert await offload(tool, is_blocking=_always)() == "done"
+    # One warning, then no more sends on a stream that is already broken.
+    assert attempts == ["Created"]
+    warnings = [r for r in caplog.records if r.name == long_running.__name__]
+    assert [r.levelno for r in warnings] == [logging.WARNING]
 
 
 # ─── Through the MCP server ────────────────────────────────────────────────

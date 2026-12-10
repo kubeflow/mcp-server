@@ -33,7 +33,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
@@ -65,6 +65,7 @@ class _CallState:
     cancelled: threading.Event
     started: float
     send_progress: ProgressSender | None
+    progress_failed: threading.Event = field(default_factory=threading.Event)
 
 
 _call_state: ContextVar[_CallState | None] = ContextVar("kubeflow_mcp_call_state", default=None)
@@ -107,17 +108,28 @@ def report_progress(message: str, total: float | None = None) -> None:
     The progress value is the seconds elapsed since the call started, so it only
     increases, as the MCP spec requires. Pass the call's timeout as ``total``. The
     notification is only sent when the client asked for progress (a ``progressToken``);
-    outside a dispatched call this does nothing. Failures are logged and ignored:
-    progress must never fail the tool.
+    outside a dispatched call this does nothing. Progress must never fail the tool: the
+    first failure is logged and the call sends no more progress, so a broken stream
+    does not log a warning on every poll.
     """
     state = _call_state.get()
-    if state is None or state.send_progress is None or state.cancelled.is_set():
+    if (
+        state is None
+        or state.send_progress is None
+        or state.cancelled.is_set()
+        or state.progress_failed.is_set()
+    ):
         return
     elapsed = time.monotonic() - state.started
     try:
         from_thread.run(state.send_progress, elapsed, total, message)
     except Exception:
-        logger.debug("Could not send progress notification", exc_info=True)
+        state.progress_failed.set()
+        logger.warning(
+            "Could not send progress notification %r; no more progress will be sent for this call",
+            message,
+            exc_info=True,
+        )
 
 
 def _progress_sender() -> ProgressSender | None:
@@ -141,11 +153,12 @@ def offload(
     rest on anyio's default limiter (where FastMCP runs sync tools anyway). The wrapper
     keeps ``sync_fn``'s signature, so the tool's input and output schemas are unchanged.
 
-    On cancellation the wrapper sets the call's cancelled flag and then waits for the
-    worker thread to return before re-raising. A thread cannot be interrupted, and
-    abandoning it would free its limiter slot while it still runs, so the limit would
-    no longer bound the number of threads. A tool that checks
-    :func:`raise_if_cancelled` between polls returns within one polling interval.
+    A call cancelled while it waits for a slot never runs. A call cancelled after its
+    thread started has its cancelled flag set, and the wrapper waits for the thread to
+    return before re-raising. A thread cannot be interrupted, and abandoning it would
+    free its limiter slot while it still runs, so the limit would no longer bound the
+    number of threads. A tool that checks :func:`raise_if_cancelled` between polls
+    returns within one polling interval.
     """
 
     @functools.wraps(sync_fn)
@@ -163,16 +176,23 @@ def offload(
             # to_thread runs this in a copy of the caller's context, so the state is
             # visible to the tool and to nothing else.
             _call_state.set(state)
+            # The request may have been cancelled between taking a slot and the thread
+            # starting. The tool must not start then: it may be a confirmed mutation
+            # the client has given up on.
+            raise_if_cancelled()
             return sync_fn(**kwargs)
 
         async def run_in_worker() -> None:
-            with anyio.CancelScope(shield=True):
-                try:
-                    outcome["result"] = await to_thread.run_sync(run, limiter=limiter)
-                except BaseException as exc:
-                    outcome["error"] = exc
-                finally:
-                    finished.set()
+            # Waiting for a slot stays cancellable. Once the thread has started,
+            # run_sync ignores cancellation and keeps the slot until the thread returns.
+            try:
+                outcome["result"] = await to_thread.run_sync(run, limiter=limiter)
+            except anyio.get_cancelled_exc_class():
+                raise
+            except BaseException as exc:
+                outcome["error"] = exc
+            finally:
+                finished.set()
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(run_in_worker)

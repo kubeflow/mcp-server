@@ -29,6 +29,10 @@ from kubeflow_mcp.core.server import create_server
 from kubeflow_mcp.trainer.api import monitoring
 
 SAMPLES = 100
+# Far above a normal sample (about 1 ms). A call starved of threads fails the run
+# instead of waiting for the held waits to expire and being counted as one outlier.
+SAMPLE_TIMEOUT_S = 5
+HOLD_S = 30
 
 
 class _HeldWait:
@@ -38,11 +42,14 @@ class _HeldWait:
         self.release = threading.Event()
         self.lock = threading.Lock()
         self.entered = 0
+        self.expired = 0
 
     def wait_for_job_status(self, *, name, status, timeout, polling_interval, callbacks):
         with self.lock:
             self.entered += 1
-        self.release.wait(30)
+        if not self.release.wait(HOLD_S):
+            with self.lock:
+                self.expired += 1
         return SimpleNamespace(name=name, status="Complete")
 
 
@@ -59,8 +66,11 @@ async def _measure(waits: int, held: _HeldWait) -> list[float]:
                         await anyio.sleep(0.005)
                 for _ in range(SAMPLES):
                     start = time.perf_counter()
-                    await client.call_tool("get_server_logs", {"limit": 1})
+                    with anyio.fail_after(SAMPLE_TIMEOUT_S):
+                        await client.call_tool("get_server_logs", {"limit": 1})
                     samples_ms.append((time.perf_counter() - start) * 1_000)
+                # Every sample must have run while all the waits were still held.
+                assert held.expired == 0
             finally:
                 held.release.set()
     return samples_ms

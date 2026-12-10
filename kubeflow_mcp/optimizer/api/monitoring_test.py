@@ -192,11 +192,31 @@ def test_wait_polls_until_the_experiment_finishes(katib, clock, monkeypatch):
     assert clock == [5, 5]
 
 
-def test_wait_stops_polling_once_the_request_is_cancelled(katib, clock, cancelled_tool_call):
-    katib.add_experiment(experiment_cr(status={"trialsRunning": 1}))
+def test_wait_stops_polling_once_the_request_is_cancelled(katib, clock, tool_call, monkeypatch):
+    reads: list[str] = []
+    running = experiment_cr(status={"trialsRunning": 1})
+
+    def read(**_kwargs):
+        reads.append("exp-1")
+        return running
+
+    def sleep_until_cancelled(seconds: float) -> None:
+        clock.append(seconds)
+        tool_call.set()
+
+    monkeypatch.setattr(katib.custom, "get_namespaced_custom_object", read)
+    monkeypatch.setattr(f"{_MON}.time.sleep", sleep_until_cancelled)
     with pytest.raises(ToolCancelled):
         monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=60, polling_interval=5)
+    assert reads == ["exp-1"]
     assert clock == [5]
+
+
+def test_cancelled_wait_does_not_report_the_phase_it_read(katib, clock, cancelled_tool_call):
+    katib.add_experiment(experiment_cr(conditions=_COMPLETE))
+    with pytest.raises(ToolCancelled):
+        monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=60, polling_interval=5)
+    assert clock == []
 
 
 async def test_wait_reports_progress_between_polls(katib, monkeypatch):

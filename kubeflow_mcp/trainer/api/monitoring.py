@@ -660,6 +660,8 @@ def wait_for_training(
         last_status = get_training_job_status(job, namespace)
         job.status = last_status
         report_progress(f"TrainJob '{name}' is {last_status}", total=timeout_seconds)
+        # Cancelled while reading the status: end as cancelled, not as reached.
+        raise_if_cancelled()
         stop_when_complete(job)
 
     try:

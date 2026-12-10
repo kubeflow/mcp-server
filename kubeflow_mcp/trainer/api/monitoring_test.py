@@ -1119,6 +1119,29 @@ class TestWaitForTraining:
 
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
+    def test_cancelled_during_the_status_read_is_not_reported_as_reached(
+        self, mock_client_fn, _ns, tool_call
+    ):
+        backend = MagicMock()
+        backend.get_job.return_value = SimpleNamespace(
+            name="my-job", status="Running", steps=[], num_nodes=1
+        )
+        mock_client_fn.return_value.wait_for_job_status.side_effect = lambda **kwargs: (
+            KubernetesBackend.wait_for_job_status(backend, **kwargs)
+        )
+
+        def complete_while_cancelling(_job, _namespace):
+            tool_call.set()
+            return "Complete"
+
+        with (
+            patch(f"{monitoring.__name__}.get_training_job_status", complete_while_cancelling),
+            pytest.raises(ToolCancelled),
+        ):
+            wait_for_training("my-job", timeout_seconds=2, polling_interval=1)
+
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
     def test_success(self, mock_client_fn, _ns):
         job = SimpleNamespace(status="Complete")
         mock_client_fn.return_value = _make_mock_client(wait_for_job_status=job)
