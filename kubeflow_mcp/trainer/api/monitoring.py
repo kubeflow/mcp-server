@@ -44,6 +44,7 @@ from kubeflow_mcp.core.security import (
     check_namespace_allowed,
     truncate_log_output,
     validate_k8s_name,
+    validate_wait_bounds,
 )
 from kubeflow_mcp.trainer.api.pod_diagnostics import get_training_pod_diagnostics
 
@@ -640,13 +641,22 @@ def wait_for_training(
     if name_err is not None:
         return name_err.model_dump()
 
-    ns_err = check_namespace_allowed(namespace)
-    if ns_err is not None:
-        return ns_err.model_dump()
-
     status_set = _normalize_target_statuses(target_statuses)
     if isinstance(status_set, ToolError):
         return status_set.model_dump()
+
+    timeout_seconds, wait_err = validate_wait_bounds(
+        timeout_seconds,
+        polling_interval,
+        min_polling_interval=MIN_POLLING_INTERVAL,
+        max_wait_timeout=MAX_WAIT_TIMEOUT,
+    )
+    if wait_err is not None:
+        return wait_err.model_dump()
+
+    ns_err = check_namespace_allowed(namespace)
+    if ns_err is not None:
+        return ns_err.model_dump()
 
     last_status = "Unknown"
     stop_when_complete = _stop_when_complete(status_set)
@@ -658,23 +668,6 @@ def wait_for_training(
         stop_when_complete(job)
 
     try:
-        if timeout_seconds < 1:
-            return ToolError(
-                error=f"timeout_seconds must be >= 1, got {timeout_seconds}",
-                error_code=ErrorCode.VALIDATION_ERROR,
-            ).model_dump()
-        if polling_interval < MIN_POLLING_INTERVAL:
-            return ToolError(
-                error=f"polling_interval must be >= {MIN_POLLING_INTERVAL}, got {polling_interval}",
-                error_code=ErrorCode.VALIDATION_ERROR,
-            ).model_dump()
-        timeout_seconds = min(timeout_seconds, MAX_WAIT_TIMEOUT)
-        polling_interval = max(polling_interval, MIN_POLLING_INTERVAL)
-        if polling_interval >= timeout_seconds:
-            return ToolError(
-                error=f"polling_interval must be strictly less than timeout_seconds, got polling_interval={polling_interval}, timeout_seconds={timeout_seconds}",
-                error_code=ErrorCode.VALIDATION_ERROR,
-            ).model_dump()
         client = get_trainer_client_for_namespace(namespace)
 
         job = client.wait_for_job_status(
