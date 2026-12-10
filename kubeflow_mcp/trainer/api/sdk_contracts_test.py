@@ -1157,6 +1157,12 @@ class TestMCPToolSignatures:
         hint = extract_failure_hint(log_line)
         assert hint is not None and hint["category"] == "NETWORK_ERROR"
 
+    def test_extract_failure_hint_ignores_connection_metrics(self) -> None:
+        """A metric that mentions connection errors is not a failure."""
+        from kubeflow_mcp.common.failures import extract_failure_hint
+
+        assert extract_failure_hint("INFO Connection error rate: 0") is None
+
     def test_get_training_logs_fallback_to_previous_logs(self):
         """Verify get_training_logs queries previous=True pod logs when active container logs are empty."""
         from unittest.mock import MagicMock, patch
