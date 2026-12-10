@@ -64,6 +64,23 @@ def test_unfinished_run_has_no_finish_time():
     assert run_to_dict(make_run("RUNNING"))["finished_at"] is None
 
 
+def test_unset_times_from_the_api_are_none():
+    """The KFP API sends the Unix epoch, not null, for a time that is not set yet."""
+    from kubeflow_mcp.pipelines.conftest import make_experiment
+    from kubeflow_mcp.pipelines.types import experiment_to_dict
+
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    run = make_run("RUNNING")
+    run.finished_at = epoch
+    experiment = make_experiment()
+    experiment.last_run_created_at = epoch
+
+    assert run_to_dict(run)["finished_at"] is None
+    assert experiment_to_dict(experiment)["last_run_created_at"] is None
+    run.finished_at = datetime(1970, 1, 1)  # naive, read as UTC like the API's
+    assert run_to_dict(run)["finished_at"] is None
+
+
 def test_enum_state_is_read_by_value():
     class State(Enum):
         FAILED = "FAILED"
