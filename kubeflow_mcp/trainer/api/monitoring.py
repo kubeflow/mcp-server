@@ -40,6 +40,7 @@ from kubeflow_mcp.common.utils import (
     get_training_job_status,
     get_training_pod_step,
 )
+from kubeflow_mcp.core.long_running import raise_if_cancelled, report_progress
 from kubeflow_mcp.core.security import (
     check_namespace_allowed,
     truncate_log_output,
@@ -653,8 +654,12 @@ def wait_for_training(
 
     def observe(job: Any) -> None:
         nonlocal last_status
+        # The SDK calls this once per poll, so a cancelled request stops here
+        # within one polling interval instead of polling until the timeout.
+        raise_if_cancelled()
         last_status = get_training_job_status(job, namespace)
         job.status = last_status
+        report_progress(f"TrainJob '{name}' is {last_status}", total=timeout_seconds)
         stop_when_complete(job)
 
     try:

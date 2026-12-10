@@ -179,6 +179,15 @@ class TestStructuredFormatterRedaction:
         assert output["success"] is True
         assert output["duration_ms"] == 42
 
+    def test_cancelled_extra_is_written(self):
+        formatter = StructuredFormatter()
+        record = self._make_record(audit=True, success=False, cancelled=True)
+
+        output = json.loads(formatter.format(record))
+
+        assert output["cancelled"] is True
+        assert output["success"] is False
+
     def test_no_context_omits_context_key(self):
         formatter = StructuredFormatter()
         record = self._make_record()

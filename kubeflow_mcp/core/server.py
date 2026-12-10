@@ -47,6 +47,7 @@ from kubeflow_mcp.core.health import (
 )
 from kubeflow_mcp.core.http_edge import register_probe_routes
 from kubeflow_mcp.core.logging import with_correlation_id
+from kubeflow_mcp.core.long_running import ToolCancelled, blocking_tool_names, offload
 from kubeflow_mcp.core.middleware import get_mcp_request_id, get_user_id
 from kubeflow_mcp.core.policy import (
     apply_policy_filters,
@@ -257,6 +258,28 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                     else tool_name
                 )
                 return _inject_meta(result, target_tool)
+            except ToolCancelled:
+                # The client cancelled the request; the call says nothing about the
+                # backend's health, so it counts as neither success nor failure.
+                duration_ms = int((time.monotonic() - start) * 1000)
+                if breaker is not None:
+                    breaker.release(generation)
+                span.set_attribute("tool.success", False)
+                span.set_attribute("tool.cancelled", True)
+                span.set_attribute("tool.duration_ms", duration_ms)
+                logger.info(
+                    "tool_call",
+                    extra={
+                        "audit": True,
+                        "correlation_id": cid,
+                        "tool": tool_name,
+                        "parameters": masked,
+                        "success": False,
+                        "cancelled": True,
+                        "duration_ms": duration_ms,
+                    },
+                )
+                raise
             except Exception as exc:
                 duration_ms = int((time.monotonic() - start) * 1000)
                 if breaker is not None:
@@ -558,15 +581,22 @@ def create_server(  # noqa: C901
     if mode not in valid_modes:
         raise ValueError(f"Invalid mode '{mode}'. Must be one of: {', '.join(valid_modes)}")
 
+    # Long-running tools (tagged "blocking") run on their own thread limiter so they
+    # cannot exhaust the threads that every other tool call shares.
+    blocking_tools = blocking_tool_names(all_annotations)
+
     if mode in ("progressive", "semantic"):
         init_dynamic_tools(allowed_funcs, all_descriptions)
         meta_tools = get_mode_tools(mode)
 
         for meta_func in meta_tools:
-            audited = _audit_wrap(
-                meta_func,
-                is_dynamic_execute_tool=meta_func.__name__ == "execute_tool",
-            )
+            is_execute_tool = meta_func.__name__ == "execute_tool"
+            audited = _audit_wrap(meta_func, is_dynamic_execute_tool=is_execute_tool)
+            if is_execute_tool:
+                audited = offload(
+                    audited,
+                    is_blocking=lambda kwargs: kwargs.get("tool_name") in blocking_tools,
+                )
             mcp.tool()(audited)
             logger.debug(f"Registered meta-tool: {meta_func.__name__}")
 
@@ -580,6 +610,8 @@ def create_server(  # noqa: C901
             annotations = all_annotations.get(tool_name)
             description = all_descriptions.get(tool_name)
             audited = _audit_wrap(tool_func)
+            if tool_name in blocking_tools:
+                audited = offload(audited, is_blocking=lambda _kwargs: True)
 
             tool_kwargs: dict[str, Any] = {}
             if description:
