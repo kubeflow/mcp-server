@@ -534,18 +534,29 @@ _SAFE_KEYS = {"public_key", "keyword", "key_format", "key_name"}
 # A password embedded in a URL (``scheme://user:password@host``, or with an empty
 # user as in ``redis://:password@host``) has no credential key in front of it, so the
 # per-key checks below never see it. Mask the password while keeping the scheme,
-# user, and host readable. The user part stops at ``?`` and ``#``, so a query or a
-# fragment is not read as a user name; the password part accepts them, so an
-# unencoded one in a password is still masked. Neither part can contain ``/``, which
-# every ``://`` has, so a scan stops before the next candidate URL and matching stays
-# linear without a length cap.
-_URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^\s:/@?#]*):[^\s/@]+@")
+# user, and host readable. URL parsers such as ``urllib.parse.urlsplit`` take the user
+# info up to the last ``@``, so the user and the password may both hold a raw ``@`` and
+# the password runs to the last one before the next ``/``. The user part stops at ``?``
+# and ``#``, so a query or a fragment is not read as a user name. The password part
+# accepts them, so an unencoded one in a password is still masked, unless only digits
+# come before it: that is a port, as in ``host:8443?q=a@b``. Neither part can contain
+# ``/``, which every ``://`` has, so a scan stops before the next candidate URL and
+# matching stays linear without a length cap.
+_URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^\s:/?#]*):(?!\d+[?#])[^\s/]+@")
+
+
+def mask_url_credentials(text: str) -> str:
+    """Mask the password of every ``scheme://user:password@host`` URL in ``text``.
+
+    Shared with free-text log redaction, which has no key to go by.
+    """
+    return _URL_CREDENTIALS.sub(r"\1:***@", text)
 
 
 def _mask_value(value: Any) -> Any:
     """Mask credentials embedded inside a scalar value (currently URL passwords)."""
     if isinstance(value, str):
-        return _URL_CREDENTIALS.sub(r"\1:***@", value)
+        return mask_url_credentials(value)
     return value
 
 
