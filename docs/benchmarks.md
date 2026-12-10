@@ -48,6 +48,10 @@ Covered latency cases:
   - `validate_k8s_name`
   - `validate_resource_limits`
   - `is_safe_python_code`
+- a short tool call (`get_server_logs`) while 0, 40 and 100 `wait_for_training` calls are
+  in flight (`tests/benchmarks/test_concurrency.py`). 40 is the size of the worker thread
+  pool that short tool calls use; the waits run on their own limiter, so this latency
+  should not grow with the number of waits. The SDK wait is faked, so no cluster is needed.
 
 Preview benchmarks use `confirmed=False`, so they do not submit jobs to Kubernetes.
 

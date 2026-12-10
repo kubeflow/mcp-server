@@ -349,6 +349,7 @@ All tool calls pass through a rate limiter and per-tool circuit breakers:
 - **Rate limiter** (token bucket): prevents runaway agent loops. Configurable via `KUBEFLOW_MCP_RATE_LIMIT` (default 10 req/s) and `KUBEFLOW_MCP_RATE_CAPACITY` (default 20 burst).
 - **Circuit breaker** (per-tool): trips on repeated K8s/SDK infrastructure errors (not validation errors). Auto-recovers after `KUBEFLOW_MCP_CB_RECOVERY_TIMEOUT` (default 30s). Prevents cascading failures when the K8s API is degraded.
 - **Retry with backoff**: exponential backoff with jitter for transient failures (sync and async variants available).
+- **Long-running tools**: tools tagged `blocking` (`wait_for_training`, `wait_for_hpo_experiment`) run on their own thread limiter (`core/long_running.py`), so waits cannot take the worker threads other tool calls share. When the client cancels the request, the wait stops at its next poll and the call counts as neither a success nor a failure for its circuit breaker. While waiting, these tools send MCP progress notifications to clients that request them.
 
 ### Hardening Checklist
 

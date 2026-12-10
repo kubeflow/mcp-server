@@ -29,6 +29,7 @@ from urllib3.response import HTTPResponse
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.failures import FAILURE_PATTERNS, extract_failure_hint
+from kubeflow_mcp.core.long_running import ToolCancelled
 from kubeflow_mcp.core.resilience import CircuitState, get_breaker
 from kubeflow_mcp.core.server import _audit_wrap
 from kubeflow_mcp.trainer.api import monitoring
@@ -1096,6 +1097,25 @@ class TestWaitForTraining:
         result = wait_for_training("resumed-job", target_statuses="Running", namespace="workloads")
         assert result["data"]["status"] == "Running"
         assert result["data"]["reached"] is True
+
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_cancelled_request_stops_the_sdk_wait(self, mock_client_fn, _ns, cancelled_tool_call):
+        # Runs the SDK's own polling loop: cancellation relies on it letting an
+        # exception raised by a status callback end the wait.
+        backend = MagicMock()
+        backend.get_job.return_value = SimpleNamespace(
+            name="my-job", status="Running", steps=[], num_nodes=1
+        )
+        mock_client_fn.return_value.wait_for_job_status.side_effect = lambda **kwargs: (
+            KubernetesBackend.wait_for_job_status(backend, **kwargs)
+        )
+
+        # A short timeout, so the test fails quickly instead of polling for minutes
+        # if the cancellation check is ever lost.
+        with pytest.raises(ToolCancelled):
+            wait_for_training("my-job", timeout_seconds=2, polling_interval=1)
+        assert backend.get_job.call_count == 1
 
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)

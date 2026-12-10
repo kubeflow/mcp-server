@@ -18,6 +18,8 @@ import itertools
 
 import pytest
 
+from kubeflow_mcp.core import long_running
+from kubeflow_mcp.core.long_running import ToolCancelled, offload
 from kubeflow_mcp.optimizer.api import monitoring
 from kubeflow_mcp.optimizer.api.optimization import ALGORITHMS
 from kubeflow_mcp.optimizer.conftest import (
@@ -188,6 +190,33 @@ def test_wait_polls_until_the_experiment_finishes(katib, clock, monkeypatch):
     ]
     assert data["status"] == "Failed"
     assert clock == [5, 5]
+
+
+def test_wait_stops_polling_once_the_request_is_cancelled(katib, clock, cancelled_tool_call):
+    katib.add_experiment(experiment_cr(status={"trialsRunning": 1}))
+    with pytest.raises(ToolCancelled):
+        monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=60, polling_interval=5)
+    assert clock == [5]
+
+
+async def test_wait_reports_progress_between_polls(katib, monkeypatch):
+    running = experiment_cr(status={"trialsRunning": 1})
+    complete = experiment_cr(conditions=_COMPLETE)
+    states = itertools.chain([running, running], itertools.repeat(complete))
+    monkeypatch.setattr(katib.custom, "get_namespaced_custom_object", lambda **_: next(states))
+    monkeypatch.setattr(f"{_MON}.time.sleep", lambda _seconds: None)
+    sent: list[tuple[float | None, str | None]] = []
+
+    async def send(progress: float, total: float | None, message: str | None) -> None:
+        sent.append((total, message))
+
+    monkeypatch.setattr(long_running, "_progress_sender", lambda: send)
+    wait = offload(monitoring.wait_for_hpo_experiment, is_blocking=lambda _kwargs: True)
+
+    result = await wait(name="exp-1", timeout_seconds=60, polling_interval=5)
+
+    assert result["data"]["status"] == "Complete"
+    assert sent == [(60, "Experiment 'exp-1' is Running")] * 2
 
 
 def test_wait_times_out_with_the_last_seen_phase(katib, clock):
