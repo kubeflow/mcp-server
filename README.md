@@ -210,7 +210,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `--clients` | `trainer`, `spark`, `pipelines`, `optimizer` *(default: `trainer`)* | Comma-separated client modules to enable |
 | `--persona` | `readonly` \| `data-scientist` \| `ml-engineer` \| `platform-admin` | Tool access persona |
 | `--mode` | `full` \| `progressive` \| `semantic` | `progressive` (3 meta-tools) and `semantic` (2 meta-tools) reduce token usage |
-| `--instruction-tier` | `full` \| `compact` \| `minimal` | Agent instruction verbosity |
+| `--instruction-tier` | `full` \| `compact` \| `minimal` \| `lazy` | Agent instruction verbosity. `lazy` (progressive/semantic mode): each category's guidance comes back with `list_tools`/`find_tools` instead of the instructions |
 | `--transport` | `stdio` \| `http` *(default: `stdio`)* | Transport protocol (`sse` is deprecated) |
 | `--auth-token` | `<token>` | Bearer token for HTTP authentication |
 | `--otel-endpoint` | `<url>` | Optional OTLP HTTP endpoint for OpenTelemetry tracing |
@@ -226,7 +226,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `MCP_TRANSPORT` | `stdio` | Transport protocol (`http`, `stdio`) |
 | `KUBEFLOW_MCP_CLIENTS` | `trainer` | Comma-separated client modules |
 | `KUBEFLOW_MCP_PERSONA` | `readonly` | Active persona name |
-| `KUBEFLOW_MCP_INSTRUCTION_TIER` | `full` | Instruction verbosity (`full`, `compact`, `minimal`) |
+| `KUBEFLOW_MCP_INSTRUCTION_TIER` | `full` | Instruction verbosity (`full`, `compact`, `minimal`, `lazy`) |
 | `KUBEFLOW_MCP_AUTH_TOKEN` | _(none)_ | Bearer token for HTTP auth (dev/staging) |
 | `KUBEFLOW_MCP_JWKS_URI` | _(none)_ | JWKS endpoint for JWT verification (production) |
 | `KUBEFLOW_MCP_JWT_ISSUER` | _(none)_ | Expected JWT issuer (required with `KUBEFLOW_MCP_JWKS_URI`) |

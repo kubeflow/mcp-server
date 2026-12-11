@@ -49,6 +49,7 @@ def _registry():
     yield
     dynamic_tools.TOOL_REGISTRY.clear()
     dynamic_tools.TOOL_HIERARCHY.clear()
+    dynamic_tools.CATEGORY_GUIDANCE.clear()
     dynamic_tools._embedding_cache.reset()
 
 
@@ -536,3 +537,31 @@ def test_find_tools_listing_all_points_to_parameter_lookup():
 
     assert all("parameters" not in t for t in result["tools"])
     assert "parameters" in result["hint"]
+
+
+def test_list_tools_returns_category_guidance_with_its_tools():
+    category = dynamic_tools.TOOL_REGISTRY["probe_tool"]["category"]
+    empty = next(c for c, tools in dynamic_tools.TOOL_HIERARCHY.items() if not tools)
+    dynamic_tools.init_dynamic_tools(
+        [probe_tool], {}, guidance={category: "PROBE RULES", empty: "RULES FOR MISSING TOOLS"}
+    )
+
+    assert dynamic_tools.list_tools(category)["guidance"] == "PROBE RULES"
+    # A category with no tools for this persona carries no rules.
+    assert "guidance" not in dynamic_tools.list_tools(empty)
+
+
+def test_find_tools_returns_guidance_once_per_category(offline_model):
+    category = dynamic_tools.TOOL_REGISTRY["probe_tool"]["category"]
+    dynamic_tools.init_dynamic_tools(
+        [probe_tool, failing_tool], {}, guidance={category: "PROBE RULES"}
+    )
+    result = dynamic_tools.find_tools("tool")
+
+    assert result["guidance"] == {category: "PROBE RULES"}
+
+
+def test_without_lazy_tier_meta_tools_return_no_guidance(offline_model):
+    category = dynamic_tools.TOOL_REGISTRY["probe_tool"]["category"]
+    assert "guidance" not in dynamic_tools.list_tools(category)
+    assert "guidance" not in dynamic_tools.find_tools("tool")

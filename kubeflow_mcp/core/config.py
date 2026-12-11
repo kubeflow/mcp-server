@@ -87,7 +87,7 @@ class ServerConfig(BaseModel):
     clients: list[str] = Field(default=["trainer"])
     persona: str = Field(default="readonly")
     transport: Literal["stdio", "http", "sse"] = Field(default="stdio")
-    instruction_tier: Literal["full", "compact", "minimal"] = Field(default="full")
+    instruction_tier: Literal["full", "compact", "minimal", "lazy"] = Field(default="full")
 
 
 class TrainerConfig(BaseModel):

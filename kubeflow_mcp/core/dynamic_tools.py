@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 # Populated by init_dynamic_tools() after server knows which tools are loaded.
 TOOL_REGISTRY: dict[str, dict[str, Any]] = {}
 TOOL_HIERARCHY: dict[str, list[str]] = {}
+# Category -> workflow rules, set only with the lazy instruction tier.
+CATEGORY_GUIDANCE: dict[str, str] = {}
 
 
 def _build_args_model(func: Callable) -> type[BaseModel]:
@@ -90,15 +92,22 @@ def _format_validation_error(error: ValidationError) -> str:
 def init_dynamic_tools(
     tool_funcs: list[Callable],
     descriptions: dict[str, str],
+    guidance: dict[str, str] | None = None,
 ) -> None:
     """Initialize the dynamic tool registry from loaded tool functions.
 
     Must be called before any meta-tool is invoked. Typically called by
     create_server() after collecting tools from client modules.
+
+    ``guidance`` maps a category to its workflow rules. It is set with the lazy
+    instruction tier, where list_tools and find_tools return the rules in place of
+    the server instructions.
     """
     _embedding_cache.reset()
     TOOL_REGISTRY.clear()
     TOOL_HIERARCHY.clear()
+    CATEGORY_GUIDANCE.clear()
+    CATEGORY_GUIDANCE.update(guidance or {})
 
     for phase in TOOL_PHASES:
         TOOL_HIERARCHY[phase] = []
@@ -153,11 +162,16 @@ def list_tools(prefix: str = "") -> dict[str, Any]:
 
     if prefix in TOOL_HIERARCHY:
         tools = TOOL_HIERARCHY[prefix]
-        return {
+        result: dict[str, Any] = {
             "category": prefix,
             "tools": [{"name": t, "description": TOOL_REGISTRY[t]["description"]} for t in tools],
             "hint": "Use describe_tools(['tool_name']) to get full schema",
         }
+        # Every phase is listed, even one the persona has no tools in; its rules
+        # would point at tools the agent can't run.
+        if tools and prefix in CATEGORY_GUIDANCE:
+            result["guidance"] = CATEGORY_GUIDANCE[prefix]
+        return result
 
     matching = [
         {"name": name, "description": info["description"]}
@@ -437,20 +451,35 @@ def find_tools(query: str, top_k: int = 5) -> dict[str, Any]:
         logger.debug("Embedding search failed, falling back to keyword search")
         return _keyword_search(query, top_k)
 
-    return {
-        "query": query,
-        "tools": [
-            {
-                "name": name,
-                "description": TOOL_REGISTRY[name]["description"],
-                "category": TOOL_REGISTRY[name]["category"],
-                "relevance": f"{score:.2f}",
-                "parameters": _tool_parameters(name),
-            }
-            for name, score in sorted_tools
-        ],
-        "hint": "Use execute_tool(tool_name, {args}) to run a tool",
-    }
+    return _with_guidance(
+        {
+            "query": query,
+            "tools": [
+                {
+                    "name": name,
+                    "description": TOOL_REGISTRY[name]["description"],
+                    "category": TOOL_REGISTRY[name]["category"],
+                    "relevance": f"{score:.2f}",
+                    "parameters": _tool_parameters(name),
+                }
+                for name, score in sorted_tools
+            ],
+            "hint": "Use execute_tool(tool_name, {args}) to run a tool",
+        }
+    )
+
+
+def _with_guidance(result: dict[str, Any]) -> dict[str, Any]:
+    """Add the workflow rules of each category the found tools belong to.
+
+    Set only with the lazy instruction tier; a category shows up once however many of
+    its tools were found.
+    """
+    categories = dict.fromkeys(tool["category"] for tool in result["tools"])
+    guidance = {cat: CATEGORY_GUIDANCE[cat] for cat in categories if cat in CATEGORY_GUIDANCE}
+    if guidance:
+        result["guidance"] = guidance
+    return result
 
 
 def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
@@ -466,20 +495,22 @@ def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
             scores[name] = score
 
     sorted_tools = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
-    return {
-        "query": query,
-        "mode": "keyword_fallback",
-        "tools": [
-            {
-                "name": name,
-                "description": TOOL_REGISTRY[name]["description"],
-                "category": TOOL_REGISTRY[name]["category"],
-                "parameters": _tool_parameters(name),
-            }
-            for name, _ in sorted_tools
-        ],
-        "hint": "Use execute_tool(tool_name, {args}) to run a tool",
-    }
+    return _with_guidance(
+        {
+            "query": query,
+            "mode": "keyword_fallback",
+            "tools": [
+                {
+                    "name": name,
+                    "description": TOOL_REGISTRY[name]["description"],
+                    "category": TOOL_REGISTRY[name]["category"],
+                    "parameters": _tool_parameters(name),
+                }
+                for name, _ in sorted_tools
+            ],
+            "hint": "Use execute_tool(tool_name, {args}) to run a tool",
+        }
+    )
 
 
 SEMANTIC_TOOLS: list[Callable] = [find_tools, execute_tool]

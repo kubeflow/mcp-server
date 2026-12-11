@@ -329,6 +329,41 @@ TOOL ACCESS (semantic mode):
 }
 
 
+# With the lazy tier, a category's guidance is sent when the agent reaches its tools,
+# so the instructions carry only the header, TOOL ACCESS and this pointer.
+_LAZY_GUIDANCE_POINTER = {
+    "progressive": """\
+WORKFLOW GUIDANCE:
+- Each category's rules come back with list_tools("<category>"). Read them before
+  running that category's tools.
+""",
+    "semantic": """\
+WORKFLOW GUIDANCE:
+- find_tools results include the rules for the categories they return. Read them
+  before running those tools.
+""",
+}
+
+
+def _category_guidance(loaded_modules: dict[str, Any]) -> dict[str, str]:
+    """Map each tool category (phase) to the instruction section that covers it.
+
+    A client module maps its phases to sections with ``PHASE_TO_SECTION``; a phase
+    mapped to ``None`` has no guidance. Two phases may share a section, and two
+    modules may name a section the same way, so the text is looked up per module.
+    """
+    guidance: dict[str, str] = {}
+    for module in loaded_modules.values():
+        sections = getattr(module, "INSTRUCTION_SECTIONS", {})
+        for phase, section_name in getattr(module, "PHASE_TO_SECTION", {}).items():
+            if not section_name:
+                continue
+            text = sections.get(section_name, {}).get("full", "").strip()
+            if text:
+                guidance[phase] = text
+    return guidance
+
+
 def _derive_tier(full_text: str, tier: str, allowed: set[str] | None = None) -> str:
     """Derive compact/minimal instruction content from full tier.
 
@@ -412,6 +447,18 @@ def _build_server_instructions(
     semantic ``mode`` a TOOL ACCESS block follows the header, since the tools named in
     the sections are reachable only through the meta-tools.
     """
+    if tier == "lazy":
+        if mode in _LAZY_GUIDANCE_POINTER:
+            return (
+                _GLOBAL_HEADER
+                + "\n"
+                + _DYNAMIC_MODE_TOOL_ACCESS[mode]
+                + "\n"
+                + _LAZY_GUIDANCE_POINTER[mode]
+            )
+        # Full mode has no meta-tool to carry the guidance, so it gets all of it.
+        tier = "full"
+
     sections = _sections_for_persona(persona)
     if allowed is None:
         allowed = get_allowed_tools(persona)
@@ -559,7 +606,11 @@ def create_server(  # noqa: C901
         raise ValueError(f"Invalid mode '{mode}'. Must be one of: {', '.join(valid_modes)}")
 
     if mode in ("progressive", "semantic"):
-        init_dynamic_tools(allowed_funcs, all_descriptions)
+        init_dynamic_tools(
+            allowed_funcs,
+            all_descriptions,
+            guidance=_category_guidance(loaded_modules) if instruction_tier == "lazy" else None,
+        )
         meta_tools = get_mode_tools(mode)
 
         for meta_func in meta_tools:
