@@ -91,3 +91,32 @@ def test_lifecycle_guidance_reaches_personas_with_lifecycle_tools():
     }
     ml = _build_server_instructions(_modules(), "ml-engineer", "full")
     assert _optimizer_tools_named(ml) <= get_allowed_tools("ml-engineer")
+
+
+def test_lazy_tier_leaves_category_guidance_out_of_dynamic_mode_instructions():
+    """With the lazy tier, list_tools and find_tools carry each category's rules, so
+    the instructions keep only the header and how to reach the tools."""
+    full = _build_server_instructions(_modules(), "platform-admin", "full", mode="semantic")
+    lazy = _build_server_instructions(_modules(), "platform-admin", "lazy", mode="semantic")
+    assert "TOOL ACCESS (semantic mode)" in lazy
+    assert "WORKFLOW GUIDANCE" in lazy
+    assert "OPTIMIZER PLANNING" not in lazy
+    assert "TRAINING RULES" not in lazy
+    assert len(lazy) * 4 < len(full)
+
+
+def test_lazy_tier_in_full_mode_keeps_all_guidance():
+    """Full mode has no meta-tool to carry the rules, so lazy falls back to full."""
+    lazy = _build_server_instructions(_modules(), "platform-admin", "lazy", mode="full")
+    assert lazy == _build_server_instructions(_modules(), "platform-admin", "full", mode="full")
+
+
+def test_category_guidance_covers_each_phase_that_has_a_section():
+    from kubeflow_mcp.core.server import _category_guidance
+
+    guidance = _category_guidance(_modules())
+    assert "OPTIMIZER PLANNING" in guidance["optimizer_planning"]
+    # lifecycle shares the trainer's monitoring section
+    assert guidance["lifecycle"] == guidance["monitoring"]
+    # discovery maps to no section, so it carries no rules
+    assert "discovery" not in guidance
