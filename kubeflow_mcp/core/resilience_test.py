@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock
 
@@ -36,6 +38,17 @@ from kubeflow_mcp.core.resilience import (
     retry_with_backoff_async,
     with_circuit_breaker,
 )
+
+
+@contextlib.contextmanager
+def _tight_switch_interval(interval: float = 1e-6) -> Iterator[None]:
+    """Temporarily lower Python's thread switch interval to amplify contention."""
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(interval)
+    try:
+        yield
+    finally:
+        sys.setswitchinterval(previous)
 
 
 @pytest.fixture
@@ -218,7 +231,7 @@ class TestCircuitBreaker:
             for _ in range(failures_per_thread):
                 cb.record_failure()
 
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
+        with _tight_switch_interval(), ThreadPoolExecutor(max_workers=num_threads) as executor:
             futures = [executor.submit(worker) for _ in range(num_threads)]
             for future in futures:
                 future.result()
@@ -230,25 +243,26 @@ class TestCircuitBreaker:
         """Concurrent successes in HALF_OPEN must atomically increment counter and close circuit."""
         cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0.0, half_open_max_calls=10)
         cb.record_failure()  # Transition to OPEN
-        generation = cb.acquire()  # Transition to HALF_OPEN
-        assert generation is not None
+        generations = [cb.acquire() for _ in range(cb.half_open_max_calls)]
+        assert all(g is not None for g in generations)
+        assert cb.acquire() is None
         assert cb.state == CircuitState.HALF_OPEN
 
-        num_threads = 10
+        num_threads = cb.half_open_max_calls
         barrier = threading.Barrier(num_threads)
 
-        def worker() -> None:
+        def worker(gen: int | None) -> None:
             barrier.wait()
-            cb.record_success(generation)
+            cb.record_success(gen)
 
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = [executor.submit(worker) for _ in range(num_threads)]
+        with _tight_switch_interval(), ThreadPoolExecutor(max_workers=num_threads) as executor:
+            futures = [executor.submit(worker, generations[i]) for i in range(num_threads)]
             for future in futures:
                 future.result()
 
         assert cb.state == CircuitState.CLOSED
         assert cb.failure_count == 0
-        assert cb._half_open_successes == 0
+        assert cb.can_execute() is True
 
     def test_concurrent_half_open_acquire_respects_limit(self) -> None:
         """Concurrent acquire calls in HALF_OPEN state must never exceed half_open_max_calls."""
@@ -262,7 +276,7 @@ class TestCircuitBreaker:
             barrier.wait()
             return cb.acquire()
 
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
+        with _tight_switch_interval(), ThreadPoolExecutor(max_workers=num_threads) as executor:
             futures = [executor.submit(worker) for _ in range(num_threads)]
             results = [f.result() for f in futures]
 
@@ -272,6 +286,35 @@ class TestCircuitBreaker:
         assert len(granted) == 5
         assert len(rejected) == 20
         assert cb.half_open_calls == 5
+
+    @pytest.mark.parametrize("operation", ["acquire", "record_success", "record_failure"])
+    def test_operations_block_while_lock_held(self, operation: str) -> None:
+        """CircuitBreaker operations must serialize on _lock rather than racing."""
+        cb = CircuitBreaker(failure_threshold=5)
+        started = threading.Event()
+        completed = threading.Event()
+
+        def worker() -> None:
+            started.set()
+            if operation == "acquire":
+                cb.acquire()
+            elif operation == "record_success":
+                cb.record_success()
+            else:
+                cb.record_failure()
+            completed.set()
+
+        cb._lock.acquire()
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            assert started.wait(timeout=1.0)
+            assert not completed.wait(timeout=0.05)
+        finally:
+            cb._lock.release()
+            thread.join(timeout=1.0)
+
+        assert completed.is_set()
 
 
 # ─── get_breaker / configure ────────────────────────────────────────────────
@@ -421,7 +464,7 @@ class TestRateLimiter:
             barrier.wait()
             return rl.acquire(1.0)
 
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
+        with _tight_switch_interval(), ThreadPoolExecutor(max_workers=num_threads) as executor:
             futures = [executor.submit(worker) for _ in range(num_threads)]
             results = [f.result() for f in futures]
 
@@ -430,7 +473,8 @@ class TestRateLimiter:
 
         assert len(succeeded) == 20
         assert len(failed) == 30
-        assert rl._tokens == pytest.approx(0.0)
+        assert rl.acquire(1.0) is False
+        assert rl.acquire(0.01) is False
 
     def test_concurrent_acquire_fractional_tokens_thread_safety(
         self, monkeypatch: pytest.MonkeyPatch
@@ -447,7 +491,7 @@ class TestRateLimiter:
             barrier.wait()
             return rl.acquire(0.5)
 
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
+        with _tight_switch_interval(), ThreadPoolExecutor(max_workers=num_threads) as executor:
             futures = [executor.submit(worker) for _ in range(num_threads)]
             results = [f.result() for f in futures]
 
@@ -456,7 +500,8 @@ class TestRateLimiter:
 
         assert len(succeeded) == 20
         assert len(failed) == 20
-        assert rl._tokens == pytest.approx(0.0)
+        assert rl.acquire(0.5) is False
+        assert rl.acquire(0.01) is False
 
 
 # ─── retry_with_backoff ─────────────────────────────────────────────────────
