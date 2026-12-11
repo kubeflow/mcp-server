@@ -261,9 +261,9 @@ def test_logs_come_from_the_metrics_collector_of_any_workload(katib, kind, workl
 
 @pytest.mark.parametrize(
     ("log", "lines"),
-    [("epoch 1\naccuracy=0.93\n", 2), ("hello\n", 1), ("a\n\nb\n", 3)],
+    [("epoch 1\naccuracy=0.93\n", 2), ("hello\n", 1), ("a\n\nb\n", 3), ("10%\r20%\r30%\n", 1)],
 )
-def test_logs_line_count_ignores_the_trailing_newline(katib, log, lines):
+def test_logs_line_count_ignores_the_trailing_newline(katib, log: str, lines: int) -> None:
     """Container logs end with a newline, which must not count as an extra line."""
     katib.add_experiment(experiment_cr())
     katib.add_trials(trial_cr("t1"))
