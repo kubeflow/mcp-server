@@ -210,6 +210,16 @@ def _get_script_dir() -> str:
     return _TRAINING_SCRIPT_DIR
 
 
+def _lines_starting_in_a_string(script: str) -> set[int]:
+    """Line numbers, counted from 1, that begin inside a multi-line string."""
+    return {
+        number
+        for node in ast.walk(ast.parse(script))
+        if isinstance(node, (ast.Constant, ast.JoinedStr))
+        for number in range(node.lineno + 1, (node.end_lineno or node.lineno) + 1)
+    }
+
+
 def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Callable:
     """Convert a script string into a function whose source is inspectable.
 
@@ -222,26 +232,27 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
     """
     func_name = "train"
     stripped_script = textwrap.dedent(script).strip()
-    lines = stripped_script.splitlines()
-
-    if not lines:
-        lines = ["pass"]
+    train_lines = _uncalled_train_call(stripped_script, func_args)
+    # Split where Python ends a line. str.splitlines() also splits on characters such as
+    # U+2028, which can be part of a string.
+    lines = re.sub(r"\r\n?", "\n", stripped_script or "pass").split("\n")
+    in_string = _lines_starting_in_a_string(stripped_script)
 
     if func_args:
         params = ", ".join(f"{k}=None" for k in func_args)
         wrapped = f"def {func_name}({params}):\n"
     else:
         wrapped = f"def {func_name}():\n"
-    for line in lines:
-        wrapped += f"    {line}\n"
+    for number, line in enumerate(lines, start=1):
+        # Indenting a line that begins inside a string would change the string.
+        wrapped += f"{line}\n" if number in in_string else f"    {line}\n"
 
-    train_lines = _uncalled_train_call(stripped_script, func_args)
     for tl in train_lines:
         wrapped += f"    {tl}\n"
 
     script_dir = _get_script_dir()
     script_path = os.path.join(script_dir, f"_mcp_train_{uuid.uuid4().hex[:8]}.py")
-    with open(script_path, "w") as f:
+    with open(script_path, "w", encoding="utf-8") as f:
         f.write(wrapped)
 
     code = compile(wrapped, script_path, "exec")

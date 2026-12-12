@@ -956,6 +956,32 @@ def test_make_train_func_inspect_getsource():
     assert "def train" in source
 
 
+@pytest.mark.parametrize(
+    "script",
+    [
+        pytest.param(
+            'P = """### Instruction:\n{q}\n\n  two spaces\n"""\nprint(repr(P))', id="prompt"
+        ),
+        pytest.param('n = 3\nif n:\n    s = f"""a\n{n}\nb"""\n    print(repr(s))', id="f-string"),
+        pytest.param('P = """a\r\nb"""\r\nprint(repr(P))\r\n', id="crlf"),
+        pytest.param('x = 1\n\f\nP = """a\nb\u2028c"""\nprint(repr(P), x)', id="other-separators"),
+    ],
+)
+def test_make_train_func_does_not_change_multi_line_strings(script, capsys):
+    """A prompt, CSV or YAML block must reach the job exactly as it was written."""
+    exec(compile(script, "<script>", "exec"), {})  # noqa: S102
+    expected = capsys.readouterr().out
+
+    _make_train_func(script)()
+
+    assert capsys.readouterr().out == expected
+
+
+def test_make_train_func_keeps_non_ascii_text():
+    func = _make_train_func("print('✅ done')")
+    assert "✅ done" in inspect.getsource(func)
+
+
 def test_make_train_func_syntax_error():
     with pytest.raises(SyntaxError):
         _make_train_func("def broken(:\n    pass")
