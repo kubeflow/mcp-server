@@ -612,6 +612,37 @@ def test_training_tools_accept_dotted_service_account(tool, config):
     assert result["status"] == "preview"
 
 
+@pytest.mark.parametrize(("tool", "config"), _TRAINING_TOOLS)
+def test_job_name_must_start_with_a_letter(tool, config):
+    """Trainer holds TrainJob names to RFC 1035, which is stricter than most names."""
+    with patch(PATCH_NS_CHECK, return_value=None), patch(PATCH_GPU_CHECK, return_value=None):
+        result = tool(**config, name="3d-render")
+
+    assert result["error_code"] == VALIDATION_ERROR
+    assert "start with a letter" in result["error"]
+
+
+# 63 characters for a pod name, less "-node-0-0-xxxxx" or "-dataset-initializer-0-0-xxxxx".
+@pytest.mark.parametrize(
+    ("tool", "config", "limit"),
+    [
+        (*_TRAINING_TOOLS[0], 48),
+        (*_TRAINING_TOOLS[1], 48),
+        (*_TRAINING_TOOLS[2], 33),
+        (_TRAINING_TOOLS[0][0], {**_TRAINING_TOOLS[0][1], "num_nodes": 11}, 47),
+    ],
+)
+def test_job_name_must_leave_room_for_its_pod_names(tool, config, limit):
+    """JobSet refuses a longer one, and the TrainJob then never starts."""
+    with patch(PATCH_NS_CHECK, return_value=None), patch(PATCH_GPU_CHECK, return_value=None):
+        longest = tool(**config, name="a" * limit)
+        too_long = tool(**config, name="a" * (limit + 1))
+
+    assert longest["status"] == "preview"
+    assert too_long["error_code"] == VALIDATION_ERROR
+    assert f"at most {limit}" in too_long["error"]
+
+
 def _forbidden(**_kwargs):
     """Mimic the SDK, which wraps the Kubernetes ApiException in a RuntimeError."""
     try:
