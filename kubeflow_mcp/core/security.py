@@ -537,12 +537,13 @@ _SAFE_KEYS = {"public_key", "keyword", "key_format", "key_name"}
 # user, and host readable. URL parsers such as ``urllib.parse.urlsplit`` take the user
 # info up to the last ``@``, so the user and the password may both hold a raw ``@`` and
 # the password runs to the last one before the next ``/``. The user part stops at ``?``
-# and ``#``, so a query or a fragment is not read as a user name. The password part
-# accepts them, so an unencoded one in a password is still masked, unless only digits
-# come before it: that is a port, as in ``host:8443?q=a@b``. Neither part can contain
-# ``/``, which every ``://`` has, so a scan stops before the next candidate URL and
-# matching stays linear without a length cap.
-_URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^\s:/?#]*):(?!\d+[?#])[^\s/]+@")
+# and ``#``, so a query or a fragment is not read as a user name, and at ``[``, so the
+# colons of an IPv6 host are not read as the password separator. The password part
+# accepts ``?`` and ``#``, so an unencoded one in a password is still masked, unless only
+# digits come before it: that is a port, as in ``host:8443?q=a@b``. Neither part can
+# contain ``/``, which every ``://`` has, so a scan stops before the next candidate URL
+# and matching stays linear without a length cap.
+_URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^\s:/?#\[]*):(?!\d+[?#])[^\s/]+@")
 
 
 def mask_url_credentials(text: str) -> str:

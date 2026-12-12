@@ -519,6 +519,7 @@ def test_mask_sensitive_data_recurses_into_lists():
         "s3://AKIA:FAKEpw@bucket/model",
         "rediss://default:FAKEpw@cache:6379/0",
         "redis://:FAKEpw@cache:6379/0",
+        "https://user:FAKEpw@[::1]:8443/simple",
     ],
 )
 def test_mask_sensitive_data_masks_password_in_url_value(value: str) -> None:
@@ -595,11 +596,13 @@ def test_url_credential_masking_stays_linear() -> None:
         "https://example.com:8443?q=a@b",
         "https://example.com:8443#user@b",
         "https://user@example.com:8443?next=a@b",
+        "https://[::1]:8443?email=a@b",
+        "https://user@[::1]:8443#a@b",
     ],
 )
 def test_mask_sensitive_data_keeps_query_and_fragment(url: str) -> None:
-    """``?`` and ``#`` end the authority, so what follows them is not a user name and
-    digits before them are a port, not a password."""
+    """``?`` and ``#`` end the authority, so what follows them is not a user name. Digits
+    before them are a port, and the colons in ``[::1]`` belong to an IPv6 host."""
     assert mask_sensitive_data({"u": url})["u"] == url
 
 
