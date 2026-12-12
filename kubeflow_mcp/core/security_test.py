@@ -511,6 +511,122 @@ def test_mask_sensitive_data_recurses_into_lists():
     assert result["items"][1]["model"] == "y"
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://user:FAKEpw@pypi.corp/simple",
+        "postgres://app:FAKEpw@db:5432/prod",
+        "s3://AKIA:FAKEpw@bucket/model",
+        "rediss://default:FAKEpw@cache:6379/0",
+        "redis://:FAKEpw@cache:6379/0",
+        "https://user:FAKEpw@[::1]:8443/simple",
+    ],
+)
+def test_mask_sensitive_data_masks_password_in_url_value(value: str) -> None:
+    """A password in a URL has no credential key in front of it, so it must be
+    masked by value, not by key name."""
+    result = mask_sensitive_data({"endpoint": value})
+    assert "FAKEpw" not in result["endpoint"]
+    assert result["endpoint"].count(":***@") == 1
+    assert result["endpoint"].startswith(value.split("://", 1)[0] + "://")
+
+
+def test_mask_sensitive_data_keeps_url_without_credentials() -> None:
+    url = "https://pypi.org/simple"
+    assert mask_sensitive_data({"index": url})["index"] == url
+
+
+def test_mask_sensitive_data_masks_password_in_url_inside_list() -> None:
+    result = mask_sensitive_data({"pip_index_urls": ["https://u:FAKEpw@pypi.corp/simple"]})
+    assert "FAKEpw" not in result["pip_index_urls"][0]
+
+
+def test_mask_sensitive_data_masks_k8s_env_pair_with_sensitive_name() -> None:
+    """Kubernetes EnvVar entries carry the name in ``name`` and the secret in
+    ``value``; the credential name is not a dict key, so mask by the name field."""
+    result = mask_sensitive_data(
+        {
+            "env": [
+                {"name": "AWS_SECRET_ACCESS_KEY", "value": "FAKEpw"},
+                {"name": "LR", "value": "0.1"},
+            ]
+        }
+    )
+    assert result["env"][0]["value"] == "***"
+    assert result["env"][0]["name"] == "AWS_SECRET_ACCESS_KEY"
+    assert result["env"][1] == {"name": "LR", "value": "0.1"}
+
+
+def test_mask_sensitive_data_masks_env_pair_in_nested_list() -> None:
+    """func_args values are arbitrary JSON, so an env entry can sit in a list of lists."""
+    pair = {"name": "AWS_SECRET_ACCESS_KEY", "value": "FAKEpw"}
+    result = mask_sensitive_data({"items": [[pair], ["https://u:FAKEpw@h"]]})
+    assert result == {
+        "items": [[{"name": "AWS_SECRET_ACCESS_KEY", "value": "***"}], ["https://u:***@h"]]
+    }
+
+
+def test_mask_sensitive_data_masks_long_url_credentials() -> None:
+    """No length cap: a long password (a JWT, say) or user name is still masked."""
+    password, user = "A" * 1000, "U" * 300
+    masked = mask_sensitive_data(
+        {"a": f"https://u:{password}@h/x", "b": f"https://{user}:FAKEpw@h/x"}
+    )
+    assert masked == {"a": "https://u:***@h/x", "b": f"https://{user}:***@h/x"}
+
+
+def test_url_credential_masking_stays_linear() -> None:
+    """Long inputs: a pattern that backtracks badly would take minutes on these."""
+    for text in (
+        "a://" + "x" * 200_000,
+        "a://:" + "x" * 200_000,
+        "a://u:" * 50_000,
+        "a://" + "@" * 200_000,
+    ):
+        assert mask_sensitive_data({"u": text})["u"] == text
+    # A run of "@" after the separator is masked up to its last "@".
+    assert mask_sensitive_data({"u": "a://u:" + "@" * 200_000})["u"] == "a://u:***@"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com?q=a:b@c",
+        "https://example.com#a:b@c",
+        "https://example.com:8443?q=a@b",
+        "https://example.com:8443#user@b",
+        "https://user@example.com:8443?next=a@b",
+        "https://[::1]:8443?email=a@b",
+        "https://user@[::1]:8443#a@b",
+    ],
+)
+def test_mask_sensitive_data_keeps_query_and_fragment(url: str) -> None:
+    """``?`` and ``#`` end the authority, so what follows them is not a user name. Digits
+    before them are a port, and the colons in ``[::1]`` belong to an IPv6 host."""
+    assert mask_sensitive_data({"u": url})["u"] == url
+
+
+def test_mask_sensitive_data_masks_password_with_query_characters() -> None:
+    """An unencoded ``?`` or ``#`` inside a password does not end the match."""
+    assert mask_sensitive_data({"u": "https://u:FAKE?pw#1@h"})["u"] == "https://u:***@h"
+
+
+@pytest.mark.parametrize(
+    ("url", "masked"),
+    [
+        ("https://u:p@ss@host/simple", "https://u:***@host/simple"),
+        (
+            "https://alice@corp.com:FAKEpw@pypi.corp/simple",
+            "https://alice@corp.com:***@pypi.corp/simple",
+        ),
+    ],
+)
+def test_mask_sensitive_data_masks_url_credentials_containing_at(url: str, masked: str) -> None:
+    """URL parsers such as ``urllib.parse.urlsplit`` take the user info up to the last ``@``,
+    so a raw ``@`` in the password or the user name must not end the match early."""
+    assert mask_sensitive_data({"u": url})["u"] == masked
+
+
 def test_mask_sensitive_data_masks_sensitive_exact_fields() -> None:
     """Regression from main: bare token / api_token / S3 secret keys must mask."""
     data = {
