@@ -127,6 +127,7 @@ full cross-product is small enough to enumerate.
 `uniform` is the default when `type` is omitted. Use `loguniform` for anything
 spanning orders of magnitude — learning rates and weight decay especially;
 a uniform range from 1e-5 to 1e-1 spends 90% of its samples above 0.01.
+A log scale has no zero, so `min` must be greater than 0.
 
 Use `int` for whole numbers with a meaningful order (layer counts, batch sizes,
 epochs). `min`, `max` and the optional `step` must all be integers. Reaching for

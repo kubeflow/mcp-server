@@ -251,6 +251,19 @@ def test_continuous_range_needs_numeric_bounds_in_order(distribution, bounds, me
     api.create_namespaced_custom_object.assert_not_called()
 
 
+@pytest.mark.parametrize("minimum", [0, 0.0, -1])
+def test_loguniform_range_must_start_above_zero(minimum):
+    """Katib admits it, then its suggestion service fails on log(min) and retries forever."""
+    with cluster() as api:
+        result = _create(
+            search_space={"lr": {"min": minimum, "max": 0.1, "type": "loguniform"}},
+            trial_template=_template_for("lr"),
+        )
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert "search_space['lr'].min must be greater than 0" in result["error"]
+    api.create_namespaced_custom_object.assert_not_called()
+
+
 def test_continuous_range_accepts_integer_bounds():
     with cluster():
         result = _create(
