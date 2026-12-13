@@ -214,6 +214,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `--transport` | `stdio` \| `http` *(default: `stdio`)* | Transport protocol (`sse` is deprecated) |
 | `--auth-token` | `<token>` | Bearer token for HTTP authentication |
 | `--otel-endpoint` | `<url>` | Optional OTLP HTTP endpoint for OpenTelemetry tracing |
+| `--config` | `<path>` | Path to YAML config file (overrides `KUBEFLOW_MCP_CONFIG` and default discovery) |
 | `--log-level` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` | Server log verbosity |
 | `--log-format` | `console` \| `json` | Auto-detected if omitted |
 | `--no-banner` | flag | Suppress the startup banner |
@@ -224,6 +225,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MCP_TRANSPORT` | `stdio` | Transport protocol (`http`, `stdio`) |
+| `KUBEFLOW_MCP_CONFIG` | _(auto)_ | Path to YAML config file (overrides default `./` and `~/` search) |
 | `KUBEFLOW_MCP_CLIENTS` | `trainer` | Comma-separated client modules |
 | `KUBEFLOW_MCP_PERSONA` | `readonly` | Active persona name |
 | `KUBEFLOW_MCP_INSTRUCTION_TIER` | `full` | Instruction verbosity (`full`, `compact`, `minimal`) |
