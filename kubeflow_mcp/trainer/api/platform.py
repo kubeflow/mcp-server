@@ -34,6 +34,7 @@ from kubeflow_mcp.common.types import (
 )
 from kubeflow_mcp.core.security import (
     check_namespace_allowed,
+    truncate_log_output,
     validate_namespace,
     validate_runtime_name,
 )
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 _TRAINER_CRD_GROUP = "trainer.kubeflow.org"
 _MAX_TAIL_LINES = 1000
 _LOG_TAIL_DEFAULT = 200
+_MAX_LOG_BYTES = 1024 * 1024  # 1 MiB server-side read cap per pod log request
 
 
 _DEFAULT_CONTROLLER_NAMESPACES = ["kubeflow", "kubeflow-system"]
@@ -187,6 +189,54 @@ def inspect_crd(name: str | None = None) -> dict[str, Any]:
         ).model_dump()
 
 
+def _read_controller_log(
+    core: Any,
+    pod_name: str,
+    namespace: str,
+    tail_lines: int,
+    limit_bytes: int | None = None,
+) -> str:
+    """Read the end of the controller pod's log, bounded on the server side.
+
+    ``tail_lines`` and ``limit_bytes`` are enforced by the Kubernetes API server
+    so large logs cannot exhaust server memory. Because ``limit_bytes`` counts
+    from the start of the tail window, exceeding it cuts off the newest lines
+    at the bottom; shrinking ``tail_lines`` on hit ensures the latest lines are
+    preserved, and ``_preload_content=False`` lets us decode leniently if the
+    byte cap splits a multibyte UTF-8 character.
+    """
+    if limit_bytes is None:
+        limit_bytes = _MAX_LOG_BYTES
+    lines = tail_lines
+    while True:
+        response = core.read_namespaced_pod_log(
+            name=pod_name,
+            namespace=namespace,
+            tail_lines=lines,
+            limit_bytes=limit_bytes,
+            _request_timeout=mcp_utils.K8S_TIMEOUT,
+            _preload_content=False,
+        )
+        if isinstance(response, str):
+            body = response.encode("utf-8", errors="replace")
+        elif isinstance(response, bytes):
+            body = response
+        elif response is None:
+            body = b""
+        else:
+            try:
+                body = response.data or b""
+            finally:
+                if hasattr(response, "release_conn"):
+                    response.release_conn()
+                elif hasattr(response, "close"):
+                    response.close()
+
+        if lines == 1 or len(body) < limit_bytes:
+            return body.decode("utf-8", errors="replace")
+        lines = max(1, lines // 4)
+
+
 def inspect_controller(
     view: str = "logs",
     namespace: str | None = None,
@@ -224,9 +274,9 @@ def inspect_controller(
             error_code=ErrorCode.VALIDATION_ERROR,
         ).model_dump()
 
-    if tail_lines < 1:
+    if isinstance(tail_lines, bool) or not isinstance(tail_lines, int) or tail_lines < 1:
         return ToolError(
-            error=f"tail_lines must be >= 1, got {tail_lines}",
+            error=f"tail_lines must be an integer >= 1, got {tail_lines}",
             error_code=ErrorCode.VALIDATION_ERROR,
         ).model_dump()
     tail_lines = min(tail_lines, _MAX_TAIL_LINES)
@@ -251,12 +301,8 @@ def inspect_controller(
         pod_ns = pod.metadata.namespace
 
         if view == "logs":
-            logs = core.read_namespaced_pod_log(
-                name=pod_name,
-                namespace=pod_ns,
-                tail_lines=tail_lines,
-                _request_timeout=mcp_utils.K8S_TIMEOUT,
-            )
+            raw_logs = _read_controller_log(core, pod_name, pod_ns, tail_lines)
+            logs = truncate_log_output(raw_logs)
             return ToolResponse(
                 data={
                     "pod": pod_name,
