@@ -347,6 +347,7 @@ policy:
 All tool calls pass through a rate limiter and per-tool circuit breakers:
 
 - **Rate limiter** (token bucket): prevents runaway agent loops. Configurable via `KUBEFLOW_MCP_RATE_LIMIT` (default 10 req/s) and `KUBEFLOW_MCP_RATE_CAPACITY` (default 20 burst).
+- **Per-caller rate limiter** (opt-in): with `resilience.per_caller_rate_limit` (or `KUBEFLOW_MCP_PER_CALLER_RATE_LIMIT`) each verified caller, keyed by the JWT `sub`, also gets a bucket of their own, checked before the global one, so one busy agent cannot use up everyone's budget. `per_caller_rate_capacity` sets the burst (defaults to the rate). Calls without a verified token (stdio, API key) use only the global bucket. The request's `_meta.user_id` is never used: the client sets it and could change it every call.
 - **Circuit breaker** (per-tool): trips on repeated K8s/SDK infrastructure errors (not validation errors). Auto-recovers after `KUBEFLOW_MCP_CB_RECOVERY_TIMEOUT` (default 30s). Prevents cascading failures when the K8s API is degraded.
 - **Retry with backoff**: exponential backoff with jitter for transient failures (sync and async variants available).
 

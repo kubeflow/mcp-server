@@ -202,3 +202,29 @@ def test_find_config_file_prefers_project_local_config(tmp_path):
         patch("kubeflow_mcp.core.config.Path.cwd", return_value=tmp_path),
     ):
         assert _find_config_file() == local_config
+
+
+def test_per_caller_rate_limit_is_off_by_default():
+    with patch("kubeflow_mcp.core.config._find_config_file", return_value=None):
+        cfg = load_config()
+    assert cfg.resilience.per_caller_rate_limit is None
+    assert cfg.resilience.per_caller_rate_capacity is None
+
+
+def test_per_caller_rate_limit_from_file_and_env(tmp_path):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump({"resilience": {"per_caller_rate_limit": 2}}))
+    with patch.dict("os.environ", {"KUBEFLOW_MCP_PER_CALLER_RATE_CAPACITY": "5"}):
+        cfg = load_config(config_path=config_file)
+    assert (cfg.resilience.per_caller_rate_limit, cfg.resilience.per_caller_rate_capacity) == (
+        2.0,
+        5.0,
+    )
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_non_positive_per_caller_rate_limit_is_rejected(tmp_path, value):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump({"resilience": {"per_caller_rate_limit": value}}))
+    with pytest.raises(ValueError):
+        load_config(config_path=config_file)

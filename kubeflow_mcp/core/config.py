@@ -40,6 +40,8 @@ Example config file (~/.kubeflow-mcp.yaml):
         resilience:
             rate_limit: 10.0
             rate_capacity: 20.0
+            # per_caller_rate_limit: 2.0      # per verified caller (JWT sub), off by default
+            # per_caller_rate_capacity: 5.0
             cb_failure_threshold: 5
             cb_recovery_timeout: 30.0
 
@@ -139,6 +141,14 @@ class ResilienceConfig(BaseModel):
 
     rate_limit: float = Field(default=10.0, gt=0, description="Requests/second refill rate")
     rate_capacity: float = Field(default=20.0, gt=0, description="Max burst capacity")
+    # Per caller (verified token's ``sub``), checked before the global bucket. Off when
+    # unset; capacity defaults to the rate (one second of burst).
+    per_caller_rate_limit: float | None = Field(
+        default=None, gt=0, description="Requests/second refill rate for each caller"
+    )
+    per_caller_rate_capacity: float | None = Field(
+        default=None, gt=0, description="Max burst capacity for each caller"
+    )
     cb_failure_threshold: int = Field(default=5, gt=0, description="Failures before circuit opens")
     cb_recovery_timeout: float = Field(
         default=30.0, ge=0, description="Seconds before half-open retry"
@@ -344,6 +354,13 @@ def load_config(config_path: Path | None = None) -> Config:
         ),
         rate_capacity=float(
             os.getenv("KUBEFLOW_MCP_RATE_CAPACITY", resilience_file.get("rate_capacity", 20.0))
+        ),
+        per_caller_rate_limit=os.getenv(
+            "KUBEFLOW_MCP_PER_CALLER_RATE_LIMIT", resilience_file.get("per_caller_rate_limit")
+        ),
+        per_caller_rate_capacity=os.getenv(
+            "KUBEFLOW_MCP_PER_CALLER_RATE_CAPACITY",
+            resilience_file.get("per_caller_rate_capacity"),
         ),
         cb_failure_threshold=int(
             os.getenv(

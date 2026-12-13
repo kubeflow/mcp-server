@@ -174,6 +174,8 @@ def serve(
     configure_resilience(
         rate_limit=cfg.resilience.rate_limit,
         rate_capacity=cfg.resilience.rate_capacity,
+        per_caller_rate_limit=cfg.resilience.per_caller_rate_limit,
+        per_caller_rate_capacity=cfg.resilience.per_caller_rate_capacity,
     )
     configure_circuit_breaker(
         failure_threshold=cfg.resilience.cb_failure_threshold,

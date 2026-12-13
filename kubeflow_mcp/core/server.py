@@ -54,7 +54,7 @@ from kubeflow_mcp.core.policy import (
     get_effective_persona,
     is_read_only,
 )
-from kubeflow_mcp.core.resilience import RateLimiter, get_breaker
+from kubeflow_mcp.core.resilience import CallerRateLimiter, RateLimiter, get_breaker
 from kubeflow_mcp.core.resources import register_resources
 from kubeflow_mcp.core.security import mask_sensitive_data
 from kubeflow_mcp.core.telemetry import get_tracer
@@ -77,15 +77,54 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 _rate_limiter: RateLimiter | None = None
+_caller_rate_limiter: CallerRateLimiter | None = None
 
 
 def configure_resilience(
     rate_limit: float = 10.0,
     rate_capacity: float = 20.0,
+    per_caller_rate_limit: float | None = None,
+    per_caller_rate_capacity: float | None = None,
 ) -> None:
-    """Initialize the global rate limiter from config. Called once at startup."""
-    global _rate_limiter
+    """Initialize the rate limiters from config. Called once at startup.
+
+    With ``per_caller_rate_limit`` each verified caller also gets a bucket of their own,
+    checked first; ``per_caller_rate_capacity`` defaults to the rate.
+    """
+    global _rate_limiter, _caller_rate_limiter
     _rate_limiter = RateLimiter(rate=rate_limit, capacity=rate_capacity)
+    _caller_rate_limiter = (
+        CallerRateLimiter(per_caller_rate_limit, per_caller_rate_capacity or per_caller_rate_limit)
+        if per_caller_rate_limit is not None
+        else None
+    )
+
+
+def _verified_caller() -> str | None:
+    """The verified token's ``sub``, or None (stdio, API key, no auth).
+
+    Never the request's ``_meta.user_id``: the client sets that and could change it on
+    every call to get a fresh bucket.
+    """
+    from fastmcp.server.dependencies import get_access_token
+
+    token = get_access_token()
+    sub = token.claims.get("sub") if token is not None else None
+    return sub if isinstance(sub, str) and sub else None
+
+
+def _rate_limit_hit() -> dict[str, str] | None:
+    """Take a token from the caller's bucket, then from the global one.
+
+    Returns None when the call may run, else log fields naming the bucket that ran out.
+    """
+    if _caller_rate_limiter is not None:
+        caller = _verified_caller()
+        if caller is not None and not _caller_rate_limiter.acquire(caller):
+            return {"limit": "caller", "user": caller}
+    if _rate_limiter is not None and not _rate_limiter.acquire():
+        return {"limit": "global"}
+    return None
 
 
 def _is_blocked(result: dict[str, Any]) -> bool:
@@ -198,11 +237,12 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                 json.dumps(masked, default=str)[:300],
             )
 
-            if _rate_limiter is not None and not _rate_limiter.acquire():
+            hit = _rate_limit_hit()
+            if hit is not None:
                 duration_ms = int((time.monotonic() - start) * 1000)
                 span.set_attribute("tool.success", False)
                 span.set_attribute("tool.duration_ms", duration_ms)
-                logger.warning("rate_limited", extra={"tool": tool_name})
+                logger.warning("rate_limited", extra={"tool": tool_name, **hit})
                 return {
                     "error": "Rate limit exceeded. Retry after a brief pause.",
                     "error_code": ErrorCode.RATE_LIMITED,

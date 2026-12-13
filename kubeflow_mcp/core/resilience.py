@@ -19,7 +19,7 @@ import logging
 import random
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -337,3 +337,32 @@ class SessionManager:
         if not self._timestamps:
             return False
         return time.monotonic() - self._timestamps[-1] > self.max_age
+
+
+class CallerRateLimiter:
+    """One token bucket per caller, so one busy caller cannot starve the others (#727).
+
+    Callers are keyed by the verified token's user. The least recently seen bucket is
+    dropped past ``max_callers``; it comes back full, which only matters for a caller
+    that has been quiet the longest.
+    """
+
+    def __init__(self, rate: float, capacity: float, max_callers: int = 10_000) -> None:
+        RateLimiter(rate=rate, capacity=capacity)  # validate like the global bucket
+        self.rate = rate
+        self.capacity = capacity
+        self.max_callers = max_callers
+        self._buckets: OrderedDict[str, RateLimiter] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def acquire(self, caller: str) -> bool:
+        """Take one token from ``caller``'s bucket. Returns True if successful."""
+        with self._lock:
+            bucket = self._buckets.get(caller)
+            if bucket is None:
+                bucket = self._buckets[caller] = RateLimiter(self.rate, self.capacity)
+                if len(self._buckets) > self.max_callers:
+                    self._buckets.popitem(last=False)
+            else:
+                self._buckets.move_to_end(caller)
+        return bucket.acquire()
