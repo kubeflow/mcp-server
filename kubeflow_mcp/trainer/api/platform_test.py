@@ -928,7 +928,7 @@ def test_inspect_controller_logs_mark_oversized_single_line_incomplete(
     data = verify_tool_success(inspect_controller(view="logs", tail_lines=10))
 
     assert data["incomplete"] is True
-    assert "byte limit" in data["warning"]
+    assert "may have been omitted" in data["warning"]
     assert "incomplete" in data["logs"]
     assert "FINAL-ERROR" not in data["logs"]
 

@@ -308,7 +308,7 @@ def inspect_controller(
             raw_logs, incomplete = _read_controller_log(core, pod_name, pod_ns, tail_lines)
             logs = truncate_log_output(raw_logs)
             if incomplete:
-                logs = f"{logs}\n... [incomplete: newest bytes omitted by byte limit]"
+                logs = f"{logs}\n... [incomplete: newest bytes may have been omitted by byte limit]"
             data: dict[str, Any] = {
                 "pod": pod_name,
                 "namespace": pod_ns,
@@ -319,8 +319,8 @@ def inspect_controller(
             if incomplete:
                 data["incomplete"] = True
                 data["warning"] = (
-                    "Final log record exceeded the read byte limit; "
-                    "newest bytes were omitted by Kubernetes."
+                    "Final log record reached the read byte limit; "
+                    "newest bytes may have been omitted by Kubernetes."
                 )
             return ToolResponse(data=data).model_dump()
 
