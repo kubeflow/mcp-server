@@ -83,15 +83,29 @@ def test_tool_list_report_requires_a_successful_comparison(
     html_path.write_text("previous report")
     monkeypatch.setattr(benchmark_hooks, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(benchmark_hooks, "LATENCY_RESULTS", [])
-    monkeypatch.setattr(benchmark_hooks, "TOOL_LIST_RESULTS", [{"mode": mode} for mode in modes])
+    measurements = [
+        {
+            "mode": mode,
+            "client": "trainer",
+            "persona": "readonly",
+            "tool_count": index,
+            "payload_bytes": 1024 * index,
+        }
+        for index, mode in enumerate(modes, start=1)
+    ]
+    monkeypatch.setattr(benchmark_hooks, "TOOL_LIST_RESULTS", measurements)
 
     benchmark_hooks.pytest_terminal_summary(Mock(), exit_status, None)
 
     if should_publish:
-        assert [
-            result["mode"] for result in json.loads(payload_path.read_text())["results"]
-        ] == list(TOOL_LIST_MODES)
-        assert "Initial tools/list payload" in html_path.read_text()
+        assert json.loads(payload_path.read_text())["results"] == measurements
+        report = html_path.read_text()
+        assert "Initial tools/list payload" in report
+        for result in measurements:
+            assert (
+                f"<td>{result['mode']}</td><td>trainer</td><td>readonly</td>"
+                f"<td>{result['tool_count']}</td><td>{result['payload_bytes']}</td>"
+            ) in report
     else:
         assert payload_path.read_text() == "previous result"
         assert html_path.read_text() == "previous report"
