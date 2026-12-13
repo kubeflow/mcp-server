@@ -134,7 +134,7 @@ class TestAuditIdentityMiddleware:
 
         captured: dict[str, str | None] = {}
 
-        async def call_next(_ctx):
+        async def call_next(_ctx: SimpleNamespace) -> str:
             captured["user"] = get_user_id()
             return "ok"
 
@@ -202,7 +202,7 @@ class TestAuditIdentityMiddleware:
 
         captured: dict[str, str | None] = {}
 
-        async def call_next(_ctx):
+        async def call_next(_ctx: SimpleNamespace) -> str:
             captured["user"] = get_user_id()
             return "ok"
 
@@ -225,7 +225,7 @@ class TestAuditIdentityMiddleware:
 
         captured: dict[str, str | None] = {}
 
-        async def call_next(_ctx):
+        async def call_next(_ctx: SimpleNamespace) -> str:
             captured["user"] = get_user_id()
             return "ok"
 
@@ -247,7 +247,7 @@ class TestAuditIdentityMiddleware:
 
         captured: dict[str, str | None] = {}
 
-        async def call_next(_ctx):
+        async def call_next(_ctx: SimpleNamespace) -> str:
             captured["user"] = get_user_id()
             return "ok"
 
@@ -256,24 +256,56 @@ class TestAuditIdentityMiddleware:
 
         assert captured["user"] is None
 
-    async def test_get_access_token_error_falls_back_to_meta(self) -> None:
-        """When get_access_token raises, middleware safely falls back to _meta."""
-        context = _make_context(user_id="fallback@example.com")
+    async def test_get_access_token_error_leaves_user_id_none(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """When get_access_token raises, fail closed (leave user_id None) and log warning."""
+        context = _make_context(user_id="spoofed@example.com")
         mw = AuditIdentityMiddleware()
 
         captured: dict[str, str | None] = {}
 
-        async def call_next(_ctx):
+        async def call_next(_ctx: SimpleNamespace) -> str:
             captured["user"] = get_user_id()
             return "ok"
 
-        with patch(
-            "kubeflow_mcp.core.middleware.get_access_token",
-            side_effect=RuntimeError("no context"),
+        with (
+            caplog.at_level("WARNING", logger="kubeflow_mcp.core.middleware"),
+            patch(
+                "kubeflow_mcp.core.middleware.get_access_token",
+                side_effect=RuntimeError("no context"),
+            ),
         ):
             await mw(context, call_next)
 
-        assert captured["user"] == "fallback@example.com"
+        assert captured["user"] is None
+        assert any("access token" in rec.message for rec in caplog.records)
+
+    async def test_malformed_meta_logs_warning_and_leaves_user_id_none(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """When reading request metadata raises TypeError/AttributeError, log and return None."""
+
+        class _BrokenMeta:
+            @property
+            def user_id(self) -> str:
+                raise TypeError("broken meta")
+
+        context = _make_context()
+        context.fastmcp_context.request_context = SimpleNamespace(meta=_BrokenMeta())
+        mw = AuditIdentityMiddleware()
+
+        captured: dict[str, str | None] = {}
+
+        async def call_next(_ctx: SimpleNamespace) -> str:
+            captured["user"] = get_user_id()
+            return "ok"
+
+        with caplog.at_level("WARNING", logger="kubeflow_mcp.core.middleware"):
+            await mw(context, call_next)
+
+        assert captured["user"] is None
+        assert any("metadata" in rec.message for rec in caplog.records)
 
     async def test_cleanup_after_request(self) -> None:
         """ContextVars are reset after the middleware completes."""
