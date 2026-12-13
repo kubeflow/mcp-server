@@ -469,13 +469,23 @@ def _words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text).lower()))
 
 
-def _word_hit(keyword: str, words: set[str]) -> bool:
-    """Exact word, or one word a prefix of the other (runtime/runtimes, health/healthy)."""
+def _word_hit(keyword: str, words: set[str]) -> float:
+    """How well ``keyword`` matches ``words``: 1 for the same word or a shared prefix of
+    4+ letters (runtime/runtimes, health/healthy), 0.9 for a plural of a shorter word
+    (job/jobs, run/runs), else 0.
+
+    The 4-letter floor keeps "run" from matching "runtime". A plural counts a little less
+    than the exact word, so "job" still prefers ``get_training_job`` on a tie.
+    """
     if keyword in words:
-        return True
-    return len(keyword) >= 4 and any(
+        return 1.0
+    if len(keyword) >= 4 and any(
         len(w) >= 4 and (w.startswith(keyword) or keyword.startswith(w)) for w in words
-    )
+    ):
+        return 1.0
+    if f"{keyword}s" in words or (keyword.endswith("s") and keyword[:-1] in words):
+        return 0.9
+    return 0.0
 
 
 def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
@@ -491,19 +501,20 @@ def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
     }
     scores: dict[str, float] = {}
     for keyword in _words(query) - _STOP_WORDS:
-        hits = {
-            name: 2 if _word_hit(keyword, name_words) else 1
-            for name, (name_words, desc_words) in docs.items()
-            if _word_hit(keyword, name_words) or _word_hit(keyword, desc_words)
-        }
+        hits: dict[str, float] = {}
+        for name, (name_words, desc_words) in docs.items():
+            strength = max(2 * _word_hit(keyword, name_words), _word_hit(keyword, desc_words))
+            if strength:
+                hits[name] = strength
         if not hits:
             continue
         weight = math.log(1 + len(docs) / len(hits))
         for name, factor in hits.items():
             scores[name] = scores.get(name, 0.0) + factor * weight
 
-    # Stable sort: equal scores keep registry order.
-    sorted_tools = sorted(scores, key=lambda name: -scores[name])[:top_k]
+    # Query words come from a set, so ``scores`` is filled in no fixed order. Sorting
+    # the registry order instead keeps equal scores in registry order on every run.
+    sorted_tools = sorted((n for n in docs if n in scores), key=lambda n: -scores[n])[:top_k]
     return {
         "query": query,
         "mode": "keyword_fallback",

@@ -560,6 +560,8 @@ def test_keyword_search_ignores_common_words():
         # A common word ("training") must not push out the tool the query names.
         ("Which training runtimes are installed?", "list_runtimes", 1),
         ("Launch a training job from my docker image", "run_container_training", 1),
+        # A short singular noun still matches the plural tool name (job/jobs).
+        ("List training job", "list_training_jobs", 1),
     ],
 )
 def test_keyword_search_ranks_real_trainer_tools(monkeypatch, query, expected, top):
@@ -570,3 +572,23 @@ def test_keyword_search_ranks_real_trainer_tools(monkeypatch, query, expected, t
     create_server(persona="platform-admin", mode="semantic")
 
     assert expected in _keyword_names(query)[:top]
+
+
+def _health_check() -> dict:
+    """Check server health."""
+    return {}
+
+
+def _get_server_logs() -> dict:
+    """Get recent server logs."""
+    return {}
+
+
+@pytest.mark.parametrize(
+    "order", [[_health_check, _get_server_logs], [_get_server_logs, _health_check]]
+)
+def test_keyword_search_breaks_ties_in_registry_order(order):
+    # "check" and "logs" each match one tool with the same weight, so the tool
+    # registered first must come first, however the query's word set is ordered.
+    dynamic_tools.init_dynamic_tools(order, {})
+    assert _keyword_names("check logs", top_k=2) == [f.__name__ for f in order]
