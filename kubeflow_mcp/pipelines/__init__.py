@@ -318,12 +318,35 @@ CLIENT_TOOL_PERMISSIONS: dict[str, tuple[ToolPermission, ...]] = {
     "delete_pipeline": (),
 }
 
+# What the Pipelines API server itself checks in multi-user mode (#691), with the same
+# group, resources and verbs, so ``authz.pipelines: true`` can ask the cluster about the
+# caller before the server's own token reaches KFP. Off by default: single-user KFP skips
+# these checks and clusters like that have no RBAC for pipelines.kubeflow.org.
+_KFP = "pipelines.kubeflow.org"
+PIPELINES_API_PERMISSIONS: dict[str, tuple[ToolPermission, ...]] = {
+    "list_pipelines": (ToolPermission("list", _KFP, "pipelines"),),
+    "get_pipeline": (ToolPermission("get", _KFP, "pipelines"),),
+    "create_pipeline": (ToolPermission("create", _KFP, "pipelines"),),
+    "delete_pipeline": (ToolPermission("delete", _KFP, "pipelines"),),
+    "list_pipeline_runs": (ToolPermission("list", _KFP, "runs"),),
+    "get_pipeline_run": (ToolPermission("get", _KFP, "runs"),),
+    "get_pipeline_logs": (ToolPermission("get", _KFP, "runs"),),
+    "create_pipeline_run": (ToolPermission("create", _KFP, "runs"),),
+    "stop_pipeline_run": (ToolPermission("terminate", _KFP, "runs"),),
+    "retry_pipeline_run": (ToolPermission("retry", _KFP, "runs"),),
+    "list_experiments": (ToolPermission("list", _KFP, "experiments"),),
+    "get_experiment": (ToolPermission("get", _KFP, "experiments"),),
+    "create_experiment": (ToolPermission("create", _KFP, "experiments"),),
+    "delete_experiment": (ToolPermission("delete", _KFP, "experiments"),),
+}
+
 __all__ = [
     "MODULE_INFO",
     "TOOLS",
     "CLIENT_TOOL_DESCRIPTIONS",
     "CLIENT_TOOL_ANNOTATIONS",
     "CLIENT_TOOL_PERMISSIONS",
+    "PIPELINES_API_PERMISSIONS",
     "CLIENT_RESOURCES",
     "INSTRUCTION_SECTIONS",
     "SECTION_ORDER",

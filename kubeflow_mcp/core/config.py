@@ -44,6 +44,7 @@ Example config file (~/.kubeflow-mcp.yaml):
             # username_prefix: ""     # as the API server's --oidc-username-prefix
             # groups_prefix: ""       # as the API server's --oidc-groups-prefix
             # cache_ttl: 30
+            # pipelines: false        # true: check Pipelines tools as KFP multi-user does
 
         resilience:
             rate_limit: 10.0
@@ -142,6 +143,9 @@ class AuthzConfig(BaseModel):
     groups_prefix: str = Field(default="")
     # Seconds a decision is reused for the same caller and permission; 0 turns it off.
     cache_ttl: float = Field(default=30.0, ge=0)
+    # Also check Pipelines tool calls the way a multi-user Pipelines API server would
+    # (#691). Off by default: single-user Pipelines has no RBAC for these checks to match.
+    pipelines: bool = Field(default=False)
 
 
 class SecurityConfig(BaseModel):

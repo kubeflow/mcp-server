@@ -399,9 +399,15 @@ for example `delete` on `trainjobs` in their team's namespace.
 
 - A review answers what RBAC (or the configured authorizer) allows. Admission webhooks and
   policies can still refuse a write later, and those errors are reported as today.
-- Pipelines tools are not narrowed: they call the Kubeflow Pipelines API server with the
-  server's own credentials, so it authorizes the server, not the caller. Only
-  `get_pipeline_logs`' pod-log read is checked. Limit who can call them with personas or policy.
+- Pipelines tools call the Kubeflow Pipelines API server with the server's own credentials,
+  so it authorizes the server, not the caller. By default only `get_pipeline_logs`' pod-log
+  read is checked; limit who can call them with personas or policy. With
+  `authz.pipelines: true` each call is also checked the way a multi-user Pipelines API server
+  checks it (`pipelines.kubeflow.org` `pipelines`, `runs` and `experiments`, verbs such as
+  `terminate` and `retry`), so a caller's existing Pipelines RoleBindings apply. Leave it off
+  for single-user Pipelines, which has no such RBAC. Two differences from KFP: groups from
+  the token count (KFP sends only the user), and the review names no object, so a
+  RoleBinding limited by `resourceNames` is refused.
 - Personas and the namespace policy (`policy.namespaces`) still apply: a call must pass all of them.
 
 ### Resilience

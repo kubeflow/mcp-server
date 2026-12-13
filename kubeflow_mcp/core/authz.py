@@ -489,11 +489,13 @@ def build_authz_middleware(
     tables = [
         (name, getattr(m, "CLIENT_TOOL_PERMISSIONS", {})) for name, m in loaded_modules.items()
     ]
+    if config.pipelines and "pipelines" in loaded_modules:
+        tables.append(("pipelines", loaded_modules["pipelines"].PIPELINES_API_PERMISSIONS))
     for client, table in [*tables, ("health", HEALTH_TOOL_PERMISSIONS)]:
         for tool, declared in table.items():
             if tool not in registered:
                 continue
-            permissions[tool] = declared
+            permissions[tool] = permissions.get(tool, ()) + declared
             if client in resolvers:
                 tool_resolvers[tool] = resolvers[client]
     if "inspect_controller" in permissions:

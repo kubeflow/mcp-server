@@ -660,3 +660,82 @@ def test_every_client_with_namespaced_permissions_has_a_namespace_resolver():
         permissions = getattr(module, "CLIENT_TOOL_PERMISSIONS", {})  # stubs have no tools
         if any(not p.cluster_wide for perms in permissions.values() for p in perms):
             assert client in resolvers, client
+
+
+def _pipelines_middleware(pipelines: bool, api=None, monkeypatch=None):
+    from fastmcp.server.auth.providers.jwt import JWTVerifier
+
+    import kubeflow_mcp.pipelines as pipelines_client
+    from kubeflow_mcp.core.authz import build_authz_middleware
+
+    if monkeypatch is not None:
+        from kubeflow_mcp.common import utils
+
+        monkeypatch.setattr(utils, "get_authorization_api", lambda: api)
+    return build_authz_middleware(
+        AuthzConfig(mode="sar", pipelines=pipelines, cache_ttl=0),
+        {"pipelines": pipelines_client},
+        JWTVerifier(jwks_uri="https://issuer.invalid/jwks.json"),
+        {t.__name__ for t in pipelines_client.TOOLS},
+    )
+
+
+class TestPipelinesOptIn:
+    def test_off_by_default_keeps_only_the_pod_log_checks(self):
+        assert AuthzConfig().pipelines is False
+        middleware = _pipelines_middleware(pipelines=False)
+        assert middleware._permissions["stop_pipeline_run"] == ()
+        assert {p.resource for p in middleware._permissions["get_pipeline_logs"]} == {
+            "pods",
+            "pods/log",
+        }
+
+    def test_on_checks_what_the_pipelines_api_server_checks(self):
+        middleware = _pipelines_middleware(pipelines=True)
+        assert middleware._permissions["stop_pipeline_run"] == (
+            ToolPermission("terminate", "pipelines.kubeflow.org", "runs"),
+        )
+        assert {p.resource for p in middleware._permissions["get_pipeline_logs"]} == {
+            "pods",
+            "pods/log",
+            "runs",
+        }
+
+    def test_every_pipelines_tool_is_covered(self):
+        import kubeflow_mcp.pipelines as pipelines_client
+
+        tools = {t.__name__ for t in pipelines_client.TOOLS}
+        assert set(pipelines_client.PIPELINES_API_PERMISSIONS) == tools
+        read_only = {
+            name
+            for name, a in pipelines_client.CLIENT_TOOL_ANNOTATIONS.items()
+            if a.get("readOnlyHint")
+        }
+        for tool, perms in pipelines_client.PIPELINES_API_PERMISSIONS.items():
+            reads = all(p.verb in {"get", "list"} for p in perms)
+            assert reads == (tool in read_only), tool
+
+    @pytest.mark.parametrize(("namespace", "runs"), [("team-a", True), ("team-b", False)])
+    async def test_caller_is_held_to_their_pipelines_rolebinding(
+        self, monkeypatch, namespace, runs
+    ):
+        api = FakeAuthorizationApi({("alice", "terminate", "runs", "team-a")})
+        middleware = _pipelines_middleware(pipelines=True, api=api, monkeypatch=monkeypatch)
+        middleware._get_claims = lambda: {"sub": "alice"}
+        calls = []
+        mcp = FastMCP("authz-pipelines-test")
+
+        @mcp.tool()
+        def stop_pipeline_run(
+            run_id: str, namespace: str | None = None, confirmed: bool = False
+        ) -> dict:
+            calls.append((run_id, namespace))
+            return {"stopped": run_id}
+
+        mcp.add_middleware(middleware)
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "stop_pipeline_run", {"run_id": "r1", "namespace": namespace}, raise_on_error=False
+            )
+        assert result.is_error is not runs
+        assert calls == ([("r1", namespace)] if runs else [])
