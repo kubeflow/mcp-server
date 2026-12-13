@@ -18,9 +18,13 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from fastmcp import Client, FastMCP
+from fastmcp.server.auth import AccessToken
+from mcp.server.auth.middleware.auth_context import auth_context_var
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 
 from kubeflow_mcp.core.middleware import (
     AuditIdentityMiddleware,
@@ -155,6 +159,121 @@ class TestAuditIdentityMiddleware:
 
         assert captured["user"] == "real-agent@example.com"
         assert captured["request"] is not None
+
+    async def test_live_client_auth_token_overrides_spoofed_meta(self) -> None:
+        """Integration test: real get_access_token() reads sub and ignores spoofed _meta."""
+        mcp = FastMCP("test-auth-identity-server")
+        mcp.add_middleware(AuditIdentityMiddleware())
+
+        captured: dict[str, str | None] = {}
+
+        @mcp.tool
+        def identity_tool() -> str:
+            captured["user"] = get_user_id()
+            return "ok"
+
+        auth_token = AccessToken(
+            token="jwt-token",
+            client_id="client-1",
+            scopes=[],
+            subject="bob@example.com",
+            claims={"sub": "bob@example.com"},
+        )
+        reset_tok = auth_context_var.set(AuthenticatedUser(auth_token))
+        try:
+            async with Client(mcp) as client:
+                await client.call_tool("identity_tool", {}, meta={"user_id": "alice@example.com"})
+        finally:
+            auth_context_var.reset(reset_tok)
+
+        assert captured["user"] == "bob@example.com"
+
+    async def test_access_token_subject_overrides_meta_user_id(self) -> None:
+        """Verified JWT token sub takes precedence over client-supplied _meta.user_id."""
+        context = _make_context(user_id="alice@example.com")
+        token = AccessToken(
+            token="jwt-token",
+            client_id="client-1",
+            scopes=[],
+            subject="bob@example.com",
+            claims={"sub": "bob@example.com"},
+        )
+        mw = AuditIdentityMiddleware()
+
+        captured: dict[str, str | None] = {}
+
+        async def call_next(_ctx):
+            captured["user"] = get_user_id()
+            return "ok"
+
+        with patch("kubeflow_mcp.core.middleware.get_access_token", return_value=token):
+            await mw(context, call_next)
+
+        assert captured["user"] == "bob@example.com"
+
+    async def test_access_token_claims_sub_fallback(self) -> None:
+        """Falls back to claims['sub'] when AccessToken.subject is unset."""
+        context = _make_context(user_id="alice@example.com")
+        token = AccessToken(
+            token="jwt-token",
+            client_id="client-1",
+            scopes=[],
+            subject=None,
+            claims={"sub": "carol@example.com"},
+        )
+        mw = AuditIdentityMiddleware()
+
+        captured: dict[str, str | None] = {}
+
+        async def call_next(_ctx):
+            captured["user"] = get_user_id()
+            return "ok"
+
+        with patch("kubeflow_mcp.core.middleware.get_access_token", return_value=token):
+            await mw(context, call_next)
+
+        assert captured["user"] == "carol@example.com"
+
+    async def test_access_token_without_sub_ignores_meta_user_id(self) -> None:
+        """When auth is active (e.g. API key) without sub, client _meta is not trusted."""
+        context = _make_context(user_id="alice@example.com")
+        token = AccessToken(
+            token="api-key-secret",
+            client_id="api-key",
+            scopes=[],
+            claims={"auth_method": "api_key"},
+        )
+        mw = AuditIdentityMiddleware()
+
+        captured: dict[str, str | None] = {}
+
+        async def call_next(_ctx):
+            captured["user"] = get_user_id()
+            return "ok"
+
+        with patch("kubeflow_mcp.core.middleware.get_access_token", return_value=token):
+            await mw(context, call_next)
+
+        assert captured["user"] is None
+
+    async def test_get_access_token_error_falls_back_to_meta(self) -> None:
+        """When get_access_token raises, middleware safely falls back to _meta."""
+        context = _make_context(user_id="fallback@example.com")
+        mw = AuditIdentityMiddleware()
+
+        captured: dict[str, str | None] = {}
+
+        async def call_next(_ctx):
+            captured["user"] = get_user_id()
+            return "ok"
+
+        with patch(
+            "kubeflow_mcp.core.middleware.get_access_token",
+            side_effect=RuntimeError("no context"),
+        ):
+            await mw(context, call_next)
+
+        assert captured["user"] == "fallback@example.com"
 
     async def test_cleanup_after_request(self) -> None:
         """ContextVars are reset after the middleware completes."""
