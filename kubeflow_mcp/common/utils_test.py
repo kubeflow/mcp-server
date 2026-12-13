@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -473,3 +475,23 @@ def test_optimizer_namespace_resolves_without_building_an_sdk_client():
     ):
         assert get_optimizer_effective_namespace(None) == "kube-default"
         assert get_optimizer_effective_namespace("explicit") == "explicit"
+
+
+def test_every_kubernetes_call_sets_a_request_timeout():
+    """The client has no Configuration-level timeout, so a call without one can hang."""
+    verbs = ("list_", "read_", "get_namespaced", "get_cluster", "create_", "delete_", "patch_")
+    resources = ("namespace", "cluster_", "custom_", "_node", "api_resources")
+    missing = []
+    for path in Path(__file__).parents[1].rglob("*.py"):
+        if path.name.endswith("_test.py") or path.name == "conftest.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            name = node.func.attr
+            if not (name.startswith(verbs) and any(part in name for part in resources)):
+                continue
+            # A **kwargs argument (arg is None) may carry the timeout.
+            if not any(kw.arg in ("_request_timeout", None) for kw in node.keywords):
+                missing.append(f"{path.name}:{node.lineno} {name}")
+    assert not missing, f"Kubernetes calls without _request_timeout: {missing}"

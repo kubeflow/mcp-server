@@ -168,6 +168,7 @@ def _collect_log_lines(
         pods = v1.list_namespaced_pod(
             namespace=eff_ns,
             label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name=name),
+            _request_timeout=K8S_TIMEOUT,
         )
         # Same container the SDK reads for the step: "node-1" -> "node".
         container = re.sub(r"-\d+$", "", step)
@@ -210,6 +211,7 @@ def _collect_log_lines(
                     container=container,
                     previous=True,
                     tail_lines=MAX_LOG_LINES,
+                    _request_timeout=K8S_TIMEOUT,
                 )
                 if raw:
                     log_lines.extend(raw.splitlines())

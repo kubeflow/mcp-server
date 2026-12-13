@@ -31,6 +31,8 @@ from kubeflow_mcp.common.types import (
     is_k8s_not_found,
 )
 from kubeflow_mcp.common.utils import (
+    K8S_TIMEOUT,
+    K8S_WRITE_TIMEOUT,
     get_core_v1_api,
     get_custom_objects_api,
     get_trainer_client,
@@ -408,6 +410,7 @@ def _get_runtime_image(name: str, runtime_obj: Any = None) -> str | None:
             version="v1alpha1",
             plural="clustertrainingruntimes",
             name=name,
+            _request_timeout=K8S_TIMEOUT,
         )
         for rj in rt.get("spec", {}).get("template", {}).get("spec", {}).get("replicatedJobs", []):
             containers = (
@@ -510,7 +513,9 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
     }
 
     try:
-        core.create_namespaced_pod(namespace=ns, body=pod_manifest)
+        core.create_namespaced_pod(
+            namespace=ns, body=pod_manifest, _request_timeout=K8S_WRITE_TIMEOUT
+        )
     except Exception as e:
         return {"packages_error": f"Failed to create pip-list pod: {e}"}
 
@@ -518,7 +523,9 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
         deadline = time.monotonic() + _PACKAGES_POD_TIMEOUT
         phase = None
         while time.monotonic() < deadline:
-            pod = core.read_namespaced_pod(name=pod_name, namespace=ns)
+            pod = core.read_namespaced_pod(
+                name=pod_name, namespace=ns, _request_timeout=K8S_TIMEOUT
+            )
             phase = pod.status.phase
             if phase in ("Succeeded", "Failed"):
                 break
@@ -531,7 +538,10 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
 
         # Read full log to avoid dropping header/first packages with tail_lines
         logs = core.read_namespaced_pod_log(
-            name=pod_name, namespace=ns, limit_bytes=_PACKAGES_LOG_LIMIT_BYTES
+            name=pod_name,
+            namespace=ns,
+            limit_bytes=_PACKAGES_LOG_LIMIT_BYTES,
+            _request_timeout=K8S_TIMEOUT,
         )
 
         if phase == "Failed":
@@ -552,7 +562,12 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
 
     finally:
         try:
-            core.delete_namespaced_pod(name=pod_name, namespace=ns, grace_period_seconds=0)
+            core.delete_namespaced_pod(
+                name=pod_name,
+                namespace=ns,
+                grace_period_seconds=0,
+                _request_timeout=K8S_WRITE_TIMEOUT,
+            )
         except Exception:
             logger.warning("Failed to delete pip-list pod %s/%s", ns, pod_name)
 

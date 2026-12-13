@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from kubeflow.trainer.backends.kubernetes.backend import KubernetesBackend
@@ -497,6 +497,7 @@ class TestGetTrainingLogs:
         mock_v1.list_namespaced_pod.assert_called_once_with(
             namespace="default",
             label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name="crash-job"),
+            _request_timeout=ANY,
         )
         mock_v1.read_namespaced_pod_log.assert_called_once_with(
             name="crash-job-node-0-0",
@@ -504,6 +505,7 @@ class TestGetTrainingLogs:
             container="node",
             previous=True,
             tail_lines=MAX_LOG_LINES,
+            _request_timeout=ANY,
         )
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)
@@ -529,6 +531,7 @@ class TestGetTrainingLogs:
             container="node",
             previous=True,
             tail_lines=MAX_LOG_LINES,
+            _request_timeout=ANY,
         )
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)
@@ -553,6 +556,7 @@ class TestGetTrainingLogs:
             container="model-initializer",
             previous=True,
             tail_lines=MAX_LOG_LINES,
+            _request_timeout=ANY,
         )
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)
