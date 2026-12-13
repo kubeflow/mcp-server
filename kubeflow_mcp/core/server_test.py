@@ -22,6 +22,8 @@ See also: kubeflow_mcp/trainer/api/architecture_test.py for full metadata consis
 
 import contextlib
 import hashlib
+import json
+import logging
 from typing import Any
 from unittest import mock
 
@@ -621,3 +623,19 @@ class TestPerCallerRateLimit:
 
         server_mod.configure_resilience(per_caller_rate_limit=3.0)
         assert server_mod._caller_rate_limiter.capacity == 3.0
+
+    @pytest.mark.parametrize(("per_caller", "expected"), [(0.001, "caller"), (None, "global")])
+    def test_log_line_names_the_bucket_that_ran_out(
+        self, monkeypatch, caplog, per_caller, expected
+    ):
+        from kubeflow_mcp.core import server as server_mod
+        from kubeflow_mcp.core.logging import StructuredFormatter
+
+        server_mod.configure_resilience(
+            0.001, 1.0, per_caller_rate_limit=per_caller, per_caller_rate_capacity=1.0
+        )
+        with caplog.at_level(logging.WARNING, logger=server_mod.__name__):
+            self._call_as(monkeypatch, "alice")
+            self._call_as(monkeypatch, "alice")
+        record = next(r for r in caplog.records if r.getMessage() == "rate_limited")
+        assert json.loads(StructuredFormatter().format(record))["limit"] == expected

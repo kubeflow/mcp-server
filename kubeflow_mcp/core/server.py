@@ -121,7 +121,7 @@ def _rate_limit_hit() -> dict[str, str] | None:
     if _caller_rate_limiter is not None:
         caller = _verified_caller()
         if caller is not None and not _caller_rate_limiter.acquire(caller):
-            return {"limit": "caller", "user": caller}
+            return {"limit": "caller"}
     if _rate_limiter is not None and not _rate_limiter.acquire():
         return {"limit": "global"}
     return None
