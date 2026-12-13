@@ -195,7 +195,7 @@ def _read_controller_log(
     namespace: str,
     tail_lines: int,
     limit_bytes: int | None = None,
-) -> str:
+) -> tuple[str, bool]:
     """Read the end of the controller pod's log, bounded on the server side.
 
     ``tail_lines`` and ``limit_bytes`` are enforced by the Kubernetes API server
@@ -204,6 +204,9 @@ def _read_controller_log(
     at the bottom; shrinking ``tail_lines`` on hit ensures the latest lines are
     preserved, and ``_preload_content=False`` lets us decode leniently if the
     byte cap splits a multibyte UTF-8 character.
+
+    Returns ``(text, incomplete)``, where ``incomplete`` is ``True`` only when
+    even ``tail_lines=1`` still hit ``limit_bytes`` and its newest bytes were cut.
     """
     if limit_bytes is None:
         limit_bytes = _MAX_LOG_BYTES
@@ -232,8 +235,9 @@ def _read_controller_log(
                 elif hasattr(response, "close"):
                     response.close()
 
-        if lines == 1 or len(body) < limit_bytes:
-            return body.decode("utf-8", errors="replace")
+        byte_capped = len(body) >= limit_bytes
+        if lines == 1 or not byte_capped:
+            return body.decode("utf-8", errors="replace"), byte_capped
         lines = max(1, lines // 4)
 
 
@@ -301,17 +305,24 @@ def inspect_controller(
         pod_ns = pod.metadata.namespace
 
         if view == "logs":
-            raw_logs = _read_controller_log(core, pod_name, pod_ns, tail_lines)
+            raw_logs, incomplete = _read_controller_log(core, pod_name, pod_ns, tail_lines)
             logs = truncate_log_output(raw_logs)
-            return ToolResponse(
-                data={
-                    "pod": pod_name,
-                    "namespace": pod_ns,
-                    "logs": logs,
-                    "tail_lines": tail_lines,
-                    "phase": pod.status.phase,
-                }
-            ).model_dump()
+            if incomplete:
+                logs = f"{logs}\n... [incomplete: newest bytes omitted by byte limit]"
+            data: dict[str, Any] = {
+                "pod": pod_name,
+                "namespace": pod_ns,
+                "logs": logs,
+                "tail_lines": tail_lines,
+                "phase": pod.status.phase,
+            }
+            if incomplete:
+                data["incomplete"] = True
+                data["warning"] = (
+                    "Final log record exceeded the read byte limit; "
+                    "newest bytes were omitted by Kubernetes."
+                )
+            return ToolResponse(data=data).model_dump()
 
         events = core.list_namespaced_event(
             namespace=pod_ns,
