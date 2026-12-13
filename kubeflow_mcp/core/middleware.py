@@ -56,13 +56,18 @@ def _extract_user_id(fastmcp_ctx: Any) -> str | None:
     """Resolve user identity from the verified auth token, or _meta when unauthenticated.
 
     When an access token is present, client-supplied ``_meta.user_id`` is never
-    used so an authenticated caller cannot spoof another user's identity.
+    used so an authenticated caller cannot spoof another user's identity. If token
+    lookup raises, ``user_id`` stays ``None`` (fail-closed) rather than trusting
+    unverified metadata.
     """
-    token = None
     try:
         token = get_access_token()
-    except Exception:
-        pass
+    except (RuntimeError, LookupError, TypeError, AttributeError, ValueError):
+        logger.warning(
+            "Failed to look up FastMCP access token; leaving user_id unset",
+            exc_info=True,
+        )
+        return None
 
     if token is not None:
         sub = getattr(token, "subject", None)
@@ -84,7 +89,11 @@ def _extract_user_id(fastmcp_ctx: Any) -> str | None:
             return None
         user_id = meta.get("user_id") if isinstance(meta, dict) else getattr(meta, "user_id", None)
         return str(user_id) if user_id is not None else None
-    except Exception:
+    except (AttributeError, TypeError):
+        logger.warning(
+            "Failed to extract user_id from fastmcp_context metadata",
+            exc_info=True,
+        )
         return None
 
 
