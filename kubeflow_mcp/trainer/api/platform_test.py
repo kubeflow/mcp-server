@@ -906,7 +906,31 @@ def test_inspect_controller_logs_truncate_oversized_response(
 
     assert "truncated" in data["logs"]
     assert data["logs"].endswith("final-controller-error")
+    assert "incomplete" not in data
     assert len(data["logs"]) < len(huge_log)
+
+
+def test_inspect_controller_logs_mark_oversized_single_line_incomplete(
+    mock_k8s_apis, scan_default_namespaces, monkeypatch
+):
+    core = mock_k8s_apis["core_v1"]
+    pod = _controller_pod("kubeflow-system")
+    core.list_namespaced_pod.return_value = MagicMock(items=[pod])
+    huge_single_line = "prefix-" + ("x" * 2048) + "-FINAL-ERROR"
+
+    def fake_read(**kw):
+        # Simulate Kubernetes capping from the start of the 1-line tail window.
+        return _RawLogResponse(huge_single_line.encode("utf-8")[: kw["limit_bytes"]])
+
+    monkeypatch.setattr(platform_mod, "_MAX_LOG_BYTES", 512)
+    core.read_namespaced_pod_log.side_effect = fake_read
+
+    data = verify_tool_success(inspect_controller(view="logs", tail_lines=10))
+
+    assert data["incomplete"] is True
+    assert "byte limit" in data["warning"]
+    assert "incomplete" in data["logs"]
+    assert "FINAL-ERROR" not in data["logs"]
 
 
 @pytest.mark.parametrize(
