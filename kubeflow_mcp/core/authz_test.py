@@ -693,6 +693,7 @@ class TestPipelinesOptIn:
     def test_on_checks_what_the_pipelines_api_server_checks(self):
         middleware = _pipelines_middleware(pipelines=True)
         assert middleware._permissions["stop_pipeline_run"] == (
+            ToolPermission("get", "pipelines.kubeflow.org", "runs"),
             ToolPermission("terminate", "pipelines.kubeflow.org", "runs"),
         )
         assert {p.resource for p in middleware._permissions["get_pipeline_logs"]} == {
@@ -715,13 +716,38 @@ class TestPipelinesOptIn:
             reads = all(p.verb in {"get", "list"} for p in perms)
             assert reads == (tool in read_only), tool
 
+    @pytest.mark.parametrize(
+        ("arguments", "needed"),
+        [
+            ({"pipeline": "p"}, {("get", "pipelines"), ("list", "pipelines"), ("create", "runs")}),
+            (
+                {"pipeline": "p", "version": "v1", "experiment": "e"},
+                {("get", "pipelines"), ("get", "experiments"), ("create", "runs")},
+            ),
+        ],
+    )
+    def test_create_run_checks_the_lookups_the_call_makes(self, arguments, needed):
+        import kubeflow_mcp.pipelines as pipelines_client
+
+        checks = required_checks(
+            pipelines_client.PIPELINES_API_PERMISSIONS["create_pipeline_run"],
+            {**arguments, "namespace": "team-a"},
+            _default_namespace,
+        )
+        assert {(c.permission.verb, c.permission.resource) for c in checks} == needed
+        assert {c.namespace for c in checks} == {"team-a"}
+
     @pytest.mark.parametrize(("namespace", "runs"), [("team-a", True), ("team-b", False)])
     async def test_caller_is_held_to_their_pipelines_rolebinding(
         self, monkeypatch, namespace, runs
     ):
-        api = FakeAuthorizationApi({("alice", "terminate", "runs", "team-a")})
+        from kubeflow_mcp.core import authz
+
+        api = FakeAuthorizationApi(
+            {("alice", "get", "runs", "team-a"), ("alice", "terminate", "runs", "team-a")}
+        )
+        monkeypatch.setattr(authz, "_verified_claims", lambda: {"sub": "alice"})
         middleware = _pipelines_middleware(pipelines=True, api=api, monkeypatch=monkeypatch)
-        middleware._get_claims = lambda: {"sub": "alice"}
         calls = []
         mcp = FastMCP("authz-pipelines-test")
 

@@ -495,6 +495,7 @@ def build_authz_middleware(
         for tool, declared in table.items():
             if tool not in registered:
                 continue
+            # Added to, not replaced: get_pipeline_logs is in both Pipelines tables.
             permissions[tool] = permissions.get(tool, ()) + declared
             if client in resolvers:
                 tool_resolvers[tool] = resolvers[client]

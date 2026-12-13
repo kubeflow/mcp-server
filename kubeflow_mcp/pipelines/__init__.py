@@ -295,9 +295,9 @@ PIPELINE RUNS:
 }
 
 
-# Kubernetes permissions each tool's own requests need (#565). The other calls go
-# to the Pipelines API server, which authorizes them itself (in multi-user mode with
-# SubjectAccessReviews on pipelines.kubeflow.org), so they are not listed here.
+# Kubernetes permissions each tool's own requests need (#565). The other calls go to
+# the Pipelines API server with the server's own token; PIPELINES_API_PERMISSIONS
+# below checks them as the caller when ``authz.pipelines`` is on.
 CLIENT_TOOL_PERMISSIONS: dict[str, tuple[ToolPermission, ...]] = {
     "list_pipelines": (),
     "get_pipeline": (),
@@ -320,24 +320,39 @@ CLIENT_TOOL_PERMISSIONS: dict[str, tuple[ToolPermission, ...]] = {
 
 # What the Pipelines API server itself checks in multi-user mode (#691), with the same
 # group, resources and verbs, so ``authz.pipelines: true`` can ask the cluster about the
-# caller before the server's own token reaches KFP. Off by default: single-user KFP skips
-# these checks and clusters like that have no RBAC for pipelines.kubeflow.org.
+# caller before the server's own token reaches KFP. Every KFP call a tool makes is listed,
+# including the lookups writes do first. Off by default: single-user KFP skips these
+# checks and clusters like that have no RBAC for pipelines.kubeflow.org.
 _KFP = "pipelines.kubeflow.org"
+_GET_RUN = ToolPermission("get", _KFP, "runs")
+_GET_PIPELINE = ToolPermission("get", _KFP, "pipelines")
+_LIST_VERSIONS = ToolPermission("list", _KFP, "pipelines")  # list_pipeline_versions
+_GET_EXPERIMENT = ToolPermission("get", _KFP, "experiments")
 PIPELINES_API_PERMISSIONS: dict[str, tuple[ToolPermission, ...]] = {
     "list_pipelines": (ToolPermission("list", _KFP, "pipelines"),),
-    "get_pipeline": (ToolPermission("get", _KFP, "pipelines"),),
-    "create_pipeline": (ToolPermission("create", _KFP, "pipelines"),),
-    "delete_pipeline": (ToolPermission("delete", _KFP, "pipelines"),),
+    # include_versions defaults to true, so the version list is always checked.
+    "get_pipeline": (_GET_PIPELINE, _LIST_VERSIONS),
+    "create_pipeline": (_GET_PIPELINE, ToolPermission("create", _KFP, "pipelines")),
+    "delete_pipeline": (
+        _GET_PIPELINE,
+        ToolPermission("list", _KFP, "pipelines", unless="version"),
+        ToolPermission("delete", _KFP, "pipelines"),
+    ),
     "list_pipeline_runs": (ToolPermission("list", _KFP, "runs"),),
-    "get_pipeline_run": (ToolPermission("get", _KFP, "runs"),),
-    "get_pipeline_logs": (ToolPermission("get", _KFP, "runs"),),
-    "create_pipeline_run": (ToolPermission("create", _KFP, "runs"),),
-    "stop_pipeline_run": (ToolPermission("terminate", _KFP, "runs"),),
-    "retry_pipeline_run": (ToolPermission("retry", _KFP, "runs"),),
+    "get_pipeline_run": (_GET_RUN,),
+    "get_pipeline_logs": (_GET_RUN,),
+    "create_pipeline_run": (
+        _GET_PIPELINE,
+        ToolPermission("list", _KFP, "pipelines", unless="version"),
+        ToolPermission("get", _KFP, "experiments", when="experiment"),
+        ToolPermission("create", _KFP, "runs"),
+    ),
+    "stop_pipeline_run": (_GET_RUN, ToolPermission("terminate", _KFP, "runs")),
+    "retry_pipeline_run": (_GET_RUN, ToolPermission("retry", _KFP, "runs")),
     "list_experiments": (ToolPermission("list", _KFP, "experiments"),),
-    "get_experiment": (ToolPermission("get", _KFP, "experiments"),),
-    "create_experiment": (ToolPermission("create", _KFP, "experiments"),),
-    "delete_experiment": (ToolPermission("delete", _KFP, "experiments"),),
+    "get_experiment": (_GET_EXPERIMENT,),
+    "create_experiment": (_GET_EXPERIMENT, ToolPermission("create", _KFP, "experiments")),
+    "delete_experiment": (_GET_EXPERIMENT, ToolPermission("delete", _KFP, "experiments")),
 }
 
 __all__ = [

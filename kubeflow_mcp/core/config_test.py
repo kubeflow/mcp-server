@@ -219,15 +219,28 @@ def test_empty_authz_section_keeps_the_defaults(tmp_path):
 def test_authz_from_file_and_env_mode(tmp_path):
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
-        yaml.dump({"authz": {"mode": "none", "user_claim": "email", "cache_ttl": 0}})
+        yaml.dump(
+            {"authz": {"mode": "none", "user_claim": "email", "cache_ttl": 0, "pipelines": True}}
+        )
     )
     with patch.dict("os.environ", {"KUBEFLOW_MCP_AUTHZ": "sar"}):
         cfg = load_config(config_path=config_file)
     assert (cfg.authz.mode, cfg.authz.user_claim, cfg.authz.cache_ttl) == ("sar", "email", 0)
+    assert cfg.authz.pipelines is True
 
 
 @pytest.mark.parametrize(
-    "authz", [{"mode": "rbac"}, {"cache_ttl": -1}, {"unknown_key": 1}, [], False, 0, ""]
+    "authz",
+    [
+        {"mode": "rbac"},
+        {"cache_ttl": -1},
+        {"pipelines": "maybe"},
+        {"unknown_key": 1},
+        [],
+        False,
+        0,
+        "",
+    ],
 )
 def test_invalid_authz_config_is_rejected(tmp_path, authz):
     config_file = tmp_path / "config.yaml"
