@@ -234,14 +234,13 @@ def build_auth_provider(
             audience=auth_config.audience,
         )
 
-    effective_issuer = auth_config.oidc_issuer or auth_config.issuer
-    if effective_issuer:
-        metadata = discover_oidc_configuration(effective_issuer, client=http_client)
+    if auth_config.oidc_issuer:
+        metadata = discover_oidc_configuration(auth_config.oidc_issuer, client=http_client)
         discovered_jwks_uri = metadata["jwks_uri"]
         discovered_issuer = metadata.get("issuer")
         if not isinstance(discovered_issuer, str) or not discovered_issuer:
             raise ValueError(
-                f"OIDC discovery metadata for '{effective_issuer}' lacks a valid 'issuer'"
+                f"OIDC discovery metadata for '{auth_config.oidc_issuer}' lacks a valid 'issuer'"
             )
 
         if auth_config.issuer and auth_config.issuer.rstrip("/") != discovered_issuer.rstrip("/"):
@@ -260,7 +259,7 @@ def build_auth_provider(
 
         logger.info(
             "HTTP auth: Native OIDC discovery succeeded for issuer '%s' (jwks_uri=%s)",
-            effective_issuer,
+            auth_config.oidc_issuer,
             discovered_jwks_uri,
         )
         return StrictJWTVerifier(

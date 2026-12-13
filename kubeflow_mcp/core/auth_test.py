@@ -168,23 +168,16 @@ class TestBuildAuthProvider:
         assert provider.issuer == "https://accounts.google.com"
         assert provider.audience == "my-app"
 
-    def test_issuer_fallback_auto_discovery(self) -> None:
-        metadata = {
-            "issuer": "https://keycloak.example.com/realms/kf",
-            "jwks_uri": "https://keycloak.example.com/realms/kf/protocol/openid-connect/certs",
-        }
-        with patch(
-            "kubeflow_mcp.core.auth.discover_oidc_configuration", return_value=metadata
-        ) as mock_disc:
-            config = AuthConfig(issuer="https://keycloak.example.com/realms/kf", audience="my-app")
+    def test_issuer_alone_with_auth_token_skips_oidc_discovery(self) -> None:
+        with patch("kubeflow_mcp.core.auth.discover_oidc_configuration") as mock_disc:
+            config = AuthConfig(
+                auth_token="secret",
+                issuer="https://keycloak.example.com/realms/kf",
+            )
             provider = build_auth_provider(config)
 
-        mock_disc.assert_called_once_with("https://keycloak.example.com/realms/kf", client=None)
-        assert isinstance(provider, JWTVerifier)
-        assert (
-            provider.jwks_uri
-            == "https://keycloak.example.com/realms/kf/protocol/openid-connect/certs"
-        )
+        mock_disc.assert_not_called()
+        assert isinstance(provider, APIKeyVerifier)
 
     def test_jwks_uri_skips_oidc_discovery(self) -> None:
         with patch("kubeflow_mcp.core.auth.discover_oidc_configuration") as mock_disc:
