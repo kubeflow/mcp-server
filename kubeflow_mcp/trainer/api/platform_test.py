@@ -37,7 +37,9 @@ from tests.common import (
 from kubeflow_mcp.common import utils as mcp_utils
 from kubeflow_mcp.conftest import create_mock_trainjob, verify_tool_error, verify_tool_success
 from kubeflow_mcp.core.policy import get_allowed_tools
+from kubeflow_mcp.trainer.api import platform as platform_mod
 from kubeflow_mcp.trainer.api.platform import (
+    _MAX_LOG_BYTES,
     create_runtime,
     delete_runtime,
     inspect_controller,
@@ -795,11 +797,29 @@ def test_inspect_crd_invalid_name_returns_kubernetes_error(mock_k8s_apis):
     assert "Bad Request" in error["error"]
 
 
+class _RawLogResponse:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.released = False
+
+    def release_conn(self) -> None:
+        self.released = True
+
+
+@pytest.mark.parametrize("bad_tail_lines", [True, False, 0, -5, "25", 1.5])
+def test_inspect_controller_rejects_invalid_tail_lines(bad_tail_lines, mock_k8s_apis):
+    result = inspect_controller(view="logs", tail_lines=bad_tail_lines)
+
+    verify_tool_error(result, error_code=VALIDATION_ERROR)
+    mock_k8s_apis["core_v1"].list_namespaced_pod.assert_not_called()
+    mock_k8s_apis["core_v1"].read_namespaced_pod_log.assert_not_called()
+
+
 def test_inspect_controller_logs_response(mock_k8s_apis, scan_default_namespaces):
     core = mock_k8s_apis["core_v1"]
     pod = _controller_pod("kubeflow-system")
     core.list_namespaced_pod.return_value = MagicMock(items=[pod])
-    core.read_namespaced_pod_log.return_value = "controller started\nready"
+    core.read_namespaced_pod_log.return_value = _RawLogResponse(b"controller started\nready")
 
     result = inspect_controller(view="logs", tail_lines=25)
 
@@ -814,8 +834,79 @@ def test_inspect_controller_logs_response(mock_k8s_apis, scan_default_namespaces
         name="trainer-controller-manager-0",
         namespace="kubeflow-system",
         tail_lines=25,
+        limit_bytes=_MAX_LOG_BYTES,
         _request_timeout=mcp_utils.K8S_TIMEOUT,
+        _preload_content=False,
     )
+
+
+def test_inspect_controller_logs_keep_newest_lines_when_byte_cap_applies(
+    mock_k8s_apis, scan_default_namespaces, monkeypatch
+):
+    core = mock_k8s_apis["core_v1"]
+    pod = _controller_pod("kubeflow-system")
+    core.list_namespaced_pod.return_value = MagicMock(items=[pod])
+    lines = [f"reconcile {i} " + "x" * 200 for i in range(200)] + ["ERROR: webhook unreachable"]
+    tails: list[int] = []
+
+    def fake_read(**kw):
+        tails.append(kw["tail_lines"])
+        payload = "\n".join(lines[-kw["tail_lines"] :]).encode("utf-8")[: kw["limit_bytes"]]
+        return _RawLogResponse(payload)
+
+    monkeypatch.setattr(platform_mod, "_MAX_LOG_BYTES", 4096)
+    core.read_namespaced_pod_log.side_effect = fake_read
+
+    data = verify_tool_success(inspect_controller(view="logs", tail_lines=200))
+
+    assert data["logs"].endswith("ERROR: webhook unreachable")
+    assert data["tail_lines"] == 200
+    assert tails[0] == 200
+    assert len(tails) > 1
+    assert len("\n".join(lines[-tails[-1] :]).encode("utf-8")) < 4096
+
+
+def test_inspect_controller_logs_survive_multibyte_split_and_release_conn(
+    mock_k8s_apis, scan_default_namespaces, monkeypatch
+):
+    core = mock_k8s_apis["core_v1"]
+    pod = _controller_pod("kubeflow-system")
+    core.list_namespaced_pod.return_value = MagicMock(items=[pod])
+    lines = ["é" * 200 for _ in range(50)] + ["controller panic recovered"]
+    responses: list[_RawLogResponse] = []
+
+    def fake_read(**kw):
+        payload = "\n".join(lines[-kw["tail_lines"] :]).encode("utf-8")[: kw["limit_bytes"]]
+        resp = _RawLogResponse(payload)
+        responses.append(resp)
+        return resp
+
+    # Each 'é' is 2 bytes; an odd cap splits a multibyte sequence on the first read.
+    monkeypatch.setattr(platform_mod, "_MAX_LOG_BYTES", 299)
+    core.read_namespaced_pod_log.side_effect = fake_read
+
+    data = verify_tool_success(inspect_controller(view="logs", tail_lines=50))
+
+    with pytest.raises(UnicodeDecodeError):
+        responses[0].data.decode("utf-8")
+    assert data["logs"].endswith("controller panic recovered")
+    assert all(r.released for r in responses)
+
+
+def test_inspect_controller_logs_truncate_oversized_response(
+    mock_k8s_apis, scan_default_namespaces
+):
+    core = mock_k8s_apis["core_v1"]
+    pod = _controller_pod("kubeflow-system")
+    core.list_namespaced_pod.return_value = MagicMock(items=[pod])
+    huge_log = "a" * 25_000 + "\nfinal-controller-error"
+    core.read_namespaced_pod_log.return_value = _RawLogResponse(huge_log.encode("utf-8"))
+
+    data = verify_tool_success(inspect_controller(view="logs", tail_lines=10))
+
+    assert "truncated" in data["logs"]
+    assert data["logs"].endswith("final-controller-error")
+    assert len(data["logs"]) < len(huge_log)
 
 
 @pytest.mark.parametrize(
