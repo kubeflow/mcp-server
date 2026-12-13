@@ -722,7 +722,13 @@ class TestPipelinesOptIn:
             ({"pipeline": "p"}, {("get", "pipelines"), ("list", "pipelines"), ("create", "runs")}),
             (
                 {"pipeline": "p", "version": "v1", "experiment": "e"},
-                {("get", "pipelines"), ("get", "experiments"), ("create", "runs")},
+                {
+                    ("get", "pipelines"),
+                    ("list", "pipelines"),
+                    ("get", "experiments"),
+                    ("list", "experiments"),
+                    ("create", "runs"),
+                },
             ),
         ],
     )
