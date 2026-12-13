@@ -673,3 +673,52 @@ def test_clients_help_lists_pipelines_with_spacing():
     result = CliRunner().invoke(cli, ["serve", "--help"], terminal_width=200)
 
     assert "(trainer, spark, pipelines, optimizer, hub). Falls back" in result.output
+
+
+def test_serve_passes_config_path_to_load_config(tmp_path):
+    custom_cfg = tmp_path / "custom.yaml"
+    _, mock_create_server, modules_patch = _make_serve_mocks(
+        _make_default_config(persona="ml-engineer", clients=["trainer", "spark"])
+    )
+    mock_load_config = modules_patch["kubeflow_mcp.core.config"].load_config
+
+    with patch.dict(sys.modules, modules_patch):
+        result = CliRunner().invoke(cli, ["serve", "--config", str(custom_cfg)])
+
+    assert result.exit_code == 0
+    mock_load_config.assert_called_once_with(custom_cfg)
+    assert mock_create_server.call_args.kwargs["persona"] == "ml-engineer"
+    assert mock_create_server.call_args.kwargs["clients"] == ["trainer", "spark"]
+
+
+def test_serve_uses_kubeflow_mcp_config_env_var(tmp_path, monkeypatch):
+    custom_cfg = tmp_path / "env-config.yaml"
+    custom_cfg.write_text("server:\n  persona: data-scientist\n  instruction_tier: compact\n")
+    monkeypatch.setenv("KUBEFLOW_MCP_CONFIG", str(custom_cfg))
+
+    _, mock_create_server, modules_patch = _make_serve_mocks()
+    del modules_patch["kubeflow_mcp.core.config"]
+
+    with (
+        patch.dict(sys.modules, modules_patch),
+        patch("kubeflow_mcp.core.config._find_config_file", return_value=None),
+    ):
+        result = CliRunner().invoke(cli, ["serve"])
+
+    assert result.exit_code == 0
+    assert mock_create_server.call_args.kwargs["persona"] == "data-scientist"
+    assert mock_create_server.call_args.kwargs["instruction_tier"] == "compact"
+
+
+def test_serve_reports_missing_explicit_config_cleanly(tmp_path):
+    missing_cfg = tmp_path / "missing.yaml"
+    _, mock_create_server, modules_patch = _make_serve_mocks()
+    del modules_patch["kubeflow_mcp.core.config"]
+
+    with patch.dict(sys.modules, modules_patch):
+        result = CliRunner().invoke(cli, ["serve", "--config", str(missing_cfg)])
+
+    assert result.exit_code == 1
+    assert "Configuration file not found" in result.output
+    assert "Traceback" not in result.output
+    mock_create_server.assert_not_called()
