@@ -130,6 +130,11 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 Read [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md) first — reference implementation:
 [`kubeflow_mcp/trainer/`](kubeflow_mcp/trainer/).
 
+## AI Agent Resources
+
+[`.agents/README.md`](.agents/README.md) documents the shared `review-changes` skill and its subagent
+prompts, which run a self-review of local changes before you open a pull request.
+
 ## Areas Open for Contribution
 
 - **OptimizerClient tools** - Hyperparameter optimization integration
@@ -143,4 +148,4 @@ This project follows the [Kubeflow Code of Conduct](https://github.com/kubeflow/
 
 ## Questions?
 
-Open an issue or reach out to maintainers on the CNCF Slack `#kubeflow-ml-experience` channel.
+Open an issue or reach out to maintainers on CNCF Slack in [#kubeflow-mcp-server](https://app.slack.com/client/T08PSQ7BQ/C0BSRBPNDHP).
