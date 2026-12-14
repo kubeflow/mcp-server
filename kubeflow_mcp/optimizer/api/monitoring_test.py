@@ -15,6 +15,8 @@
 """Unit tests for optimizer monitoring tools, against a fake Katib cluster."""
 
 import itertools
+import threading
+import time
 
 import pytest
 
@@ -192,7 +194,7 @@ def test_wait_polls_until_the_experiment_finishes(katib, clock, monkeypatch):
     assert clock == [5, 5]
 
 
-def test_wait_stops_polling_once_the_request_is_cancelled(katib, clock, tool_call, monkeypatch):
+def test_wait_stops_as_soon_as_the_request_is_cancelled(katib, tool_call, monkeypatch):
     reads: list[str] = []
     running = experiment_cr(status={"trialsRunning": 1})
 
@@ -200,16 +202,19 @@ def test_wait_stops_polling_once_the_request_is_cancelled(katib, clock, tool_cal
         reads.append("exp-1")
         return running
 
-    def sleep_until_cancelled(seconds: float) -> None:
-        clock.append(seconds)
-        tool_call.set()
-
     monkeypatch.setattr(katib.custom, "get_namespaced_custom_object", read)
-    monkeypatch.setattr(f"{_MON}.time.sleep", sleep_until_cancelled)
-    with pytest.raises(ToolCancelled):
-        monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=60, polling_interval=5)
+    cancel = threading.Timer(0.05, tool_call.set)
+    cancel.start()
+    start = time.perf_counter()
+    try:
+        with pytest.raises(ToolCancelled):
+            monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=60, polling_interval=5)
+    finally:
+        cancel.cancel()
+    # Cancelled during the first sleep: no second read, and no waiting out the
+    # 5 s polling interval.
     assert reads == ["exp-1"]
-    assert clock == [5]
+    assert time.perf_counter() - start < 2
 
 
 def test_cancelled_wait_does_not_report_the_phase_it_read(katib, clock, cancelled_tool_call):
@@ -224,7 +229,7 @@ async def test_wait_reports_progress_between_polls(katib, monkeypatch):
     complete = experiment_cr(conditions=_COMPLETE)
     states = itertools.chain([running, running], itertools.repeat(complete))
     monkeypatch.setattr(katib.custom, "get_namespaced_custom_object", lambda **_: next(states))
-    monkeypatch.setattr(f"{_MON}.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr(f"{_MON}.cancellable_sleep", lambda _seconds: None)
     sent: list[tuple[float | None, str | None]] = []
 
     async def send(progress: float, total: float | None, message: str | None) -> None:

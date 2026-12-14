@@ -21,7 +21,8 @@ every other tool call. The thread also cannot be interrupted: when the client ca
 the request, the wait keeps polling the Kubernetes API until its own timeout.
 
 :func:`offload` runs such a tool on a separate limiter and, when the MCP request is
-cancelled, sets a flag that the tool checks between polls (:func:`raise_if_cancelled`).
+cancelled, sets a flag that the tool checks between polls (:func:`raise_if_cancelled`,
+or :func:`cancellable_sleep` to also end the sleep between polls).
 While running, the tool can send MCP progress notifications (:func:`report_progress`).
 Tools stay plain sync functions: called directly, outside an MCP request, both helpers
 do nothing and the tool behaves exactly as before.
@@ -99,6 +100,18 @@ def raise_if_cancelled() -> None:
     """
     state = _call_state.get()
     if state is not None and state.cancelled.is_set():
+        raise ToolCancelled
+
+
+def cancellable_sleep(seconds: float) -> None:
+    """Sleep between polls, raising :class:`ToolCancelled` as soon as the request is cancelled.
+
+    Outside a dispatched call this is :func:`time.sleep`.
+    """
+    state = _call_state.get()
+    if state is None:
+        time.sleep(seconds)
+    elif state.cancelled.wait(seconds):
         raise ToolCancelled
 
 

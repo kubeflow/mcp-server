@@ -32,6 +32,7 @@ from kubeflow_mcp.core import long_running
 from kubeflow_mcp.core.long_running import (
     ToolCancelled,
     blocking_tool_names,
+    cancellable_sleep,
     get_blocking_limiter,
     offload,
     raise_if_cancelled,
@@ -64,6 +65,31 @@ def _never(_kwargs: dict[str, Any]) -> bool:
 def test_helpers_do_nothing_outside_a_dispatched_call():
     raise_if_cancelled()
     report_progress("idle", total=1)
+
+
+def test_cancellable_sleep_is_a_plain_sleep_outside_a_dispatched_call(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr(long_running.time, "sleep", slept.append)
+    cancellable_sleep(3)
+    assert slept == [3]
+
+
+def test_cancellable_sleep_sleeps_the_full_interval_when_not_cancelled(tool_call):
+    start = time.monotonic()
+    cancellable_sleep(0.05)
+    assert time.monotonic() - start >= 0.05
+
+
+def test_cancellable_sleep_ends_when_the_request_is_cancelled(tool_call):
+    cancel = threading.Timer(0.05, tool_call.set)
+    cancel.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(ToolCancelled):
+            cancellable_sleep(30)
+    finally:
+        cancel.cancel()
+    assert time.monotonic() - start < 5
 
 
 def test_blocking_tool_names_reads_the_blocking_tag():
@@ -161,8 +187,15 @@ async def test_blocking_calls_past_the_limit_wait_for_a_slot(monkeypatch):
         try:
             for _ in range(3):
                 tg.start_soon(offload(tool, is_blocking=_always))
+            # A call holds its slot before its thread enters the tool, so wait for both.
             with anyio.fail_after(5):
-                await _until(lambda: get_blocking_limiter().statistics().tasks_waiting == 1)
+                await _until(
+                    lambda: (
+                        running[0] == 2 and get_blocking_limiter().statistics().tasks_waiting == 1
+                    )
+                )
+            # The third call stays queued while the first two hold the slots.
+            await anyio.sleep(0.05)
             assert running[0] == 2
         finally:
             release.set()
