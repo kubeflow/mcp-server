@@ -30,6 +30,7 @@ typed classes cannot express (tpe, cmaes, sobol, ...).
 import json
 import math
 import re
+from collections.abc import Iterator
 from typing import Any
 
 from kubeflow.optimizer import Search
@@ -634,6 +635,37 @@ def create_hpo_experiment(
         return experiment_error(e, name).model_dump()
 
 
+def _dropped_fields(given: Any, parsed: Any, path: str) -> Iterator[str]:
+    """Yield the fields of ``given`` that are missing from ``parsed``, the result of parsing it."""
+    if isinstance(given, dict) and isinstance(parsed, dict):
+        for key, value in given.items():
+            if key in parsed:
+                yield from _dropped_fields(value, parsed[key], f"{path}.{key}")
+            elif value is not None:
+                yield f"{path}.{key}"
+    elif isinstance(given, list) and isinstance(parsed, list):
+        for i, (item, parsed_item) in enumerate(zip(given, parsed, strict=False)):
+            yield from _dropped_fields(item, parsed_item, f"{path}[{i}]")
+
+
+def _parse_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Return the Experiment the Katib models read from a raw manifest.
+
+    The models ignore a field they do not know, so a misspelled one would be lost.
+
+    Raises:
+        ValueError: The manifest does not match the schema or has unknown fields.
+    """
+    experiment = models.V1beta1Experiment.from_dict(manifest)
+    if experiment is None:
+        raise ValueError("parsed to nothing")
+    body = experiment.to_dict()
+    unknown = list(_dropped_fields(manifest["spec"], body["spec"], "spec.spec"))
+    if unknown:
+        raise ValueError(f"unknown fields {', '.join(unknown)}")
+    return body
+
+
 # Fields Katib needs in every Experiment spec, as paths under ``spec``.
 # ``from_dict`` accepts a manifest missing any of them, so they are checked
 # here, where the message can name the field.
@@ -779,17 +811,12 @@ def create_hpo_experiment_from_spec(
         return ns_err.model_dump()
 
     try:
-        experiment = models.V1beta1Experiment.from_dict(spec)
+        body = _parse_manifest(spec)
     except Exception as e:
         return ToolError(
             error=f"Invalid V1beta1Experiment spec: {e}",
             error_code=ErrorCode.VALIDATION_ERROR,
             hint="Compare against the Katib v1beta1 Experiment schema.",
-        ).model_dump()
-    if experiment is None:
-        return ToolError(
-            error="Invalid V1beta1Experiment spec: parsed to nothing",
-            error_code=ErrorCode.VALIDATION_ERROR,
         ).model_dump()
 
     try:
@@ -797,7 +824,6 @@ def create_hpo_experiment_from_spec(
     except Exception as e:
         return experiment_error(e, name).model_dump()
 
-    body = experiment.to_dict()
     metadata = body.setdefault("metadata", {})
     metadata["namespace"] = ns
     metadata.setdefault("labels", {})[mcp_utils.MCP_MANAGED_LABEL] = mcp_utils.MCP_MANAGED_VALUE
