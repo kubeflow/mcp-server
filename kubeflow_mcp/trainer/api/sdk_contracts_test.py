@@ -1142,8 +1142,9 @@ class TestMCPToolSignatures:
 
     def test_get_training_logs_fallback_to_previous_logs(self):
         """Verify get_training_logs queries previous=True pod logs when active container logs are empty."""
-        from unittest.mock import ANY, MagicMock, patch
+        from unittest.mock import MagicMock, patch
 
+        from kubeflow_mcp.common.utils import K8S_TIMEOUT
         from kubeflow_mcp.trainer.api.monitoring import get_training_logs
 
         mock_client = MagicMock()
@@ -1185,7 +1186,7 @@ class TestMCPToolSignatures:
         mock_v1.list_namespaced_pod.assert_called_once_with(
             namespace="test-ns",
             label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name="crashed-job"),
-            _request_timeout=ANY,
+            _request_timeout=K8S_TIMEOUT,
         )
         mock_v1.read_namespaced_pod_log.assert_called_once_with(
             name="crashed-node-0",
@@ -1193,13 +1194,14 @@ class TestMCPToolSignatures:
             container=trainer_constants.NODE,
             previous=True,
             tail_lines=1000,
-            _request_timeout=ANY,
+            _request_timeout=K8S_TIMEOUT,
         )
 
     def test_get_training_logs_fallback_scopes_to_requested_step(self):
         """Verify previous-log fallback does not mix logs from other TrainJob steps."""
-        from unittest.mock import ANY, MagicMock, call, patch
+        from unittest.mock import MagicMock, call, patch
 
+        from kubeflow_mcp.common.utils import K8S_TIMEOUT
         from kubeflow_mcp.trainer.api.monitoring import get_training_logs
 
         mock_client = MagicMock()
@@ -1248,7 +1250,7 @@ class TestMCPToolSignatures:
                     container=trainer_constants.NODE,
                     previous=True,
                     tail_lines=1000,
-                    _request_timeout=ANY,
+                    _request_timeout=K8S_TIMEOUT,
                 )
             ]
         )

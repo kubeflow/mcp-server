@@ -63,6 +63,12 @@ _TARGET_STATUS_ALIASES = {"Succeeded": "Complete"}
 _VALID_TARGET_STATUSES = frozenset({"Complete", "Failed", "Running", "Created"})
 
 
+_LOGS_UNVERIFIED_HINT = (
+    "No logs were retrieved and pod log availability could not be verified. "
+    "Check namespace permissions and get_training_events before inferring a cause."
+)
+
+
 def _is_pod_for_step(pod: Any, step: str) -> bool:
     """Return whether a JobSet pod corresponds to the requested TrainJob step.
 
@@ -216,6 +222,9 @@ def _collect_log_lines(
                 if raw:
                     log_lines.extend(raw.splitlines())
             except Exception as e:
+                # 400 is the normal answer for a container that never restarted.
+                if getattr(e, "status", None) != 400:
+                    availability_hint = _LOGS_UNVERIFIED_HINT
                 logger.debug(
                     "Failed to read previous pod logs for pod %s/%s: %s",
                     eff_ns,
@@ -223,17 +232,14 @@ def _collect_log_lines(
                     e,
                 )
     except Exception as e:
-        availability_hint = (
-            "No logs were retrieved and pod log availability could not be verified. "
-            "Check namespace permissions and get_training_events before inferring a cause."
-        )
+        availability_hint = _LOGS_UNVERIFIED_HINT
         logger.debug(
             "Previous-log fallback failed for job %s (namespace=%s): %s",
             name,
             namespace,
             e,
         )
-    return log_lines, True, False, availability_hint
+    return log_lines, True, False, None if log_lines else availability_hint
 
 
 def _cursor_response(

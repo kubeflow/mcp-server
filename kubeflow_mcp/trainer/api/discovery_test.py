@@ -28,6 +28,7 @@ from kubernetes.client.exceptions import ApiException
 from tests.common import RESOURCE_NOT_FOUND
 
 from kubeflow_mcp.common.constants import ErrorCode
+from kubeflow_mcp.common.utils import K8S_TIMEOUT, K8S_WRITE_TIMEOUT
 from kubeflow_mcp.conftest import (
     NOT_FOUND_NAME,
     VALID_JOB_NAME,
@@ -515,6 +516,8 @@ class TestGetRuntimeImage:
 
         image = _get_runtime_image("cluster-runtime")
         assert image == "docker.io/kubeflow/fallback:v1"
+        kwargs = mock_custom_api.get_cluster_custom_object.call_args.kwargs
+        assert kwargs["_request_timeout"] == K8S_TIMEOUT
 
 
 # ---------------------------------------------------------------------------
@@ -935,7 +938,7 @@ class TestFetchPackagesPodLog:
         "torch                                    2.5.1+cu121\n"
     )
 
-    def _fetch(self, logs, persona="data-scientist", read_only=False):
+    def _fetch(self, logs, persona="data-scientist", read_only=False, create_error=None):
         from kubeflow_mcp.trainer.api.discovery import _fetch_packages_via_pod
 
         pod = MagicMock()
@@ -943,6 +946,7 @@ class TestFetchPackagesPodLog:
         core = MagicMock()
         core.read_namespaced_pod.return_value = pod
         core.read_namespaced_pod_log.return_value = logs
+        core.create_namespaced_pod.side_effect = create_error
         self.core = core
         mod = "kubeflow_mcp.trainer.api.discovery"
         with (
@@ -990,6 +994,22 @@ class TestFetchPackagesPodLog:
             patch("kubeflow_mcp.core.policy._get_cached_policy", return_value={"policy": policy}),
         ):
             assert _can_create_pods() is expect_pod
+
+    def test_pod_calls_are_bounded(self):
+        self._fetch("Package Version\nnumpy 2.0.0\n")
+        for method, timeout in (
+            ("create_namespaced_pod", K8S_WRITE_TIMEOUT),
+            ("read_namespaced_pod", K8S_TIMEOUT),
+            ("read_namespaced_pod_log", K8S_TIMEOUT),
+            ("delete_namespaced_pod", K8S_WRITE_TIMEOUT),
+        ):
+            assert getattr(self.core, method).call_args.kwargs["_request_timeout"] == timeout
+
+    def test_timed_out_create_still_deletes_the_pod(self):
+        """The API server may have created the Pod before the response timed out."""
+        result = self._fetch("", create_error=TimeoutError("read timed out"))
+        assert "read timed out" in result["packages_error"]
+        self.core.delete_namespaced_pod.assert_called_once()
 
     def test_missing_pip_is_reported_instead_of_parsed(self):
         """The pod command's own fallback text is not a package list."""

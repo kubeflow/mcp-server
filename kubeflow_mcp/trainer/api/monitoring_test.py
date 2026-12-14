@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from kubeflow.trainer.backends.kubernetes.backend import KubernetesBackend
@@ -29,6 +29,7 @@ from urllib3.response import HTTPResponse
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.failures import FAILURE_PATTERNS, extract_failure_hint
+from kubeflow_mcp.common.utils import K8S_TIMEOUT
 from kubeflow_mcp.core.resilience import CircuitState, get_breaker
 from kubeflow_mcp.core.server import _audit_wrap
 from kubeflow_mcp.trainer.api import monitoring
@@ -325,7 +326,12 @@ class TestGetTrainingLogs:
         mock_v1_fn.return_value.list_namespaced_pod.return_value = SimpleNamespace(
             items=[_trainjob_pod("job", "node", index=0)] if pods_present else []
         )
-        mock_v1_fn.return_value.read_namespaced_pod_log.return_value = ""
+        # Cursor mode streams the response; tail mode gets a string.
+        mock_v1_fn.return_value.read_namespaced_pod_log.side_effect = lambda **kwargs: (
+            HTTPResponse(body=BytesIO(b""), preload_content=False)
+            if "_preload_content" in kwargs
+            else ""
+        )
         result = get_training_logs("job", since_line=since_line)
         assert result["success"] is True
         data = result["data"]
@@ -497,7 +503,7 @@ class TestGetTrainingLogs:
         mock_v1.list_namespaced_pod.assert_called_once_with(
             namespace="default",
             label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name="crash-job"),
-            _request_timeout=ANY,
+            _request_timeout=K8S_TIMEOUT,
         )
         mock_v1.read_namespaced_pod_log.assert_called_once_with(
             name="crash-job-node-0-0",
@@ -505,7 +511,7 @@ class TestGetTrainingLogs:
             container="node",
             previous=True,
             tail_lines=MAX_LOG_LINES,
-            _request_timeout=ANY,
+            _request_timeout=K8S_TIMEOUT,
         )
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)
@@ -531,8 +537,29 @@ class TestGetTrainingLogs:
             container="node",
             previous=True,
             tail_lines=MAX_LOG_LINES,
-            _request_timeout=ANY,
+            _request_timeout=K8S_TIMEOUT,
         )
+
+    @pytest.mark.parametrize(
+        ("error", "explained"),
+        [(TimeoutError("read timed out"), True), (ApiException(status=400), False)],
+    )
+    @patch(PATCH_CORE_V1)
+    @patch(PATCH_EFF_NS, return_value="default")
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_failed_previous_log_read_is_explained(
+        self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, error, explained
+    ):
+        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_v1 = MagicMock()
+        mock_v1.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[_trainjob_pod("crash-job", "node", index=0)]
+        )
+        mock_v1.read_namespaced_pod_log.side_effect = error
+        mock_v1_fn.return_value = mock_v1
+        data = get_training_logs("crash-job", step="node-0")["data"]
+        assert ("could not be verified" in str(data.get("next_steps"))) is explained
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)
     @patch(PATCH_CORE_V1)
@@ -556,7 +583,7 @@ class TestGetTrainingLogs:
             container="model-initializer",
             previous=True,
             tail_lines=MAX_LOG_LINES,
-            _request_timeout=ANY,
+            _request_timeout=K8S_TIMEOUT,
         )
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)

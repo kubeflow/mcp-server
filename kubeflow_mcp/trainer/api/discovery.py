@@ -513,13 +513,13 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
     }
 
     try:
-        core.create_namespaced_pod(
-            namespace=ns, body=pod_manifest, _request_timeout=K8S_WRITE_TIMEOUT
-        )
-    except Exception as e:
-        return {"packages_error": f"Failed to create pip-list pod: {e}"}
+        try:
+            core.create_namespaced_pod(
+                namespace=ns, body=pod_manifest, _request_timeout=K8S_WRITE_TIMEOUT
+            )
+        except Exception as e:
+            return {"packages_error": f"Failed to create pip-list pod: {e}"}
 
-    try:
         deadline = time.monotonic() + _PACKAGES_POD_TIMEOUT
         phase = None
         while time.monotonic() < deadline:
@@ -568,8 +568,10 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
                 grace_period_seconds=0,
                 _request_timeout=K8S_WRITE_TIMEOUT,
             )
-        except Exception:
-            logger.warning("Failed to delete pip-list pod %s/%s", ns, pod_name)
+        except Exception as e:
+            # Not found is expected when the create itself was refused.
+            if not is_k8s_not_found(e):
+                logger.warning("Failed to delete pip-list pod %s/%s", ns, pod_name)
 
 
 def _extract_runtime_metadata(rt: Any) -> dict[str, Any]:
