@@ -66,6 +66,8 @@ class _CallState:
     cancelled: threading.Event
     started: float
     send_progress: ProgressSender | None
+    # The event loop's cancellation exception. A worker thread cannot ask anyio for it.
+    cancelled_exc_class: type[BaseException]
     progress_failed: threading.Event = field(default_factory=threading.Event)
 
 
@@ -136,6 +138,10 @@ def report_progress(message: str, total: float | None = None) -> None:
     elapsed = time.monotonic() - state.started
     try:
         from_thread.run(state.send_progress, elapsed, total, message)
+    except state.cancelled_exc_class as exc:
+        # The send runs in the call's cancel scope, so a cancel that lands mid-send
+        # surfaces here. End the call as cancelled, as raise_if_cancelled does.
+        raise ToolCancelled from exc
     except Exception:
         state.progress_failed.set()
         logger.warning(
@@ -180,6 +186,7 @@ def offload(
             cancelled=threading.Event(),
             started=time.monotonic(),
             send_progress=_progress_sender(),
+            cancelled_exc_class=anyio.get_cancelled_exc_class(),
         )
         limiter = get_blocking_limiter() if is_blocking(kwargs) else None
         outcome: dict[str, Any] = {}

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import threading
 import time
@@ -47,7 +48,10 @@ def tool_call():
     from kubeflow_mcp.core import long_running
 
     state = long_running._CallState(
-        cancelled=threading.Event(), started=time.monotonic(), send_progress=None
+        cancelled=threading.Event(),
+        started=time.monotonic(),
+        send_progress=None,
+        cancelled_exc_class=asyncio.CancelledError,
     )
     token = long_running._call_state.set(state)
     yield state.cancelled

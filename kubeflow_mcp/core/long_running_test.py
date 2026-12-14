@@ -40,7 +40,7 @@ from kubeflow_mcp.core.long_running import (
 )
 from kubeflow_mcp.core.policy import get_effective_persona, set_effective_persona
 from kubeflow_mcp.core.resilience import CircuitState, get_breaker
-from kubeflow_mcp.core.server import create_server
+from kubeflow_mcp.core.server import _audit_wrap, create_server
 from kubeflow_mcp.optimizer import CLIENT_TOOL_ANNOTATIONS as OPTIMIZER_ANNOTATIONS
 from kubeflow_mcp.trainer import CLIENT_TOOL_ANNOTATIONS as TRAINER_ANNOTATIONS
 from kubeflow_mcp.trainer.api import monitoring
@@ -274,6 +274,37 @@ async def test_report_progress_sends_elapsed_time_and_message(monkeypatch):
     assert await offload(tool, is_blocking=_always)() == "done"
     assert [(total, message) for _, total, message in sent] == [(10, "Created"), (10, "Running")]
     assert 0 <= sent[0][0] < sent[1][0]
+
+
+async def test_a_cancel_during_a_progress_send_ends_the_call_as_cancelled(monkeypatch, caplog):
+    sending = threading.Event()
+    seen: list[type[BaseException]] = []
+
+    async def slow_send(progress: float, total: float | None, message: str | None) -> None:
+        sending.set()
+        await anyio.sleep(5)
+
+    monkeypatch.setattr(long_running, "_progress_sender", lambda: slow_send)
+    caplog.set_level(logging.INFO, logger="kubeflow_mcp.core.server")
+
+    def wait_for_job() -> None:
+        try:
+            report_progress("Running")
+        except BaseException as exc:
+            seen.append(type(exc))
+            raise
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(offload(_audit_wrap(wait_for_job), is_blocking=_always))
+            await _until(sending.is_set)
+            tg.cancel_scope.cancel()
+
+    # The event loop's CancelledError would skip the cancelled path in _audit_wrap,
+    # which releases the breaker slot and audits the call as cancelled.
+    assert seen == [ToolCancelled]
+    cancelled = [r for r in caplog.records if getattr(r, "cancelled", False)]
+    assert [r.tool for r in cancelled] == ["wait_for_job"]
 
 
 async def test_progress_errors_do_not_fail_the_tool(monkeypatch, caplog):
