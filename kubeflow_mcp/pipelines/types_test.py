@@ -64,7 +64,7 @@ def test_unfinished_run_has_no_finish_time():
     assert run_to_dict(make_run("RUNNING"))["finished_at"] is None
 
 
-def test_unset_times_from_the_api_are_none():
+def test_unset_times_from_the_api_are_none() -> None:
     """The KFP API sends the Unix epoch, not null, for a time that is not set yet."""
     from kubeflow_mcp.pipelines.conftest import make_experiment
     from kubeflow_mcp.pipelines.types import experiment_to_dict
