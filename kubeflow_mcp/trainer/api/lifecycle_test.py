@@ -530,7 +530,9 @@ class TestUpdateTrainingJob:
 @pytest.mark.parametrize("persona", ["data-scientist", "platform-admin"])
 @pytest.mark.parametrize("confirmed", [False, True])
 @pytest.mark.parametrize(("condition", "action"), [("Complete", "resume"), ("Failed", "suspend")])
-def test_update_refuses_a_finished_job(persona, confirmed, condition, action):
+def test_update_refuses_a_finished_job(
+    persona: str, confirmed: bool, condition: str, action: str
+) -> None:
     """Regression: a completed job was previewed and reported as resumed (or
     suspended) though Trainer neither pauses nor reruns a job that has finished."""
     with cluster(persona=persona) as (api, _client, _lookup):
@@ -544,17 +546,23 @@ def test_update_refuses_a_finished_job(persona, confirmed, condition, action):
     api.patch_namespaced_custom_object.assert_not_called()
 
 
-def test_update_preview_reports_a_missing_job_for_platform_admin():
+@pytest.mark.parametrize(
+    ("status", "error_code"),
+    [(404, RESOURCE_NOT_FOUND), (403, PERMISSION_DENIED), (500, SDK_ERROR)],
+)
+def test_update_preview_reports_a_failed_read_for_platform_admin(
+    status: int, error_code: str
+) -> None:
     """The preview used to succeed for a job that does not exist when the ownership
     lookup was skipped; only the confirmed call found out."""
     with cluster(persona="platform-admin") as (api, _client, _lookup):
-        api.get_namespaced_custom_object.side_effect = ApiException(status=404)
+        api.get_namespaced_custom_object.side_effect = ApiException(status=status)
         result = update_training_job("never-existed", "suspend", confirmed=False)
 
-    verify_tool_error(result, error_code=RESOURCE_NOT_FOUND)
+    verify_tool_error(result, error_code=error_code)
 
 
-def test_update_previews_a_running_job():
+def test_update_previews_a_running_job() -> None:
     with cluster(persona="platform-admin") as (api, _client, _lookup):
         api.get_namespaced_custom_object.return_value = {
             "status": {"conditions": [{"type": "Complete", "status": "False"}]}
@@ -562,6 +570,22 @@ def test_update_previews_a_running_job():
         result = update_training_job("live-job", "suspend", confirmed=False)
 
     assert result["status"] == "preview"
+
+
+def test_update_resumes_a_suspended_job_that_has_not_finished() -> None:
+    with cluster(persona="platform-admin") as (api, _client, _lookup):
+        api.get_namespaced_custom_object.return_value = {
+            "status": {
+                "conditions": [
+                    {"type": "Suspended", "status": "True"},
+                    {"type": "Complete", "status": "False"},
+                ]
+            }
+        }
+        result = update_training_job("paused-job", "resume", confirmed=True)
+
+    verify_tool_success(result)
+    api.patch_namespaced_custom_object.assert_called_once()
 
 
 @pytest.mark.parametrize("tool", [delete_training_job, update_training_job])

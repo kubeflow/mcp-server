@@ -83,14 +83,7 @@ def _finished_condition(name: str, namespace: str) -> str | None:
         name=name,
         _request_timeout=mcp_utils.K8S_TIMEOUT,
     )
-    for condition in (job.get("status") or {}).get("conditions") or []:
-        finished = condition.get("type") in (
-            trainer_constants.TRAINJOB_COMPLETE,
-            trainer_constants.TRAINJOB_FAILED,
-        )
-        if finished and condition.get("status") == "True":
-            return condition["type"]
-    return None
+    return mcp_utils.get_finished_condition(job)
 
 
 def delete_training_job(
@@ -185,7 +178,7 @@ def update_training_job(
         dict: Response containing ``job``, ``namespace``, ``action``, ``message``.
 
     Raises:
-        ToolError: If job not found or invalid action.
+        ToolError: If job not found, invalid action, or the job has already finished.
     """
     name_err = validate_k8s_name(name)
     if name_err:
