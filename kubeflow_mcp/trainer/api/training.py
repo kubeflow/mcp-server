@@ -496,12 +496,41 @@ def _validate_service_account_name(name: str | None) -> ToolError | None:
 
 
 def _validate_k8s_fields(value: Any, model: Any, path: str) -> None:
-    """Reject fields the SDK's Kubernetes deserializer would silently discard."""
+    """Reject fields the SDK's Kubernetes deserializer would silently discard, at any depth."""
     if not isinstance(value, dict):
         raise ValueError(f"{path} must be an object")
-    unknown = value.keys() - set(model.attribute_map.values())
+    types = {field: model.openapi_types[attr] for attr, field in model.attribute_map.items()}
+    unknown = value.keys() - types.keys()
     if unknown:
         raise ValueError(f"{path}: unknown Kubernetes fields {sorted(unknown)}; use camelCase")
+    for field, item in value.items():
+        # The type is a model name, "list[<model name>]", or a plain type such as "str".
+        nested = getattr(k8s_client, types[field].removeprefix("list[").removesuffix("]"), None)
+        if nested is None or item is None:
+            continue
+        if not types[field].startswith("list["):
+            _validate_k8s_fields(item, nested, f"{path}.{field}")
+            continue
+        if not isinstance(item, list):
+            raise ValueError(f"{path}.{field} must be a list")
+        for i, entry in enumerate(item):
+            _validate_k8s_fields(entry, nested, f"{path}.{field}[{i}]")
+
+
+def _validate_scheduling(
+    tolerations: Any, affinity: Any, image_pull_secrets: Any
+) -> ToolError | None:
+    """Validate pod scheduling fields equally for previews and confirmed submissions."""
+    pod = {
+        "tolerations": tolerations,
+        "affinity": affinity,
+        "imagePullSecrets": image_pull_secrets,
+    }
+    try:
+        _validate_k8s_fields(pod, k8s_client.V1PodSpec, "pod")
+    except ValueError as e:
+        return ToolError(error=str(e), error_code=ErrorCode.VALIDATION_ERROR)
+    return None
 
 
 def _validate_storage(volumes: Any, volume_mounts: Any) -> ToolError | None:
@@ -525,9 +554,8 @@ def _validate_storage(volumes: Any, volume_mounts: Any) -> ToolError | None:
                     "Each volume must define exactly one source, e.g. persistentVolumeClaim or emptyDir"
                 )
             source = next(iter(sources))
-            attr = next(k for k, v in k8s_client.V1Volume.attribute_map.items() if v == source)
-            model = getattr(k8s_client, k8s_client.V1Volume.openapi_types[attr])
-            _validate_k8s_fields(volume[source], model, f"volumes.{source}")
+            if volume[source] is None:
+                raise ValueError(f"volumes.{source} must be an object")
             if source == "persistentVolumeClaim":
                 error = validate_k8s_subdomain_name(
                     volume[source].get("claimName", ""), "claimName"
@@ -1228,6 +1256,7 @@ def fine_tune(
         input_err = (
             _validate_resources_per_node(resources_per_node)
             or _validate_service_account_name(service_account_name)
+            or _validate_scheduling(tolerations, affinity, image_pull_secrets)
             or _validate_storage(volumes, volume_mounts)
         )
         if input_err:
@@ -1504,6 +1533,7 @@ def run_custom_training(
         input_err = (
             _validate_resources_per_node(resources_per_node)
             or _validate_service_account_name(service_account_name)
+            or _validate_scheduling(tolerations, affinity, image_pull_secrets)
             or _validate_storage(volumes, volume_mounts)
         )
         if input_err:
@@ -1726,6 +1756,7 @@ def run_container_training(
         input_err = (
             _validate_resources_per_node(resources_per_node)
             or _validate_service_account_name(service_account_name)
+            or _validate_scheduling(tolerations, affinity, image_pull_secrets)
             or _validate_storage(volumes, volume_mounts)
         )
         if input_err:
