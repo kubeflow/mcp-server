@@ -807,7 +807,9 @@ class _RawLogResponse:
 
 
 @pytest.mark.parametrize("bad_tail_lines", [True, False, 0, -5, "25", 1.5])
-def test_inspect_controller_rejects_invalid_tail_lines(bad_tail_lines, mock_k8s_apis):
+def test_inspect_controller_rejects_invalid_tail_lines(
+    bad_tail_lines: Any, mock_k8s_apis: dict[str, MagicMock]
+) -> None:
     result = inspect_controller(view="logs", tail_lines=bad_tail_lines)
 
     verify_tool_error(result, error_code=VALIDATION_ERROR)
@@ -815,7 +817,9 @@ def test_inspect_controller_rejects_invalid_tail_lines(bad_tail_lines, mock_k8s_
     mock_k8s_apis["core_v1"].read_namespaced_pod_log.assert_not_called()
 
 
-def test_inspect_controller_logs_response(mock_k8s_apis, scan_default_namespaces):
+def test_inspect_controller_logs_response(
+    mock_k8s_apis: dict[str, MagicMock], scan_default_namespaces: None
+) -> None:
     core = mock_k8s_apis["core_v1"]
     pod = _controller_pod("kubeflow-system")
     core.list_namespaced_pod.return_value = MagicMock(items=[pod])
@@ -841,15 +845,17 @@ def test_inspect_controller_logs_response(mock_k8s_apis, scan_default_namespaces
 
 
 def test_inspect_controller_logs_keep_newest_lines_when_byte_cap_applies(
-    mock_k8s_apis, scan_default_namespaces, monkeypatch
-):
+    mock_k8s_apis: dict[str, MagicMock],
+    scan_default_namespaces: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     core = mock_k8s_apis["core_v1"]
     pod = _controller_pod("kubeflow-system")
     core.list_namespaced_pod.return_value = MagicMock(items=[pod])
     lines = [f"reconcile {i} " + "x" * 200 for i in range(200)] + ["ERROR: webhook unreachable"]
     tails: list[int] = []
 
-    def fake_read(**kw):
+    def fake_read(**kw: Any) -> _RawLogResponse:
         tails.append(kw["tail_lines"])
         payload = "\n".join(lines[-kw["tail_lines"] :]).encode("utf-8")[: kw["limit_bytes"]]
         return _RawLogResponse(payload)
@@ -867,15 +873,17 @@ def test_inspect_controller_logs_keep_newest_lines_when_byte_cap_applies(
 
 
 def test_inspect_controller_logs_survive_multibyte_split_and_release_conn(
-    mock_k8s_apis, scan_default_namespaces, monkeypatch
-):
+    mock_k8s_apis: dict[str, MagicMock],
+    scan_default_namespaces: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     core = mock_k8s_apis["core_v1"]
     pod = _controller_pod("kubeflow-system")
     core.list_namespaced_pod.return_value = MagicMock(items=[pod])
     lines = ["é" * 200 for _ in range(50)] + ["controller panic recovered"]
     responses: list[_RawLogResponse] = []
 
-    def fake_read(**kw):
+    def fake_read(**kw: Any) -> _RawLogResponse:
         payload = "\n".join(lines[-kw["tail_lines"] :]).encode("utf-8")[: kw["limit_bytes"]]
         resp = _RawLogResponse(payload)
         responses.append(resp)
@@ -894,8 +902,8 @@ def test_inspect_controller_logs_survive_multibyte_split_and_release_conn(
 
 
 def test_inspect_controller_logs_truncate_oversized_response(
-    mock_k8s_apis, scan_default_namespaces
-):
+    mock_k8s_apis: dict[str, MagicMock], scan_default_namespaces: None
+) -> None:
     core = mock_k8s_apis["core_v1"]
     pod = _controller_pod("kubeflow-system")
     core.list_namespaced_pod.return_value = MagicMock(items=[pod])
@@ -911,14 +919,16 @@ def test_inspect_controller_logs_truncate_oversized_response(
 
 
 def test_inspect_controller_logs_mark_oversized_single_line_incomplete(
-    mock_k8s_apis, scan_default_namespaces, monkeypatch
-):
+    mock_k8s_apis: dict[str, MagicMock],
+    scan_default_namespaces: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     core = mock_k8s_apis["core_v1"]
     pod = _controller_pod("kubeflow-system")
     core.list_namespaced_pod.return_value = MagicMock(items=[pod])
     huge_single_line = "prefix-" + ("x" * 2048) + "-FINAL-ERROR"
 
-    def fake_read(**kw):
+    def fake_read(**kw: Any) -> _RawLogResponse:
         # Simulate Kubernetes capping from the start of the 1-line tail window.
         return _RawLogResponse(huge_single_line.encode("utf-8")[: kw["limit_bytes"]])
 
