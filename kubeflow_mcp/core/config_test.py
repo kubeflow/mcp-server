@@ -162,7 +162,6 @@ def test_load_config_env_overrides_file(tmp_path):
         "localhost",
         123,
         True,
-        None,
         {"host": "localhost"},
         ["localhost", 123],
         ["localhost", None],
@@ -172,7 +171,6 @@ def test_load_config_env_overrides_file(tmp_path):
         "string",
         "integer",
         "boolean",
-        "null",
         "mapping",
         "mixed-list",
         "null-item",
@@ -192,6 +190,21 @@ def test_load_config_rejects_invalid_security_allowlists_in_file(
         match=rf"security\.{field} in configuration must be a list of strings",
     ):
         load_config(config_path=config_file)
+
+
+@pytest.mark.parametrize("field", ["allowed_hosts", "allowed_origins"])
+@pytest.mark.parametrize(("value", "expected"), [(None, []), (["", " localhost "], ["localhost"])])
+def test_load_config_normalizes_security_allowlist_in_file(
+    tmp_path, monkeypatch, field, value, expected
+):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump({"security": {field: value}}))
+    monkeypatch.delenv("KUBEFLOW_MCP_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("KUBEFLOW_MCP_ALLOWED_ORIGINS", raising=False)
+
+    cfg = load_config(config_path=config_file)
+
+    assert getattr(cfg.security, field) == expected
 
 
 @pytest.mark.parametrize("field", ["allowed_hosts", "allowed_origins"])

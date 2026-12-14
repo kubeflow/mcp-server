@@ -316,14 +316,16 @@ def load_config(config_path: Path | None = None) -> Config:
 
     security_file = file_config.get("security", {})
 
-    def _csv_env(name: str, file_default: list[str], key: str) -> list[str]:
+    def _csv_env(name: str, file_default: object, key: str) -> list[str]:
         raw = os.getenv(name)
         if raw is None:
+            if file_default is None:
+                return []
             if not isinstance(file_default, list) or not all(
                 isinstance(item, str) for item in file_default
             ):
                 raise ValueError(f"{key} in configuration must be a list of strings")
-            return list(file_default)
+            return [item.strip() for item in file_default if item.strip()]
         return [item.strip() for item in raw.split(",") if item.strip()]
 
     dns_protect_env = os.getenv("KUBEFLOW_MCP_DNS_REBINDING_PROTECTION")
