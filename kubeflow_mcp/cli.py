@@ -131,7 +131,7 @@ def serve(
     env var > config file > built-in default.
     """
     from kubeflow_mcp.core.auth import build_auth_provider
-    from kubeflow_mcp.core.config import load_config
+    from kubeflow_mcp.core.config import load_config, set_config_path
     from kubeflow_mcp.core.logging import setup_logging
     from kubeflow_mcp.core.policy import PolicyFileError, get_allowed_tools
     from kubeflow_mcp.core.resilience import configure_circuit_breaker
@@ -142,6 +142,7 @@ def serve(
         cfg = load_config(config_path) if config_path is not None else load_config()
     except (ValueError, FileNotFoundError) as e:
         raise click.ClickException(str(e)) from e
+    set_config_path(config_path)
 
     clients = clients or ",".join(cfg.server.clients)
     persona = persona or cfg.server.persona

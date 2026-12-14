@@ -222,10 +222,21 @@ def _load_yaml_config(path: Path) -> dict[str, Any]:
     return data
 
 
+_selected_config_path: Path | None = None
+
+
+def set_config_path(config_path: Path | None) -> None:
+    """Persist the CLI-selected config path for runtime load_config() callers."""
+    global _selected_config_path
+    _selected_config_path = Path(config_path).expanduser() if config_path is not None else None
+
+
 def _resolve_explicit_config_path(config_path: Path | None) -> Path | None:
-    """Resolve an explicit config path from argument or KUBEFLOW_MCP_CONFIG env var."""
+    """Resolve an explicit config path from argument, CLI selection, or KUBEFLOW_MCP_CONFIG."""
     if config_path is not None:
         return Path(config_path).expanduser()
+    if _selected_config_path is not None:
+        return _selected_config_path
     env_path = os.getenv("KUBEFLOW_MCP_CONFIG", "").strip()
     if env_path:
         return Path(env_path).expanduser()
