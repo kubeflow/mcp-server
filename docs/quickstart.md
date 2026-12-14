@@ -289,7 +289,8 @@ lifecycle permissions for write personas. The full `ClusterRole` YAML is in
 [ARCHITECTURE.md — RBAC Configuration](../ARCHITECTURE.md#rbac-configuration).
 
 For a quick connectivity check, the `health_check` tool probes `list_namespace` — if Kubernetes is
-unreachable it returns `"status": "degraded"`.
+unreachable it returns `"status": "degraded"`. Listing namespaces is optional: with namespace-scoped
+RBAC the probe gets a 403, which still counts as reachable.
 
 ### Namespace restrictions (policy file)
 

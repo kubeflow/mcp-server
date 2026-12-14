@@ -52,6 +52,7 @@ def health_check() -> dict[str, Any]:
         # A 403 is an answer from the API server with accepted credentials; listing
         # namespaces just needs a ClusterRole that namespace-scoped RBAC does not grant.
         if has_k8s_status(e, 403):
+            logger.debug("K8s health check: namespace list forbidden, API server reachable")
             k8s_ok = True
         else:
             logger.warning(f"K8s health check failed: {e}")
