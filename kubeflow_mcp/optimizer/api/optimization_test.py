@@ -252,7 +252,7 @@ def test_continuous_range_needs_numeric_bounds_in_order(distribution, bounds, me
 
 
 @pytest.mark.parametrize("minimum", [0, 0.0, -1])
-def test_loguniform_range_must_start_above_zero(minimum):
+def test_loguniform_range_must_start_above_zero(minimum: float) -> None:
     """Katib admits it, then its suggestion service fails on log(min) and retries forever."""
     with cluster() as api:
         result = _create(
