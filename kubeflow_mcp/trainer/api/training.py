@@ -282,22 +282,26 @@ def _uncalled_train_call(script: str, func_args: dict[str, Any] | None = None) -
 
 
 def _has_train_call(nodes: list[ast.stmt]) -> bool:
-    """Return True when module-level code calls ``train()`` directly.
+    """Return True when the script runs ``train`` itself, directly or through other code.
 
-    Note: This only detects direct calls to `train()`. It does not detect
-    aliased calls (e.g., `t = train; t()`) or attribute-based calls.
+    Follows the functions and classes that module-level code uses, such as ``main()``:
+    code that nothing uses never runs. Handing ``train`` on counts too, as in
+    ``fire.Fire(train)``, but a parameter or variable of the same name does not.
     """
-    for node in nodes:
-        # Only module-level execution can run before the generated wrapper returns.
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        for child in ast.walk(node):
-            if (
-                isinstance(child, ast.Call)
-                and isinstance(child.func, ast.Name)
-                and child.func.id == "train"
-            ):
-                return True
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    definitions = {node.name: node for node in nodes if isinstance(node, kinds)}
+    # A decorator such as ``@app.command()`` can run a function that nothing calls by name.
+    pending = [node for node in nodes if not isinstance(node, kinds) or node.decorator_list]
+    while pending:
+        node = pending.pop()
+        names = [child for child in ast.walk(node) if isinstance(child, ast.Name)]
+        used = {name.id for name in names if isinstance(name.ctx, ast.Load)}
+        if isinstance(node, kinds):
+            used -= {name.id for name in names if not isinstance(name.ctx, ast.Load)}
+            used -= {child.arg for child in ast.walk(node) if isinstance(child, ast.arg)}
+        if "train" in used:
+            return True
+        pending += [definitions.pop(name) for name in used & definitions.keys()]
     return False
 
 

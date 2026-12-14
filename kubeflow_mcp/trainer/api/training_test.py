@@ -976,9 +976,20 @@ def test_make_train_func_args_appear_as_params():
     [
         ("def train():\n    pass\ntrain()", True),
         ("def train():\n    pass", False),
+        ("def train(n):\n    pass\ndef main():\n    train(1)\nmain()", True),
+        (
+            "def train(n):\n    pass\nclass Job:\n    def run(self):\n        train(1)\nJob().run()",
+            True,
+        ),
+        ("def train():\n    pass\nfire.Fire(train)", True),
+        ("def train():\n    pass\n@app.command()\ndef main():\n    train()\napp()", True),
+        # main() never runs, and the other two use a "train" of their own.
+        ("def train():\n    pass\ndef main():\n    train()", False),
+        ("def train():\n    pass\ndef load(train=True):\n    return train\nload()", False),
+        ("def train():\n    pass\ndef load():\n    train = 1\n    return train\nload()", False),
     ],
 )
-def test_has_train_call(script, expected):
+def test_has_train_call(script: str, expected: bool) -> None:
     tree = ast.parse(script)
     assert _has_train_call(tree.body) is expected
 
