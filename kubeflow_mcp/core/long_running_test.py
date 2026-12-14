@@ -18,7 +18,7 @@ import inspect
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +27,7 @@ import anyio
 import pytest
 from anyio import to_thread
 from fastmcp import Client
+from fastmcp.client.client import CallToolResult
 
 from kubeflow_mcp.core import long_running
 from kubeflow_mcp.core.long_running import (
@@ -62,25 +63,29 @@ def _never(_kwargs: dict[str, Any]) -> bool:
 # ─── Helpers outside a dispatched call ─────────────────────────────────────
 
 
-def test_helpers_do_nothing_outside_a_dispatched_call():
+def test_helpers_do_nothing_outside_a_dispatched_call() -> None:
     raise_if_cancelled()
     report_progress("idle", total=1)
 
 
-def test_cancellable_sleep_is_a_plain_sleep_outside_a_dispatched_call(monkeypatch):
+def test_cancellable_sleep_is_a_plain_sleep_outside_a_dispatched_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     slept: list[float] = []
     monkeypatch.setattr(long_running.time, "sleep", slept.append)
     cancellable_sleep(3)
     assert slept == [3]
 
 
-def test_cancellable_sleep_sleeps_the_full_interval_when_not_cancelled(tool_call):
+def test_cancellable_sleep_sleeps_the_full_interval_when_not_cancelled(
+    tool_call: threading.Event,
+) -> None:
     start = time.monotonic()
     cancellable_sleep(0.05)
     assert time.monotonic() - start >= 0.05
 
 
-def test_cancellable_sleep_ends_when_the_request_is_cancelled(tool_call):
+def test_cancellable_sleep_ends_when_the_request_is_cancelled(tool_call: threading.Event) -> None:
     cancel = threading.Timer(0.05, tool_call.set)
     cancel.start()
     start = time.monotonic()
@@ -92,7 +97,7 @@ def test_cancellable_sleep_ends_when_the_request_is_cancelled(tool_call):
     assert time.monotonic() - start < 5
 
 
-def test_blocking_tool_names_reads_the_blocking_tag():
+def test_blocking_tool_names_reads_the_blocking_tag() -> None:
     annotations = {
         "wait": {"tags": ["monitoring", "blocking"]},
         "get": {"tags": ["monitoring"]},
@@ -101,12 +106,12 @@ def test_blocking_tool_names_reads_the_blocking_tag():
     assert blocking_tool_names(annotations) == {"wait"}
 
 
-def test_only_the_wait_tools_are_blocking():
+def test_only_the_wait_tools_are_blocking() -> None:
     annotations = {**TRAINER_ANNOTATIONS, **OPTIMIZER_ANNOTATIONS}
     assert blocking_tool_names(annotations) == {"wait_for_training", "wait_for_hpo_experiment"}
 
 
-def test_blocking_limiter_is_per_event_loop():
+def test_blocking_limiter_is_per_event_loop() -> None:
     first = anyio.run(_get_limiter)
     second = anyio.run(_get_limiter)
     assert first is not second
@@ -122,7 +127,7 @@ async def _get_limiter() -> anyio.CapacityLimiter:
 # ─── offload ───────────────────────────────────────────────────────────────
 
 
-async def test_offload_keeps_the_signature_and_returns_the_result():
+async def test_offload_keeps_the_signature_and_returns_the_result() -> None:
     def tool(name: str, limit: int = 5) -> dict[str, Any]:
         return {"name": name, "limit": limit}
 
@@ -133,7 +138,7 @@ async def test_offload_keeps_the_signature_and_returns_the_result():
     assert await wrapped(name="job-1") == {"name": "job-1", "limit": 5}
 
 
-async def test_offload_reraises_tool_errors():
+async def test_offload_reraises_tool_errors() -> None:
     def tool() -> None:
         raise ValueError("boom")
 
@@ -141,7 +146,7 @@ async def test_offload_reraises_tool_errors():
         await offload(tool, is_blocking=_always)()
 
 
-async def test_tool_sees_the_callers_context():
+async def test_tool_sees_the_callers_context() -> None:
     request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
     request_id.set("req-1")
 
@@ -152,7 +157,7 @@ async def test_tool_sees_the_callers_context():
 
 
 @pytest.mark.parametrize("blocking", [True, False])
-async def test_offload_runs_each_call_on_the_limiter_it_picks(blocking):
+async def test_offload_runs_each_call_on_the_limiter_it_picks(blocking: bool) -> None:
     entered = threading.Event()
     release = threading.Event()
 
@@ -172,7 +177,9 @@ async def test_offload_runs_each_call_on_the_limiter_it_picks(blocking):
             release.set()
 
 
-async def test_blocking_calls_past_the_limit_wait_for_a_slot(monkeypatch):
+async def test_blocking_calls_past_the_limit_wait_for_a_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(long_running, "MAX_CONCURRENT_BLOCKING_CALLS", 2)
     lock = threading.Lock()
     running = [0]
@@ -202,7 +209,9 @@ async def test_blocking_calls_past_the_limit_wait_for_a_slot(monkeypatch):
     assert running[0] == 3
 
 
-async def test_a_call_cancelled_while_waiting_for_a_slot_never_runs(monkeypatch):
+async def test_a_call_cancelled_while_waiting_for_a_slot_never_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(long_running, "MAX_CONCURRENT_BLOCKING_CALLS", 1)
     started: list[str] = []
     release = threading.Event()
@@ -228,7 +237,7 @@ async def test_a_call_cancelled_while_waiting_for_a_slot_never_runs(monkeypatch)
     assert started == ["running"]
 
 
-async def test_cancelling_the_call_stops_the_tool_and_frees_its_slot():
+async def test_cancelling_the_call_stops_the_tool_and_frees_its_slot() -> None:
     polls = [0]
     seen: list[str] = []
 
@@ -257,7 +266,9 @@ async def test_cancelling_the_call_stops_the_tool_and_frees_its_slot():
     assert polls[0] == polls_after_cancel
 
 
-async def test_report_progress_sends_elapsed_time_and_message(monkeypatch):
+async def test_report_progress_sends_elapsed_time_and_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sent: list[tuple[float, float | None, str | None]] = []
 
     async def send(progress: float, total: float | None, message: str | None) -> None:
@@ -276,7 +287,9 @@ async def test_report_progress_sends_elapsed_time_and_message(monkeypatch):
     assert 0 <= sent[0][0] < sent[1][0]
 
 
-async def test_a_cancel_during_a_progress_send_ends_the_call_as_cancelled(monkeypatch, caplog):
+async def test_a_cancel_during_a_progress_send_ends_the_call_as_cancelled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     sending = threading.Event()
     seen: list[type[BaseException]] = []
 
@@ -307,7 +320,9 @@ async def test_a_cancel_during_a_progress_send_ends_the_call_as_cancelled(monkey
     assert [r.tool for r in cancelled] == ["wait_for_job"]
 
 
-async def test_progress_errors_do_not_fail_the_tool(monkeypatch, caplog):
+async def test_progress_errors_do_not_fail_the_tool(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     attempts: list[str | None] = []
 
     async def broken(progress: float, total: float | None, message: str | None) -> None:
@@ -343,7 +358,7 @@ class _FakeTrainer:
 
     max_polls = 300
 
-    def __init__(self, *, polls_until_complete: int | None = None, hold: bool = False):
+    def __init__(self, *, polls_until_complete: int | None = None, hold: bool = False) -> None:
         self.polls_until_complete = polls_until_complete
         self.hold = hold
         self.release = threading.Event()
@@ -352,7 +367,15 @@ class _FakeTrainer:
         self.polls = 0
         self.cancelled = 0
 
-    def wait_for_job_status(self, *, name, status, timeout, polling_interval, callbacks):
+    def wait_for_job_status(
+        self,
+        *,
+        name: str,
+        status: set[str],
+        timeout: int,
+        polling_interval: int,
+        callbacks: list[Callable[[Any], None]],
+    ) -> SimpleNamespace:
         with self.lock:
             self.entered += 1
         if self.hold:
@@ -377,7 +400,7 @@ class _FakeTrainer:
 
 
 @pytest.fixture
-def trainer(monkeypatch):
+def trainer(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[_FakeTrainer], _FakeTrainer]]:
     def use(fake: _FakeTrainer) -> _FakeTrainer:
         monkeypatch.setattr(monitoring, "get_trainer_client_for_namespace", lambda _ns=None: fake)
         monkeypatch.setattr(monitoring, "check_namespace_allowed", lambda _ns: None)
@@ -388,7 +411,9 @@ def trainer(monkeypatch):
     set_effective_persona(previous)
 
 
-async def _call(client: Client, mode: str, tool: str, arguments: dict[str, Any], **kwargs):
+async def _call(
+    client: Client, mode: str, tool: str, arguments: dict[str, Any], **kwargs: Any
+) -> CallToolResult:
     if mode == "full":
         return await client.call_tool(tool, arguments, raise_on_error=False, **kwargs)
     return await client.call_tool(
@@ -400,7 +425,9 @@ async def _call(client: Client, mode: str, tool: str, arguments: dict[str, Any],
 
 
 @pytest.mark.parametrize("mode", ["full", "progressive"])
-async def test_waits_do_not_starve_other_tool_calls(trainer, mode):
+async def test_waits_do_not_starve_other_tool_calls(
+    trainer: Callable[[_FakeTrainer], _FakeTrainer], mode: str
+) -> None:
     # As many waits as anyio's default thread limiter, which every sync tool call
     # shares. Before waits had their own limiter, the next call could not start.
     waits = to_thread.current_default_thread_limiter().total_tokens
@@ -421,7 +448,9 @@ async def test_waits_do_not_starve_other_tool_calls(trainer, mode):
 
 
 @pytest.mark.parametrize("mode", ["full", "progressive"])
-async def test_cancelling_a_wait_stops_polling_and_spares_the_breaker(trainer, mode, caplog):
+async def test_cancelling_a_wait_stops_polling_and_spares_the_breaker(
+    trainer: Callable[[_FakeTrainer], _FakeTrainer], mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
     fake = trainer(_FakeTrainer())
     caplog.set_level(logging.INFO, logger="kubeflow_mcp.core.server")
 
@@ -445,7 +474,9 @@ async def test_cancelling_a_wait_stops_polling_and_spares_the_breaker(trainer, m
 
 
 @pytest.mark.parametrize("mode", ["full", "progressive"])
-async def test_wait_for_training_reports_progress(trainer, mode):
+async def test_wait_for_training_reports_progress(
+    trainer: Callable[[_FakeTrainer], _FakeTrainer], mode: str
+) -> None:
     trainer(_FakeTrainer(polls_until_complete=3))
     received: list[tuple[float, float | None, str | None]] = []
 
