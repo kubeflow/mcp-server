@@ -19,6 +19,8 @@ from __future__ import annotations
 import ast
 import inspect
 import threading
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -613,7 +615,9 @@ def test_training_tools_accept_dotted_service_account(tool, config):
 
 
 @pytest.mark.parametrize(("tool", "config"), _TRAINING_TOOLS)
-def test_job_name_must_start_with_a_letter(tool, config):
+def test_job_name_must_start_with_a_letter(
+    tool: Callable[..., dict[str, Any]], config: dict[str, Any]
+) -> None:
     """Trainer holds TrainJob names to RFC 1035, which is stricter than most names."""
     with patch(PATCH_NS_CHECK, return_value=None), patch(PATCH_GPU_CHECK, return_value=None):
         result = tool(**config, name="3d-render")
@@ -632,7 +636,9 @@ def test_job_name_must_start_with_a_letter(tool, config):
         (_TRAINING_TOOLS[0][0], {**_TRAINING_TOOLS[0][1], "num_nodes": 11}, 47),
     ],
 )
-def test_job_name_must_leave_room_for_its_pod_names(tool, config, limit):
+def test_job_name_must_leave_room_for_its_pod_names(
+    tool: Callable[..., dict[str, Any]], config: dict[str, Any], limit: int
+) -> None:
     """JobSet refuses a longer one, and the TrainJob then never starts."""
     with patch(PATCH_NS_CHECK, return_value=None), patch(PATCH_GPU_CHECK, return_value=None):
         longest = tool(**config, name="a" * limit)
