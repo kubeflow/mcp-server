@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -29,6 +30,7 @@ from kubeflow_mcp.core.config import (
     _find_config_file,
     get_config_path,
     load_config,
+    set_config_path,
 )
 
 
@@ -205,7 +207,7 @@ def test_find_config_file_prefers_project_local_config(tmp_path):
         assert _find_config_file() == local_config
 
 
-def test_load_config_from_env_var(tmp_path, monkeypatch):
+def test_load_config_from_env_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     custom_dir = tmp_path / "custom"
     custom_dir.mkdir()
     config_file = custom_dir / "prod.yaml"
@@ -227,7 +229,9 @@ def test_load_config_from_env_var(tmp_path, monkeypatch):
     assert cfg.trainer.default_runtime == "torch-distributed"
 
 
-def test_load_config_explicit_arg_overrides_env_var(tmp_path, monkeypatch):
+def test_load_config_explicit_arg_overrides_env_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     env_file = tmp_path / "env.yaml"
     env_file.write_text(yaml.dump({"server": {"persona": "data-scientist"}}))
     cli_file = tmp_path / "cli.yaml"
@@ -239,7 +243,9 @@ def test_load_config_explicit_arg_overrides_env_var(tmp_path, monkeypatch):
     assert cfg.server.persona == "platform-admin"
 
 
-def test_load_config_blank_env_var_falls_back_to_default_discovery(tmp_path, monkeypatch):
+def test_load_config_blank_env_var_falls_back_to_default_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     local_config = tmp_path / ".kubeflow-mcp.yaml"
     local_config.write_text(yaml.dump({"server": {"persona": "data-scientist"}}))
     monkeypatch.setenv("KUBEFLOW_MCP_CONFIG", "   ")
@@ -250,7 +256,9 @@ def test_load_config_blank_env_var_falls_back_to_default_discovery(tmp_path, mon
     assert cfg.server.persona == "data-scientist"
 
 
-def test_load_config_rejects_missing_env_config_file(tmp_path, monkeypatch):
+def test_load_config_rejects_missing_env_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     missing_file = tmp_path / "missing.yaml"
     monkeypatch.setenv("KUBEFLOW_MCP_CONFIG", str(missing_file))
 
@@ -258,7 +266,7 @@ def test_load_config_rejects_missing_env_config_file(tmp_path, monkeypatch):
         load_config()
 
 
-def test_get_config_path_honors_env_var(tmp_path, monkeypatch):
+def test_get_config_path_honors_env_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_file = tmp_path / "custom.yaml"
     config_file.write_text("server:\n  persona: readonly\n")
     monkeypatch.setenv("KUBEFLOW_MCP_CONFIG", str(config_file))
@@ -266,3 +274,22 @@ def test_get_config_path_honors_env_var(tmp_path, monkeypatch):
 
     monkeypatch.setenv("KUBEFLOW_MCP_CONFIG", str(tmp_path / "missing.yaml"))
     assert get_config_path() is None
+
+
+def test_set_config_path_persists_for_runtime_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / "env.yaml"
+    env_file.write_text(yaml.dump({"trainer": {"controller_namespace": "from-env"}}))
+    cli_file = tmp_path / "cli.yaml"
+    cli_file.write_text(yaml.dump({"trainer": {"controller_namespace": "from-cli"}}))
+    monkeypatch.setenv("KUBEFLOW_MCP_CONFIG", str(env_file))
+
+    set_config_path(cli_file)
+    try:
+        assert get_config_path() == cli_file
+        assert load_config().trainer.controller_namespace == "from-cli"
+    finally:
+        set_config_path(None)
+
+    assert load_config().trainer.controller_namespace == "from-env"

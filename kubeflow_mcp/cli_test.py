@@ -15,6 +15,7 @@
 
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -675,23 +676,50 @@ def test_clients_help_lists_pipelines_with_spacing():
     assert "(trainer, spark, pipelines, optimizer, hub). Falls back" in result.output
 
 
-def test_serve_passes_config_path_to_load_config(tmp_path):
+def test_serve_passes_config_path_to_load_config(tmp_path: Path) -> None:
     custom_cfg = tmp_path / "custom.yaml"
     _, mock_create_server, modules_patch = _make_serve_mocks(
         _make_default_config(persona="ml-engineer", clients=["trainer", "spark"])
     )
     mock_load_config = modules_patch["kubeflow_mcp.core.config"].load_config
+    mock_set_config_path = modules_patch["kubeflow_mcp.core.config"].set_config_path
 
     with patch.dict(sys.modules, modules_patch):
         result = CliRunner().invoke(cli, ["serve", "--config", str(custom_cfg)])
 
     assert result.exit_code == 0
     mock_load_config.assert_called_once_with(custom_cfg)
+    mock_set_config_path.assert_called_once_with(custom_cfg)
     assert mock_create_server.call_args.kwargs["persona"] == "ml-engineer"
     assert mock_create_server.call_args.kwargs["clients"] == ["trainer", "spark"]
 
 
-def test_serve_uses_kubeflow_mcp_config_env_var(tmp_path, monkeypatch):
+def test_serve_retains_selected_config_path_for_runtime_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kubeflow_mcp.core.config import load_config, set_config_path
+
+    custom_cfg = tmp_path / "runtime.yaml"
+    custom_cfg.write_text("trainer:\n  controller_namespace: custom-trainer-ns\n")
+    _, mock_create_server, modules_patch = _make_serve_mocks()
+    del modules_patch["kubeflow_mcp.core.config"]
+    monkeypatch.delenv("KUBEFLOW_MCP_CONFIG", raising=False)
+
+    try:
+        with (
+            patch.dict(sys.modules, modules_patch),
+            patch("kubeflow_mcp.core.config._find_config_file", return_value=None),
+        ):
+            result = CliRunner().invoke(cli, ["serve", "--config", str(custom_cfg)])
+            assert result.exit_code == 0
+            assert load_config().trainer.controller_namespace == "custom-trainer-ns"
+    finally:
+        set_config_path(None)
+
+
+def test_serve_uses_kubeflow_mcp_config_env_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     custom_cfg = tmp_path / "env-config.yaml"
     custom_cfg.write_text("server:\n  persona: data-scientist\n  instruction_tier: compact\n")
     monkeypatch.setenv("KUBEFLOW_MCP_CONFIG", str(custom_cfg))
@@ -710,7 +738,7 @@ def test_serve_uses_kubeflow_mcp_config_env_var(tmp_path, monkeypatch):
     assert mock_create_server.call_args.kwargs["instruction_tier"] == "compact"
 
 
-def test_serve_reports_missing_explicit_config_cleanly(tmp_path):
+def test_serve_reports_missing_explicit_config_cleanly(tmp_path: Path) -> None:
     missing_cfg = tmp_path / "missing.yaml"
     _, mock_create_server, modules_patch = _make_serve_mocks()
     del modules_patch["kubeflow_mcp.core.config"]
