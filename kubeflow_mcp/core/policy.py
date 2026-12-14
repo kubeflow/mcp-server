@@ -294,6 +294,36 @@ def _validate_risks(patterns: list[str], key: str, path: Path) -> None:
                 )
 
 
+def _validate_tool_names(
+    patterns: list[str], key: str, path: Path, *, allow_patterns: bool = True
+) -> None:
+    """Reject literal tool names that match no known tool.
+
+    A typo in ``deny`` would otherwise match nothing and fail open. Glob
+    patterns and ``category:`` / ``risk:`` references are expanded in
+    ``policy.allow`` / ``policy.deny``, but persona ``tools`` are taken
+    literally, so patterns there can never match a tool.
+    """
+    known_tools = {tool for tools in TOOL_PHASES.values() for tool in tools}
+    for pattern in patterns:
+        is_pattern = pattern.startswith(("category:", "risk:")) or any(
+            char in pattern for char in "*?["
+        )
+        if is_pattern and allow_patterns:
+            continue
+        if is_pattern:
+            raise PolicyFileError(
+                f"Invalid policy file {path}: tool patterns are not supported in "
+                f"'{key}': {pattern!r}. List tool names directly, or use "
+                f"tools: '*' for all tools"
+            )
+        if pattern not in known_tools:
+            raise PolicyFileError(
+                f"Invalid policy file {path}: unknown tool {pattern!r} in '{key}'. "
+                f"Valid tools: {', '.join(sorted(known_tools))}"
+            )
+
+
 def _validate_policy_section(policy: dict[str, Any], path: Path) -> None:
     """Check the ``policy:`` mapping in place."""
     for key in ("allow", "deny"):
@@ -304,6 +334,7 @@ def _validate_policy_section(policy: dict[str, Any], path: Path) -> None:
                 _check_string_list(policy[key], f"policy.{key}", path)
                 _validate_categories(policy[key], f"policy.{key}", path)
                 _validate_risks(policy[key], f"policy.{key}", path)
+                _validate_tool_names(policy[key], f"policy.{key}", path)
 
     # An empty ``namespaces:`` keeps meaning "no namespace restriction".
     if policy.get("namespaces") is not None:
@@ -328,6 +359,7 @@ def _validate_personas_section(personas: dict[str, Any], path: Path) -> None:
         tools = body.get("tools")
         if tools is not None and tools != "*":
             _check_string_list(tools, f"{key}.tools", path)
+            _validate_tool_names(tools, f"{key}.tools", path, allow_patterns=False)
 
 
 def _validate_policy_shape(data: Any, path: Path) -> dict[str, Any]:
