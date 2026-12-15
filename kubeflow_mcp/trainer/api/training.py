@@ -495,13 +495,41 @@ def _validate_service_account_name(name: str | None) -> ToolError | None:
     return validate_k8s_subdomain_name(name, "service_account_name")
 
 
+def _validate_k8s_value(value: Any, openapi_type: str, path: str) -> None:
+    """Validate a Kubernetes field value recursively against its OpenAPI type."""
+    if openapi_type.startswith("list[") and openapi_type.endswith("]"):
+        if not isinstance(value, list):
+            raise ValueError(f"{path} must be a list")
+        elem_type = openapi_type[5:-1]
+        for idx, item in enumerate(value):
+            _validate_k8s_value(item, elem_type, f"{path}[{idx}]")
+        return
+    if openapi_type.startswith("dict(") and openapi_type.endswith(")"):
+        if not isinstance(value, dict):
+            raise ValueError(f"{path} must be an object")
+        _, _, val_type = openapi_type[5:-1].partition(",")
+        val_type = val_type.strip()
+        for key, item in value.items():
+            _validate_k8s_value(item, val_type, f"{path}.{key}")
+        return
+    model = getattr(k8s_client, openapi_type, None)
+    if model is not None and hasattr(model, "attribute_map"):
+        _validate_k8s_fields(value, model, path)
+
+
 def _validate_k8s_fields(value: Any, model: Any, path: str) -> None:
     """Reject fields the SDK's Kubernetes deserializer would silently discard."""
     if not isinstance(value, dict):
         raise ValueError(f"{path} must be an object")
-    unknown = value.keys() - set(model.attribute_map.values())
+    attr_by_json = {json_key: attr for attr, json_key in model.attribute_map.items()}
+    unknown = value.keys() - attr_by_json.keys()
     if unknown:
         raise ValueError(f"{path}: unknown Kubernetes fields {sorted(unknown)}; use camelCase")
+    for json_key, field_value in value.items():
+        if field_value is None:
+            continue
+        openapi_type = model.openapi_types[attr_by_json[json_key]]
+        _validate_k8s_value(field_value, openapi_type, f"{path}.{json_key}")
 
 
 def _validate_storage(volumes: Any, volume_mounts: Any) -> ToolError | None:
@@ -525,9 +553,8 @@ def _validate_storage(volumes: Any, volume_mounts: Any) -> ToolError | None:
                     "Each volume must define exactly one source, e.g. persistentVolumeClaim or emptyDir"
                 )
             source = next(iter(sources))
-            attr = next(k for k, v in k8s_client.V1Volume.attribute_map.items() if v == source)
-            model = getattr(k8s_client, k8s_client.V1Volume.openapi_types[attr])
-            _validate_k8s_fields(volume[source], model, f"volumes.{source}")
+            if not isinstance(volume[source], dict):
+                raise ValueError(f"volumes.{source} must be an object")
             if source == "persistentVolumeClaim":
                 error = validate_k8s_subdomain_name(
                     volume[source].get("claimName", ""), "claimName"
@@ -542,6 +569,56 @@ def _validate_storage(volumes: Any, volume_mounts: Any) -> ToolError | None:
     except (ValueError, TypeError) as e:
         return ToolError(error=str(e), error_code=ErrorCode.VALIDATION_ERROR)
     return None
+
+
+def _validate_pod_scheduling(
+    affinity: Any,
+    tolerations: Any,
+    image_pull_secrets: Any,
+) -> ToolError | None:
+    """Validate affinity, tolerations, and image pull secrets for preview and submission."""
+    try:
+        if affinity is not None:
+            _validate_k8s_fields(affinity, k8s_client.V1Affinity, "affinity")
+        if tolerations is not None:
+            if not isinstance(tolerations, list):
+                raise ValueError("tolerations must be a list")
+            for idx, toleration in enumerate(tolerations):
+                _validate_k8s_fields(toleration, k8s_client.V1Toleration, f"tolerations[{idx}]")
+        if image_pull_secrets is not None:
+            if not isinstance(image_pull_secrets, list):
+                raise ValueError("image_pull_secrets must be a list")
+            for idx, secret in enumerate(image_pull_secrets):
+                path = f"image_pull_secrets[{idx}]"
+                _validate_k8s_fields(secret, k8s_client.V1LocalObjectReference, path)
+                secret_name = secret.get("name", "")
+                if not isinstance(secret_name, str):
+                    raise ValueError(f"{path}.name must be a string")
+                error = validate_k8s_subdomain_name(secret_name, f"{path}.name")
+                if error:
+                    return error
+    except (ValueError, TypeError) as e:
+        return ToolError(error=str(e), error_code=ErrorCode.VALIDATION_ERROR)
+    return None
+
+
+def _validate_pod_inputs(
+    *,
+    resources_per_node: dict[str, Any] | None,
+    service_account_name: str | None,
+    volumes: Any,
+    volume_mounts: Any,
+    affinity: Any,
+    tolerations: Any,
+    image_pull_secrets: Any,
+) -> ToolError | None:
+    """Validate pod-level resource, storage, and scheduling inputs before cluster calls."""
+    return (
+        _validate_resources_per_node(resources_per_node)
+        or _validate_service_account_name(service_account_name)
+        or _validate_storage(volumes, volume_mounts)
+        or _validate_pod_scheduling(affinity, tolerations, image_pull_secrets)
+    )
 
 
 def _validate_resources_per_node(resources: dict[str, Any] | None) -> ToolError | None:
@@ -1225,10 +1302,14 @@ def fine_tune(
     try:
         # Before _validate_fine_tune_params(): its GPU preflight queries the cluster, and
         # invalid input should never trigger an external call.
-        input_err = (
-            _validate_resources_per_node(resources_per_node)
-            or _validate_service_account_name(service_account_name)
-            or _validate_storage(volumes, volume_mounts)
+        input_err = _validate_pod_inputs(
+            resources_per_node=resources_per_node,
+            service_account_name=service_account_name,
+            volumes=volumes,
+            volume_mounts=volume_mounts,
+            affinity=affinity,
+            tolerations=tolerations,
+            image_pull_secrets=image_pull_secrets,
         )
         if input_err:
             return input_err.model_dump()
@@ -1501,10 +1582,14 @@ def run_custom_training(
                 error_code=ErrorCode.SDK_ERROR,
             ).model_dump()
 
-        input_err = (
-            _validate_resources_per_node(resources_per_node)
-            or _validate_service_account_name(service_account_name)
-            or _validate_storage(volumes, volume_mounts)
+        input_err = _validate_pod_inputs(
+            resources_per_node=resources_per_node,
+            service_account_name=service_account_name,
+            volumes=volumes,
+            volume_mounts=volume_mounts,
+            affinity=affinity,
+            tolerations=tolerations,
+            image_pull_secrets=image_pull_secrets,
         )
         if input_err:
             return input_err.model_dump()
@@ -1723,10 +1808,14 @@ def run_container_training(
                 error_code=ErrorCode.SDK_ERROR,
             ).model_dump()
 
-        input_err = (
-            _validate_resources_per_node(resources_per_node)
-            or _validate_service_account_name(service_account_name)
-            or _validate_storage(volumes, volume_mounts)
+        input_err = _validate_pod_inputs(
+            resources_per_node=resources_per_node,
+            service_account_name=service_account_name,
+            volumes=volumes,
+            volume_mounts=volume_mounts,
+            affinity=affinity,
+            tolerations=tolerations,
+            image_pull_secrets=image_pull_secrets,
         )
         if input_err:
             return input_err.model_dump()

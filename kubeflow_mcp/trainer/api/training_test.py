@@ -1490,12 +1490,221 @@ def test_storage_accepts_kubernetes_fields_and_runtime_mounts():
             [
                 {"name": "checkpoint", "persistentVolumeClaim": {"claimName": "saved.model"}},
                 {"name": "tmp", "emptyDir": {}},
+                {
+                    "name": "scratch",
+                    "ephemeral": {
+                        "volumeClaimTemplate": {
+                            "metadata": {"labels": {"app.kubernetes.io/name": "train"}},
+                            "spec": {
+                                "accessModes": ["ReadWriteOnce"],
+                                "storageClassName": "fast",
+                                "resources": {"requests": {"storage": "10Gi"}},
+                            },
+                        }
+                    },
+                },
+                {
+                    "name": "proj",
+                    "projected": {
+                        "sources": [
+                            {
+                                "configMap": {
+                                    "name": "cfg",
+                                    "items": [{"key": "k", "path": "p", "mode": 420}],
+                                }
+                            }
+                        ]
+                    },
+                },
             ],
             [{"name": "checkpoint", "mountPath": "/workspace"}],
         )
         is None
     )
     assert _validate_storage(None, [{"name": "runtime-volume", "mountPath": "/runtime"}]) is None
+
+
+@pytest.mark.parametrize(("tool", "config"), _TRAINING_TOOLS)
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize(
+    ("kwargs", "expected_field"),
+    [
+        (
+            {
+                "volumes": [
+                    {
+                        "name": "scratch",
+                        "ephemeral": {
+                            "volumeClaimTemplate": {"spec": {"storage_class_name": "fast"}}
+                        },
+                    }
+                ]
+            },
+            "storage_class_name",
+        ),
+        (
+            {
+                "volumes": [
+                    {
+                        "name": "proj",
+                        "projected": {
+                            "sources": [
+                                {
+                                    "configMap": {
+                                        "name": "cfg",
+                                        "items": [{"key": "k", "path": "p", "extra_field": 1}],
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+            "extra_field",
+        ),
+        ({"volumes": [{"name": "tmp", "emptyDir": None}]}, "volumes.emptyDir"),
+        (
+            {
+                "affinity": {
+                    "node_affinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": [
+                                {
+                                    "matchExpressions": [
+                                        {"key": "gpu", "operator": "In", "values": ["a100"]}
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                }
+            },
+            "node_affinity",
+        ),
+        (
+            {
+                "affinity": {
+                    "nodeAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": [
+                                {
+                                    "match_expressions": [
+                                        {"key": "gpu", "operator": "In", "values": ["a100"]}
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                }
+            },
+            "match_expressions",
+        ),
+        (
+            {
+                "affinity": {
+                    "podAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": [
+                            {
+                                "labelSelector": {"match_labels": {"app": "train"}},
+                                "topologyKey": "kubernetes.io/hostname",
+                            }
+                        ]
+                    }
+                }
+            },
+            "match_labels",
+        ),
+        (
+            {
+                "affinity": {
+                    "nodeAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": "not-a-list"
+                        }
+                    }
+                }
+            },
+            "nodeSelectorTerms",
+        ),
+        ({"affinity": ["nodeAffinity"]}, "affinity"),
+        (
+            {
+                "tolerations": [
+                    {
+                        "key": "nvidia.com/gpu",
+                        "operator": "Exists",
+                        "effect": "NoExecute",
+                        "toleration_seconds": 60,
+                    }
+                ]
+            },
+            "toleration_seconds",
+        ),
+        ({"tolerations": {"key": "gpu"}}, "tolerations"),
+        ({"tolerations": ["gpu"]}, "tolerations"),
+        ({"image_pull_secrets": [{"secretName": "regcred"}]}, "secretName"),
+        ({"image_pull_secrets": [{}]}, "image_pull_secrets"),
+        ({"image_pull_secrets": [{"name": ""}]}, "image_pull_secrets"),
+        ({"image_pull_secrets": [{"name": "Bad_Secret"}]}, "image_pull_secrets"),
+        ({"image_pull_secrets": {"name": "regcred"}}, "image_pull_secrets"),
+        ({"image_pull_secrets": ["regcred"]}, "image_pull_secrets"),
+    ],
+)
+def test_k8s_nested_and_scheduling_fields_rejected_before_preview_or_submission(
+    tool, config, confirmed, kwargs, expected_field
+):
+    with patch(PATCH_CLIENT) as sdk, patch(PATCH_GPU_CHECK) as gpu:
+        result = tool(**config, **kwargs, confirmed=confirmed)
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert expected_field in result["error"]
+    sdk.assert_not_called()
+    gpu.assert_not_called()
+
+
+def test_pod_scheduling_accepts_valid_kubernetes_fields():
+    from kubeflow_mcp.trainer.api.training import _validate_pod_scheduling
+
+    assert (
+        _validate_pod_scheduling(
+            affinity={
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [
+                            {
+                                "matchExpressions": [
+                                    {"key": "gpu", "operator": "In", "values": ["a100"]}
+                                ]
+                            }
+                        ]
+                    },
+                    "preferredDuringSchedulingIgnoredDuringExecution": None,
+                },
+                "podAntiAffinity": {
+                    "preferredDuringSchedulingIgnoredDuringExecution": [
+                        {
+                            "weight": 100,
+                            "podAffinityTerm": {
+                                "labelSelector": {
+                                    "matchLabels": {"app.kubernetes.io/name": "train"}
+                                },
+                                "topologyKey": "kubernetes.io/hostname",
+                            },
+                        }
+                    ]
+                },
+            },
+            tolerations=[
+                {
+                    "key": "nvidia.com/gpu",
+                    "operator": "Exists",
+                    "effect": "NoExecute",
+                    "tolerationSeconds": 60,
+                }
+            ],
+            image_pull_secrets=[{"name": "reg.cred-1"}],
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("confirmed", [False, True])
