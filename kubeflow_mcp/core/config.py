@@ -15,9 +15,10 @@
 """Configuration schema for kubeflow-mcp.
 
 Supports configuration from:
-1. Config file: ~/.kubeflow-mcp.yaml
-2. Environment variables (override config file)
-3. CLI arguments (override both)
+1. Explicit path via ``--config`` CLI flag or ``KUBEFLOW_MCP_CONFIG`` env var
+2. Default config file locations (``./.kubeflow-mcp.yaml``, ``~/.kubeflow-mcp.yaml``, etc.)
+3. Environment variables (override config file values)
+4. CLI arguments (override all)
 
 Example config file (~/.kubeflow-mcp.yaml):
 
@@ -222,12 +223,33 @@ def _load_yaml_config(path: Path) -> dict[str, Any]:
     return data
 
 
+_selected_config_path: Path | None = None
+
+
+def set_config_path(config_path: Path | None) -> None:
+    """Persist the CLI-selected config path for runtime load_config() callers."""
+    global _selected_config_path
+    _selected_config_path = Path(config_path).expanduser() if config_path is not None else None
+
+
+def _resolve_explicit_config_path(config_path: Path | None) -> Path | None:
+    """Resolve an explicit config path from argument, CLI selection, or KUBEFLOW_MCP_CONFIG."""
+    if config_path is not None:
+        return Path(config_path).expanduser()
+    if _selected_config_path is not None:
+        return _selected_config_path
+    env_path = os.getenv("KUBEFLOW_MCP_CONFIG", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return None
+
+
 def load_config(config_path: Path | None = None) -> Config:
     """Load configuration from file and environment variables.
 
     Priority (highest to lowest):
-    1. Environment variables
-    2. Specified config file
+    1. Environment variables (for individual settings)
+    2. Specified config file (``config_path`` arg, then ``KUBEFLOW_MCP_CONFIG`` env var)
     3. Default config file locations
     4. Default values
 
@@ -240,12 +262,13 @@ def load_config(config_path: Path | None = None) -> Config:
     file_config: dict[str, Any] = {}
 
     # Load from file
-    if config_path is not None:
-        if config_path.exists():
-            file_config = _load_yaml_config(config_path)
-            logger.debug(f"Loaded config from {config_path}")
+    resolved_path = _resolve_explicit_config_path(config_path)
+    if resolved_path is not None:
+        if resolved_path.exists():
+            file_config = _load_yaml_config(resolved_path)
+            logger.debug(f"Loaded config from {resolved_path}")
         else:
-            raise FileNotFoundError(f"Configuration file not found: {config_path}")
+            raise FileNotFoundError(f"Configuration file not found: {resolved_path}")
     else:
         default_path = _find_config_file()
         if default_path is not None:
@@ -378,4 +401,7 @@ def load_config(config_path: Path | None = None) -> Config:
 
 def get_config_path() -> Path | None:
     """Get the path to the active config file (if any)."""
+    explicit = _resolve_explicit_config_path(None)
+    if explicit is not None:
+        return explicit if explicit.exists() else None
     return _find_config_file()
