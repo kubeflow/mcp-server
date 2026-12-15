@@ -138,8 +138,8 @@ def _check_range(name: str, spec: dict[str, Any], distribution: str) -> None:
     otherwise be admitted and handed to the suggestion service as is.
 
     Raises:
-        ValueError: A bound is not a finite number (an integer for ``int``), or
-            ``min`` exceeds ``max``.
+        ValueError: A bound is not a finite number (an integer for ``int``),
+            ``min`` exceeds ``max``, or a ``loguniform`` ``min`` is not positive.
     """
     integer = distribution == "int"
     for bound in ("min", "max"):
@@ -156,6 +156,13 @@ def _check_range(name: str, spec: dict[str, Any], distribution: str) -> None:
     if spec["min"] > spec["max"]:
         raise ValueError(
             f"search_space['{name}'].min ({spec['min']}) must not exceed max ({spec['max']})"
+        )
+    # Katib admits such a range, but the service behind random and tpe then fails on
+    # log(min) and is retried forever, so the first trial never starts.
+    if distribution == "loguniform" and spec["min"] <= 0:
+        raise ValueError(
+            f"search_space['{name}'].min must be greater than 0 when type is 'loguniform', "
+            f"got {spec['min']}; use a small positive value such as 1e-6"
         )
 
 
