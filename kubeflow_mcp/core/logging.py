@@ -104,7 +104,15 @@ class StructuredFormatter(logging.Formatter):
         if ctx is not None:
             log_dict["context"] = _redact_dict(ctx)
 
-        extra_keys = {"audit", "tool", "parameters", "success", "duration_ms", "tracing_enabled"}
+        extra_keys = {
+            "audit",
+            "tool",
+            "parameters",
+            "success",
+            "duration_ms",
+            "tracing_enabled",
+            "user_id",
+        }
         for key in extra_keys:
             if hasattr(record, key):
                 value = getattr(record, key)
