@@ -210,6 +210,18 @@ def _get_script_dir() -> str:
     return _TRAINING_SCRIPT_DIR
 
 
+def _lines_starting_in_a_string(script: str) -> set[int]:
+    """Line numbers, counted from 1, that begin inside a multi-line string."""
+    # A set, because before Python 3.12 every part of an f-string spans the whole f-string:
+    # a long one would otherwise list all its lines once per part.
+    spans = {
+        (node.lineno, node.end_lineno or node.lineno)
+        for node in ast.walk(ast.parse(script))
+        if isinstance(node, (ast.Constant, ast.JoinedStr))
+    }
+    return {number for first, last in spans for number in range(first + 1, last + 1)}
+
+
 def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Callable:
     """Convert a script string into a function whose source is inspectable.
 
@@ -222,26 +234,27 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
     """
     func_name = "train"
     stripped_script = textwrap.dedent(script).strip()
-    lines = stripped_script.splitlines()
-
-    if not lines:
-        lines = ["pass"]
+    train_lines = _uncalled_train_call(stripped_script, func_args)
+    # Split where Python ends a line. str.splitlines() also splits on characters such as
+    # U+2028, which can be part of a string.
+    lines = re.sub(r"\r\n?", "\n", stripped_script or "pass").split("\n")
+    in_string = _lines_starting_in_a_string(stripped_script)
 
     if func_args:
         params = ", ".join(f"{k}=None" for k in func_args)
         wrapped = f"def {func_name}({params}):\n"
     else:
         wrapped = f"def {func_name}():\n"
-    for line in lines:
-        wrapped += f"    {line}\n"
+    for number, line in enumerate(lines, start=1):
+        # Indenting a line that begins inside a string would change the string.
+        wrapped += f"{line}\n" if number in in_string else f"    {line}\n"
 
-    train_lines = _uncalled_train_call(stripped_script, func_args)
     for tl in train_lines:
         wrapped += f"    {tl}\n"
 
     script_dir = _get_script_dir()
     script_path = os.path.join(script_dir, f"_mcp_train_{uuid.uuid4().hex[:8]}.py")
-    with open(script_path, "w") as f:
+    with open(script_path, "w", encoding="utf-8") as f:
         f.write(wrapped)
 
     code = compile(wrapped, script_path, "exec")
@@ -542,6 +555,22 @@ def _validate_storage(volumes: Any, volume_mounts: Any) -> ToolError | None:
     except (ValueError, TypeError) as e:
         return ToolError(error=str(e), error_code=ErrorCode.VALIDATION_ERROR)
     return None
+
+
+def _validate_script_lines(script: str) -> ToolError | None:
+    """Refuse a line that would end the script early on its way to the pod.
+
+    The SDK sends the script in a bash here-document, which ends at a line that is
+    exactly ``EOM``. Only a line inside a string can be one: _make_train_func indents
+    all others.
+    """
+    if not re.search(r"[\r\n]EOM[\r\n]", textwrap.dedent(script)):
+        return None
+    return ToolError(
+        error="The script has a line that is exactly 'EOM'. The Kubeflow SDK would end the "
+        "script there. Use another word on that line or indent it",
+        error_code=ErrorCode.VALIDATION_ERROR,
+    )
 
 
 def _validate_resources_per_node(resources: dict[str, Any] | None) -> ToolError | None:
@@ -1505,6 +1534,7 @@ def run_custom_training(
             _validate_resources_per_node(resources_per_node)
             or _validate_service_account_name(service_account_name)
             or _validate_storage(volumes, volume_mounts)
+            or _validate_script_lines(script)
         )
         if input_err:
             return input_err.model_dump()
