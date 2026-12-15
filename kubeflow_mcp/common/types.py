@@ -14,6 +14,7 @@
 
 """Shared types for kubeflow-mcp tools."""
 
+import json
 import logging
 import traceback
 from typing import Any, Literal
@@ -71,6 +72,35 @@ def is_k8s_forbidden(exc: BaseException) -> bool:
     denied requests open the shared per-tool breaker for everyone.
     """
     return has_k8s_status(exc, 401, 403)
+
+
+def k8s_conflict_reason(exc: Exception) -> str | None:
+    """Return ``"AlreadyExists"`` or ``"Conflict"`` for a Kubernetes 409, else None.
+
+    A 409 means either the name is taken (create) or the object's resourceVersion
+    changed since it was read (update or patch with a precondition). Like
+    :func:`has_k8s_status`, the cause and context chain is walked because the SDK
+    can wrap the ApiException.
+    """
+    try:
+        from kubernetes.client.exceptions import ApiException
+    except ImportError:
+        return None
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        err = pending.pop()
+        if id(err) in seen:
+            continue
+        seen.add(id(err))
+        if isinstance(err, ApiException) and err.status == 409:
+            try:
+                reason = json.loads(err.body or "{}").get("reason")
+            except (TypeError, ValueError, AttributeError):
+                reason = None
+            return "AlreadyExists" if reason == "AlreadyExists" else "Conflict"
+        pending.extend(e for e in (err.__cause__, err.__context__) if e is not None)
+    return None
 
 
 def exception_details(exc: Exception) -> dict[str, Any]:
