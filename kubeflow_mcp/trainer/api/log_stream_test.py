@@ -133,7 +133,9 @@ def test_cursor_uses_non_preloaded_pod_response_not_sdk_logs(step, container):
     client.get_job.return_value = SimpleNamespace(
         steps=[
             SimpleNamespace(name="other-step", pod_name="other-pod", status="Running"),
+            SimpleNamespace(name=step, pod_name="pending-pod", status="Pending"),
             SimpleNamespace(name=step, pod_name="target-pod", status="Running"),
+            SimpleNamespace(name=step, pod_name="later-pod", status="Running"),
         ]
     )
     response, body, pool = response_for(b"first\nsecond\n")
@@ -160,18 +162,23 @@ def test_cursor_uses_non_preloaded_pod_response_not_sdk_logs(step, container):
     pool._put_conn.assert_called_once()
 
 
-@pytest.mark.parametrize("status", ["Pending", "Running"])
-def test_pending_or_missing_step_does_not_read_logs(status):
+def test_missing_step_does_not_read_logs():
     client = MagicMock()
     client.get_job.return_value = SimpleNamespace(
         steps=[
-            SimpleNamespace(name="node-0", pod_name="pod", status=status),
+            SimpleNamespace(name="node-0", pod_name="pod", status="Running"),
         ]
     )
-    with patch.object(monitoring, "get_core_v1_api") as core:
-        step = "node-0" if status == "Pending" else "node-1"
-        assert monitoring._collect_cursor_log_lines(client, "job", step, "ns") == ([], False)
-    core.assert_not_called()
+    with (
+        patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client),
+        patch.object(monitoring, "get_core_v1_api") as core,
+        patch.object(monitoring, "check_namespace_allowed", return_value=None),
+    ):
+        core.return_value.list_namespaced_pod.return_value.items = []
+        result = monitoring.get_training_logs("job", step="node-1", namespace="ns", since_line=0)
+    assert result["success"]
+    assert result["data"]["total_lines"] == 0
+    core.return_value.read_namespaced_pod_log.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -208,31 +215,25 @@ def test_line_cap_counts_incomplete_utf8_as_more_data(monkeypatch):
 def test_previous_logs_are_bounded_and_cannot_be_used_as_cursor(monkeypatch):
     monkeypatch.setattr(monitoring, "MAX_LOG_BUFFER_BYTES", 8)
     client = MagicMock()
-    client.get_job.return_value = SimpleNamespace(steps=[])
-    pod = SimpleNamespace(
-        metadata=SimpleNamespace(
-            name="pod",
-            labels={
-                monitoring.trainer_constants.JOBSET_RJOB_NAME_LABEL: "node",
-                monitoring.trainer_constants.JOB_INDEX_LABEL: "0",
-            },
-        )
+    client.get_job.return_value = SimpleNamespace(
+        steps=[SimpleNamespace(name="node-0", pod_name="pod", status="Running")]
     )
     response, body, pool = response_for(b"x" * 100000)
+    active, _, _ = response_for(b"")
     with (
         patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client),
         patch.object(monitoring, "get_core_v1_api") as core,
         patch.object(monitoring, "check_namespace_allowed", return_value=None),
     ):
-        core.return_value.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
-        core.return_value.read_namespaced_pod_log.return_value = response
+        core.return_value.read_namespaced_pod_log.side_effect = [active, response]
         result = monitoring.get_training_logs("job", namespace="ns", since_line=0)
     assert not result["success"]
     assert result["error_code"] == "VALIDATION_ERROR"
     assert body.bytes_read == 9
     assert body.closed
     pool._put_conn.assert_called_once()
-    core.return_value.read_namespaced_pod_log.assert_called_once_with(
+    assert core.return_value.read_namespaced_pod_log.call_count == 2
+    core.return_value.read_namespaced_pod_log.assert_called_with(
         name="pod",
         namespace="ns",
         container="node",

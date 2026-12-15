@@ -15,6 +15,7 @@
 """Monitoring tools for training job logs and events."""
 
 import codecs
+import json
 import logging
 import re
 from collections import deque
@@ -22,6 +23,8 @@ from collections.abc import Callable
 from typing import Any
 
 from kubeflow.trainer.constants import constants as trainer_constants
+from kubeflow.trainer.types.types import Step
+from kubernetes.client.exceptions import ApiException
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.failures import extract_failure_hint
@@ -61,15 +64,6 @@ MAX_WAIT_TIMEOUT = 3600
 MIN_POLLING_INTERVAL = 1
 _TARGET_STATUS_ALIASES = {"Succeeded": "Complete"}
 _VALID_TARGET_STATUSES = frozenset({"Complete", "Failed", "Running", "Created"})
-
-
-def _is_pod_for_step(pod: Any, step: str) -> bool:
-    """Return whether a JobSet pod corresponds to the requested TrainJob step.
-
-    Mirrors how the SDK names steps: launcher and node pods are ``<role>-<completion
-    index>`` (all nodes share one ReplicatedJob), initializer pods are the role alone.
-    """
-    return get_training_pod_step(pod) == step
 
 
 def _read_bounded_log_lines(response: Any) -> tuple[list[str], bool]:
@@ -119,22 +113,33 @@ def _read_bounded_log_lines(response: Any) -> tuple[list[str], bool]:
             response.release_conn()
 
 
-def _collect_cursor_log_lines(
-    client: Any, name: str, step: str, namespace: str | None
-) -> tuple[list[str], bool]:
-    """Resolve the same step as the SDK, but stream its pod logs directly."""
+def _get_log_step(client: Any, name: str, step: str) -> Step | None:
+    """Prefer the SDK's first active-log candidate, retaining Pending for previous logs."""
+    pending_step = None
     for job_step in client.get_job(name=name).steps:
-        if job_step.name == step and job_step.status != trainer_constants.POD_PENDING:
-            response = get_core_v1_api().read_namespaced_pod_log(
-                name=job_step.pod_name,
-                namespace=get_trainer_effective_namespace(namespace),
-                container=re.sub(r"-\d+$", "", step),
-                follow=False,
-                _preload_content=False,
-                _request_timeout=K8S_TIMEOUT,
-            )
-            return _read_bounded_log_lines(response)
-    return [], False
+        if job_step.name != step:
+            continue
+        if job_step.status != trainer_constants.POD_PENDING:
+            return job_step
+        if pending_step is None:
+            pending_step = job_step
+    return pending_step
+
+
+def _previous_container_missing(error: ApiException, container: str, pod_name: str) -> bool:
+    """Recognize the kubelet's missing-previous-container error for this Pod."""
+    if error.status != 400 or not error.body:
+        return False
+
+    expected = f'previous terminated container "{container}" in pod "{pod_name}" not found'
+    body = error.body.decode(errors="replace") if isinstance(error.body, bytes) else error.body
+    if body.strip() == expected:
+        return True
+    try:
+        status = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(status, dict) and status.get("message") == expected
 
 
 def _collect_log_lines(
@@ -148,51 +153,43 @@ def _collect_log_lines(
 
     Returns (log_lines, fallback_was_used, truncated_by_guardrail, availability_hint).
     """
+    # Same container the SDK reads for the step: "node-1" -> "node".
+    container = re.sub(r"-\d+$", "", step)
+    log_step = None
     if cursor_mode:
-        log_lines, truncated = _collect_cursor_log_lines(client, name, step, namespace)
-        if log_lines or truncated:
-            return log_lines, False, truncated, None
+        log_step = _get_log_step(client, name, step)
+        if log_step and log_step.pod_name and log_step.status != trainer_constants.POD_PENDING:
+            response = get_core_v1_api().read_namespaced_pod_log(
+                name=log_step.pod_name,
+                namespace=get_trainer_effective_namespace(namespace),
+                container=container,
+                follow=False,
+                _preload_content=False,
+                _request_timeout=K8S_TIMEOUT,
+            )
+            log_lines, truncated = _read_bounded_log_lines(response)
+            if log_lines or truncated:
+                return log_lines, False, truncated, None
     else:
         log_lines = list(
             deque(client.get_job_logs(name=name, step=step, follow=False), maxlen=MAX_LOG_LINES)
         )
+        if log_lines:
+            return log_lines, False, False, None
 
-    if log_lines:
-        return log_lines, False, False, None
-
-    # Primary path empty — try previous-container (crash) logs.
     availability_hint = None
     try:
         eff_ns = get_trainer_effective_namespace(namespace)
         v1 = get_core_v1_api()
-        pods = v1.list_namespaced_pod(
-            namespace=eff_ns,
-            label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name=name),
-        )
-        # Same container the SDK reads for the step: "node-1" -> "node".
-        container = re.sub(r"-\d+$", "", step)
-        matching_pods = [pod for pod in pods.items if _is_pod_for_step(pod, step)]
-        if not matching_pods and pods.items:
-            steps = {get_training_pod_step(pod) for pod in pods.items}
-            available_steps = sorted(s for s in steps if s)
-            availability_hint = f"Step '{step}' has no matching pods in this job. "
-            availability_hint += (
-                f"Available steps: {', '.join(available_steps)}."
-                if available_steps
-                else "Use get_training_job to inspect the current steps."
-            )
-        elif not matching_pods:
-            availability_hint = (
-                "No pods remain for the requested step; they may not have been created yet "
-                "or may have been deleted. Empty logs do not prove the job produced no output. "
-                "Check get_training_job and get_training_events; use retained cluster logs "
-                "for deleted pods."
-            )
-        for pod in matching_pods:
+        if not cursor_mode:
+            # The SDK's log iterator does not expose the Pod it selected.
+            log_step = _get_log_step(client, name, step)
+        pod_name = log_step.pod_name if log_step else None
+        if pod_name:
             try:
                 if cursor_mode:
                     response = v1.read_namespaced_pod_log(
-                        name=pod.metadata.name,
+                        name=pod_name,
                         namespace=eff_ns,
                         container=container,
                         previous=True,
@@ -201,37 +198,55 @@ def _collect_log_lines(
                         _request_timeout=K8S_TIMEOUT,
                     )
                     log_lines, truncated = _read_bounded_log_lines(response)
-                    if log_lines or truncated:
-                        return log_lines, True, truncated, None
-                    continue
+                    return log_lines, True, truncated, None
                 raw = v1.read_namespaced_pod_log(
-                    name=pod.metadata.name,
+                    name=pod_name,
                     namespace=eff_ns,
                     container=container,
                     previous=True,
                     tail_lines=MAX_LOG_LINES,
                 )
-                if raw:
-                    log_lines.extend(raw.splitlines())
-            except Exception as e:
-                logger.debug(
-                    "Failed to read previous pod logs for pod %s/%s: %s",
-                    eff_ns,
-                    pod.metadata.name,
-                    e,
+                return raw.splitlines() if raw else [], True, False, None
+            except ApiException as e:
+                if _previous_container_missing(e, container, pod_name):
+                    return [], True, False, None
+                raise
+        else:
+            # The Pod list explains an empty result when SDK discovery has no usable Pod.
+            pods = v1.list_namespaced_pod(
+                namespace=eff_ns,
+                label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name=name),
+            )
+            if not pods.items:
+                availability_hint = (
+                    "No pods remain for the requested step; they may not have been created yet "
+                    "or may have been deleted. Empty logs do not prove the job produced no output. "
+                    "Check get_training_job and get_training_events; use retained cluster logs "
+                    "for deleted pods."
                 )
+            else:
+                steps = {get_training_pod_step(pod) for pod in pods.items}
+                if step not in steps:
+                    available_steps = sorted(s for s in steps if s)
+                    availability_hint = f"Step '{step}' has no matching pods in this job. "
+                    availability_hint += (
+                        f"Available steps: {', '.join(available_steps)}."
+                        if available_steps
+                        else "Use get_training_job to inspect the current steps."
+                    )
     except Exception as e:
         availability_hint = (
             "No logs were retrieved and pod log availability could not be verified. "
             "Check namespace permissions and get_training_events before inferring a cause."
         )
-        logger.debug(
-            "Previous-log fallback failed for job %s (namespace=%s): %s",
+        # Server logs can be read through MCP. Exception text can contain sensitive HTTP details.
+        logger.warning(
+            "Previous-log fallback failed for job %s (namespace=%s, error=%s)",
             name,
             namespace,
-            e,
+            type(e).__name__,
         )
-    return log_lines, True, False, availability_hint
+    return [], True, False, availability_hint
 
 
 def _cursor_response(
@@ -326,6 +341,9 @@ def get_training_logs(
     max_lines: int | None = None,
 ) -> dict[str, Any]:
     """Get pod logs from a training job.
+
+    When active logs are empty, tail mode can return previous-container logs from
+    the SDK-selected Pod. Cursor mode requires active logs for pagination.
 
     Args:
         name: TrainJob name.
