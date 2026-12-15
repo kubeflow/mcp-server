@@ -27,6 +27,7 @@ import contextvars
 import logging
 from typing import Any
 
+from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware
 from fastmcp.tools import ToolResult
 
@@ -51,11 +52,57 @@ def get_user_id() -> str | None:
     return _user_id_var.get()
 
 
+def _extract_user_id(fastmcp_ctx: Any) -> str | None:
+    """Resolve user identity from the verified auth token, or _meta when unauthenticated.
+
+    When an access token is present, client-supplied ``_meta.user_id`` is never
+    used so an authenticated caller cannot spoof another user's identity. If token
+    lookup raises, ``user_id`` stays ``None`` (fail-closed) rather than trusting
+    unverified metadata.
+    """
+    try:
+        token = get_access_token()
+    except (RuntimeError, LookupError, TypeError, AttributeError, ValueError):
+        logger.warning(
+            "Failed to look up FastMCP access token; leaving user_id unset",
+            exc_info=True,
+        )
+        return None
+
+    if token is not None:
+        sub = getattr(token, "subject", None)
+        if not sub:
+            claims = getattr(token, "claims", None)
+            if isinstance(claims, dict):
+                sub = claims.get("sub")
+        return str(sub) if sub else None
+
+    if fastmcp_ctx is None:
+        return None
+
+    try:
+        request_context = getattr(fastmcp_ctx, "request_context", None)
+        if request_context is None:
+            return None
+        meta = getattr(request_context, "meta", None)
+        if meta is None:
+            return None
+        user_id = meta.get("user_id") if isinstance(meta, dict) else getattr(meta, "user_id", None)
+        return str(user_id) if user_id is not None else None
+    except (AttributeError, TypeError):
+        logger.warning(
+            "Failed to extract user_id from fastmcp_context metadata",
+            exc_info=True,
+        )
+        return None
+
+
 class AuditIdentityMiddleware:
     """FastMCP-compatible middleware that captures identity into ContextVars.
 
-    Extracts ``request_id`` and optionally ``user_id``
-    from the FastMCP ``MiddlewareContext`` and stores them in module-level
+    Extracts ``request_id`` and optionally ``user_id`` (from the verified
+    access token ``sub`` when authenticated, or from ``_meta.user_id`` when
+    unauthenticated) and stores them in module-level
     :class:`contextvars.ContextVar` instances.  Downstream sync code
     (e.g. ``_audit_wrap``) can retrieve these values via the public
     ``get_mcp_*`` helpers without needing async or DI.
@@ -90,20 +137,9 @@ class AuditIdentityMiddleware:
             except Exception:
                 pass
 
-        # Extract user identity (from auth or transport metadata)
-        try:
-            request_context = getattr(context, "request_context", None)
-            if request_context is not None:
-                meta = getattr(request_context, "meta", None)
-                if meta is not None:
-                    if isinstance(meta, dict):
-                        user_id = meta.get("user_id")
-                    else:
-                        user_id = getattr(meta, "user_id", None)
-                    if user_id is not None:
-                        _user_id_var.set(str(user_id))
-        except Exception:
-            pass
+        user_id = _extract_user_id(fastmcp_ctx)
+        if user_id is not None:
+            _user_id_var.set(user_id)
 
         try:
             return await call_next(context)
