@@ -15,6 +15,7 @@
 """Planning tools for resource estimation and cluster inspection."""
 
 import logging
+import os
 import re
 from typing import Any
 
@@ -22,6 +23,7 @@ from kubernetes.utils.quantity import parse_quantity
 
 from kubeflow_mcp.common.constants import (
     KUBEFLOW_SDK_VERSION_SPEC,
+    KUBEFLOW_TRAINER_VERSION_SPEC,
     MIN_K8S_VERSION,
     MIN_TRAINER_CRD_VERSION,
     TRAINER_CRD_NAME,
@@ -294,6 +296,78 @@ def _check_trainer_crd(
         return False
 
 
+# Trainer publishes its release here; the SDK reads the same ConfigMap and namespace variable.
+_TRAINER_PUBLIC_CONFIGMAP = "kubeflow-trainer-public"
+
+
+def _check_trainer_version(
+    checks: dict[str, dict[str, Any]],
+    recommendations: list[str],
+    get_core_v1_api: Any,
+    timeout: int,
+) -> None:
+    """Compare the installed Trainer release with the supported range.
+
+    Only warns: a release outside the tested range often still works, and the
+    release is not always readable (older installs, custom builds, RBAC).
+    """
+    namespace = os.getenv("KUBEFLOW_SYSTEM_NAMESPACE", "kubeflow-system")
+    try:
+        config_map = get_core_v1_api().read_namespaced_config_map(
+            _TRAINER_PUBLIC_CONFIGMAP, namespace, _request_timeout=timeout
+        )
+        installed = (config_map.data or {})["kubeflow_trainer_version"]
+    except Exception as e:  # noqa: BLE001 - best effort, never blocks
+        checks["trainer_version"] = {
+            "status": "unknown",
+            "required": KUBEFLOW_TRAINER_VERSION_SPEC,
+            "detail": (
+                f"Could not read kubeflow_trainer_version from ConfigMap "
+                f"'{_TRAINER_PUBLIC_CONFIGMAP}' in namespace '{namespace}': "
+                # An ApiException's str() carries the response headers and body.
+                f"{getattr(e, 'reason', None) or repr(e)}"
+            ),
+            "hint": "If Trainer runs in another namespace, set KUBEFLOW_SYSTEM_NAMESPACE.",
+        }
+        return
+
+    try:
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import InvalidVersion, Version
+    except ImportError:
+        checks["trainer_version"] = {
+            "status": "unknown",
+            "version": installed,
+            "required": KUBEFLOW_TRAINER_VERSION_SPEC,
+            "detail": "packaging library not available, version comparison skipped",
+        }
+        return
+
+    try:
+        version = Version(installed)
+    except InvalidVersion:
+        checks["trainer_version"] = {
+            "status": "unknown",
+            "version": installed,
+            "required": KUBEFLOW_TRAINER_VERSION_SPEC,
+            "detail": "Not a release version (custom build?), comparison skipped",
+        }
+        return
+
+    # Explicit: older packaging releases leave release candidates out by default.
+    supported = SpecifierSet(KUBEFLOW_TRAINER_VERSION_SPEC).contains(version, prereleases=True)
+    checks["trainer_version"] = {
+        "status": "pass" if supported else "warn",
+        "version": installed,
+        "required": KUBEFLOW_TRAINER_VERSION_SPEC,
+    }
+    if not supported:
+        recommendations.append(
+            f"Kubeflow Trainer {installed} is outside the range this server is tested with "
+            f"({KUBEFLOW_TRAINER_VERSION_SPEC}); some tools may not work as expected"
+        )
+
+
 def _check_sdk_version(checks: dict[str, dict[str, Any]], blockers: list[str]) -> None:
     """Check kubeflow package is installed within the supported SDK range."""
     import importlib.metadata
@@ -370,8 +444,9 @@ def check_compatibility() -> dict[str, Any]:
         1. **Kubernetes version** — minimum {min_k8s} required
         2. **Trainer CRD installed** — ``trainjobs.trainer.kubeflow.org`` must exist
         3. **CRD API version** — ``{crd_version}`` must be served
-        4. **Kubeflow SDK** — ``{sdk_version}`` required
-        5. **Platform detection** — identifies platform from node labels
+        4. **Trainer release**: ``{trainer_version}`` expected; outside it is a warning
+        5. **Kubeflow SDK** — ``{sdk_version}`` required
+        6. **Platform detection** — identifies platform from node labels
 
     Returns:
         dict: Response containing:
@@ -388,6 +463,7 @@ def check_compatibility() -> dict[str, Any]:
     """.format(
         min_k8s=f"{MIN_K8S_VERSION[0]}.{MIN_K8S_VERSION[1]}",
         crd_version=MIN_TRAINER_CRD_VERSION,
+        trainer_version=KUBEFLOW_TRAINER_VERSION_SPEC,
         sdk_version=KUBEFLOW_SDK_VERSION_SPEC,
     )
     try:
@@ -404,6 +480,8 @@ def check_compatibility() -> dict[str, Any]:
 
         _check_k8s_version(checks, blockers, get_version_api, K8S_TIMEOUT)
         crd_installed = _check_trainer_crd(checks, blockers, get_custom_objects_api, K8S_TIMEOUT)
+        if crd_installed:
+            _check_trainer_version(checks, recommendations, get_core_v1_api, K8S_TIMEOUT)
         _check_sdk_version(checks, blockers)
         platform = _detect_platform(checks, recommendations, get_core_v1_api, K8S_TIMEOUT)
 
