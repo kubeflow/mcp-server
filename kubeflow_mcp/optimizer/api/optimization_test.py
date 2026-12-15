@@ -15,6 +15,7 @@
 """Unit tests for optimizer creation tools (CR construction + two-phase confirm)."""
 
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -700,6 +701,103 @@ def test_from_spec_configmap_template_skips_image_check():
     manifest["spec"]["trialTemplate"] = {
         "configMap": {"configMapName": "tpl", "configMapNamespace": "kubeflow"}
     }
+    with cluster():
+        result = opt.create_hpo_experiment_from_spec(spec=manifest)
+    assert result["status"] == "preview"
+
+
+@pytest.mark.parametrize(
+    ("trial_template", "expected_message"),
+    [
+        (
+            {
+                "trialSpec": TRIAL_TEMPLATE,
+                "configMap": {
+                    "configMapName": "tpl",
+                    "configMapNamespace": "kubeflow",
+                    "templatePath": "job.yaml",
+                },
+            },
+            "cannot set both trialSpec and configMap",
+        ),
+        (
+            {"trialSpec": TRIAL_TEMPLATE, "configMap": {}},
+            "cannot set both trialSpec and configMap",
+        ),
+        (
+            {
+                "trialSpec": {},
+                "configMap": {"configMapName": "tpl", "configMapNamespace": "kubeflow"},
+            },
+            "cannot set both trialSpec and configMap",
+        ),
+        (
+            {"retain": True},
+            "must set either trialSpec or configMap",
+        ),
+        (
+            {"trialSpec": None, "configMap": None},
+            "must set either trialSpec or configMap",
+        ),
+        (
+            {"trialSpec": {}, "configMap": None},
+            "must set either trialSpec or configMap",
+        ),
+        (
+            {"trialSpec": None, "configMap": {}},
+            "must set either trialSpec or configMap",
+        ),
+        (
+            "bad-template",
+            "spec.spec.trialTemplate must be an object",
+        ),
+        (
+            {"trialSpec": "bad-spec"},
+            "spec.spec.trialTemplate.trialSpec must be an object",
+        ),
+        (
+            {"configMap": ["bad-configmap"]},
+            "spec.spec.trialTemplate.configMap must be an object",
+        ),
+    ],
+)
+def test_from_spec_rejects_invalid_trial_template_sources(
+    trial_template: Any, expected_message: str
+) -> None:
+    """Katib requires exactly one of trialSpec or configMap (never both or neither)."""
+    manifest = _manifest()
+    manifest["spec"]["trialTemplate"] = trial_template
+    with (
+        cluster() as api,
+        patch("kubeflow_mcp.optimizer.api.optimization.check_optimizer_namespace") as ns_check,
+    ):
+        result = opt.create_hpo_experiment_from_spec(spec=manifest, confirmed=True)
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert expected_message in result["error"]
+    ns_check.assert_not_called()
+    api.create_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "trial_template",
+    [
+        {"trialSpec": TRIAL_TEMPLATE, "configMap": None},
+        {
+            "trialSpec": None,
+            "configMap": {
+                "configMapName": "tpl",
+                "configMapNamespace": "kubeflow",
+                "templatePath": "job.yaml",
+            },
+        },
+    ],
+)
+def test_from_spec_accepts_single_trial_template_source_with_null_peer(
+    trial_template: dict[str, Any],
+) -> None:
+    """Explicit None on the unused template source keeps the single source valid."""
+    manifest = _manifest()
+    manifest["spec"]["trialTemplate"] = trial_template
     with cluster():
         result = opt.create_hpo_experiment_from_spec(spec=manifest)
     assert result["status"] == "preview"
