@@ -321,10 +321,16 @@ def load_config(config_path: Path | None = None) -> Config:
 
     security_file = file_config.get("security", {})
 
-    def _csv_env(name: str, file_default: list[str]) -> list[str]:
+    def _csv_env(name: str, file_default: object, key: str) -> list[str]:
         raw = os.getenv(name)
         if raw is None:
-            return list(file_default)
+            if file_default is None:
+                return []
+            if not isinstance(file_default, list) or not all(
+                isinstance(item, str) for item in file_default
+            ):
+                raise ValueError(f"{key} in configuration must be a list of strings")
+            return [item.strip() for item in file_default if item.strip()]
         return [item.strip() for item in raw.split(",") if item.strip()]
 
     dns_protect_env = os.getenv("KUBEFLOW_MCP_DNS_REBINDING_PROTECTION")
@@ -335,10 +341,14 @@ def load_config(config_path: Path | None = None) -> Config:
             else security_file.get("enable_dns_rebinding_protection", True)
         ),
         allowed_hosts=_csv_env(
-            "KUBEFLOW_MCP_ALLOWED_HOSTS", security_file.get("allowed_hosts", [])
+            "KUBEFLOW_MCP_ALLOWED_HOSTS",
+            security_file.get("allowed_hosts", []),
+            "security.allowed_hosts",
         ),
         allowed_origins=_csv_env(
-            "KUBEFLOW_MCP_ALLOWED_ORIGINS", security_file.get("allowed_origins", [])
+            "KUBEFLOW_MCP_ALLOWED_ORIGINS",
+            security_file.get("allowed_origins", []),
+            "security.allowed_origins",
         ),
     )
 
