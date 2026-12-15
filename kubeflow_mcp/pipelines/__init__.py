@@ -27,6 +27,7 @@ is lazy, so this module and its metadata load without it.
 """
 
 from kubeflow_mcp.common.constants import KUBEFLOW_SDK_VERSION_SPEC
+from kubeflow_mcp.common.types import ToolPermission
 from kubeflow_mcp.pipelines.api.authoring import create_pipeline, delete_pipeline
 from kubeflow_mcp.pipelines.api.discovery import get_pipeline, list_pipelines
 from kubeflow_mcp.pipelines.api.experiments import (
@@ -294,11 +295,94 @@ PIPELINE RUNS:
 }
 
 
+# Kubernetes permissions each tool's own requests need (#565). The other calls go to
+# the Pipelines API server with the server's own token; PIPELINES_API_PERMISSIONS
+# below checks them as the caller when ``authz.pipelines`` is on.
+CLIENT_TOOL_PERMISSIONS: dict[str, tuple[ToolPermission, ...]] = {
+    "list_pipelines": (),
+    "get_pipeline": (),
+    "list_pipeline_runs": (),
+    "get_pipeline_run": (),
+    "get_pipeline_logs": (
+        ToolPermission("list", "", "pods"),
+        ToolPermission("get", "", "pods/log"),
+    ),
+    "create_pipeline_run": (),
+    "stop_pipeline_run": (),
+    "retry_pipeline_run": (),
+    "list_experiments": (),
+    "get_experiment": (),
+    "create_experiment": (),
+    "delete_experiment": (),
+    "create_pipeline": (),
+    "delete_pipeline": (),
+}
+
+# What the Pipelines API server itself checks in multi-user mode (#691), with the same
+# group, resources and verbs, so ``authz.pipelines: true`` can ask the cluster about the
+# caller before the server's own token reaches KFP. Each KFP call a tool makes for the
+# caller is listed. The client finds pipelines, versions and experiments by name with a
+# filtered list, so every name lookup is a ``list``. Not listed: the server's own
+# namespace guard (``check_run_namespace`` reads the run's experiment), which protects
+# the caller rather than acting for them, and the best-effort rename of a new pipeline's
+# first version. Off by default: single-user KFP skips these checks and clusters like
+# that have no RBAC for pipelines.kubeflow.org.
+_KFP = "pipelines.kubeflow.org"
+_LIST_PIPELINES = ToolPermission("list", _KFP, "pipelines")  # also lists versions
+_GET_PIPELINE = ToolPermission("get", _KFP, "pipelines")
+_LIST_EXPERIMENTS = ToolPermission("list", _KFP, "experiments")
+_GET_EXPERIMENT = ToolPermission("get", _KFP, "experiments")
+_GET_RUN = ToolPermission("get", _KFP, "runs")
+PIPELINES_API_PERMISSIONS: dict[str, tuple[ToolPermission, ...]] = {
+    "list_pipelines": (_LIST_PIPELINES,),
+    "get_pipeline": (_LIST_PIPELINES, _GET_PIPELINE),
+    "create_pipeline": (
+        _LIST_PIPELINES,
+        _GET_PIPELINE,
+        ToolPermission("create", _KFP, "pipelines"),
+    ),
+    "delete_pipeline": (
+        _LIST_PIPELINES,
+        _GET_PIPELINE,
+        ToolPermission("delete", _KFP, "pipelines"),
+    ),
+    "list_pipeline_runs": (
+        ToolPermission("list", _KFP, "runs"),
+        ToolPermission("list", _KFP, "pipelines", when="pipeline"),
+        ToolPermission("list", _KFP, "experiments", when="experiment"),
+    ),
+    "get_pipeline_run": (_GET_RUN,),
+    "get_pipeline_logs": (_GET_RUN,),
+    "create_pipeline_run": (
+        _LIST_PIPELINES,
+        _GET_PIPELINE,
+        ToolPermission("list", _KFP, "experiments", when="experiment"),
+        ToolPermission("get", _KFP, "experiments", when="experiment"),
+        ToolPermission("create", _KFP, "runs"),
+    ),
+    "stop_pipeline_run": (_GET_RUN, ToolPermission("terminate", _KFP, "runs")),
+    "retry_pipeline_run": (_GET_RUN, ToolPermission("retry", _KFP, "runs")),
+    "list_experiments": (_LIST_EXPERIMENTS,),
+    "get_experiment": (_LIST_EXPERIMENTS, _GET_EXPERIMENT),
+    "create_experiment": (
+        _LIST_EXPERIMENTS,
+        _GET_EXPERIMENT,
+        ToolPermission("create", _KFP, "experiments"),
+    ),
+    "delete_experiment": (
+        _LIST_EXPERIMENTS,
+        _GET_EXPERIMENT,
+        ToolPermission("delete", _KFP, "experiments"),
+    ),
+}
+
 __all__ = [
     "MODULE_INFO",
     "TOOLS",
     "CLIENT_TOOL_DESCRIPTIONS",
     "CLIENT_TOOL_ANNOTATIONS",
+    "CLIENT_TOOL_PERMISSIONS",
+    "PIPELINES_API_PERMISSIONS",
     "CLIENT_RESOURCES",
     "INSTRUCTION_SECTIONS",
     "SECTION_ORDER",

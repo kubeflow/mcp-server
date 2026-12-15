@@ -694,6 +694,18 @@ def _manifest_problem(manifest: dict[str, Any]) -> str | None:
     return None
 
 
+def spec_target_namespace(namespace: Any, spec: Any) -> Any:
+    """The namespace ``create_hpo_experiment_from_spec`` creates in, before defaults.
+
+    The ``namespace`` argument wins, else the manifest's ``metadata.namespace``. The
+    SAR check uses this too, so it reviews the namespace the experiment goes to.
+    """
+    if namespace:
+        return namespace
+    metadata = spec.get("metadata") if isinstance(spec, dict) else None
+    return metadata.get("namespace") if isinstance(metadata, dict) else None
+
+
 def create_hpo_experiment_from_spec(
     spec: dict[str, Any],
     namespace: str | None = None,
@@ -768,7 +780,7 @@ def create_hpo_experiment_from_spec(
     # Check the namespace the experiment will actually be created in. The spec
     # can name its own, so checking only the argument would let
     # spec.metadata.namespace bypass the allowlist.
-    target_namespace = namespace or spec["metadata"].get("namespace")
+    target_namespace = spec_target_namespace(namespace, spec)
     if target_namespace is not None and not isinstance(target_namespace, str):
         return ToolError(
             error="spec.metadata.namespace must be a string",
