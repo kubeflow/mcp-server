@@ -22,6 +22,8 @@ See also: kubeflow_mcp/trainer/api/architecture_test.py for full metadata consis
 
 import contextlib
 import hashlib
+import json
+import logging
 from typing import Any
 from unittest import mock
 
@@ -566,3 +568,74 @@ async def test_full_mode_instructions_have_no_tool_access_block():
     instructions, _ = await _instructions_and_tools("full")
 
     assert "TOOL ACCESS" not in instructions
+
+
+class TestPerCallerRateLimit:
+    """#727: one busy caller cannot use up the budget of the others."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_limiters(self, monkeypatch):
+        from kubeflow_mcp.core import server as server_mod
+
+        # configure_resilience sets module globals; put them back after each test.
+        monkeypatch.setattr(server_mod, "_rate_limiter", server_mod._rate_limiter)
+        monkeypatch.setattr(server_mod, "_caller_rate_limiter", server_mod._caller_rate_limiter)
+
+    @staticmethod
+    def _call_as(monkeypatch, sub):
+        import fastmcp.server.dependencies as deps
+
+        from kubeflow_mcp.core import server as server_mod
+
+        token = None if sub is None else type("T", (), {"claims": {"sub": sub}})()
+        monkeypatch.setattr(deps, "get_access_token", lambda: token)
+        return server_mod._audit_wrap(lambda: {"success": True, "data": {}})()
+
+    def test_one_caller_hitting_their_limit_leaves_others_alone(self, monkeypatch):
+        from kubeflow_mcp.core import server as server_mod
+
+        server_mod.configure_resilience(
+            100.0, 100.0, per_caller_rate_limit=0.001, per_caller_rate_capacity=1.0
+        )
+        assert self._call_as(monkeypatch, "alice")["success"] is True
+        assert self._call_as(monkeypatch, "alice")["error_code"] == "RATE_LIMITED"
+        assert self._call_as(monkeypatch, "bob")["success"] is True
+
+    def test_without_a_verified_caller_only_the_global_bucket_applies(self, monkeypatch):
+        from kubeflow_mcp.core import server as server_mod
+
+        server_mod.configure_resilience(
+            100.0, 100.0, per_caller_rate_limit=0.001, per_caller_rate_capacity=1.0
+        )
+        for _ in range(3):
+            assert self._call_as(monkeypatch, None)["success"] is True
+
+    def test_off_by_default(self, monkeypatch):
+        from kubeflow_mcp.core import server as server_mod
+
+        server_mod.configure_resilience()
+        assert server_mod._caller_rate_limiter is None
+        for _ in range(3):
+            assert self._call_as(monkeypatch, "alice")["success"] is True
+
+    def test_capacity_defaults_to_the_rate(self):
+        from kubeflow_mcp.core import server as server_mod
+
+        server_mod.configure_resilience(per_caller_rate_limit=3.0)
+        assert server_mod._caller_rate_limiter.capacity == 3.0
+
+    @pytest.mark.parametrize(("per_caller", "expected"), [(0.001, "caller"), (None, "global")])
+    def test_log_line_names_the_bucket_that_ran_out(
+        self, monkeypatch, caplog, per_caller, expected
+    ):
+        from kubeflow_mcp.core import server as server_mod
+        from kubeflow_mcp.core.logging import StructuredFormatter
+
+        server_mod.configure_resilience(
+            0.001, 1.0, per_caller_rate_limit=per_caller, per_caller_rate_capacity=1.0
+        )
+        with caplog.at_level(logging.WARNING, logger=server_mod.__name__):
+            self._call_as(monkeypatch, "alice")
+            self._call_as(monkeypatch, "alice")
+        record = next(r for r in caplog.records if r.getMessage() == "rate_limited")
+        assert json.loads(StructuredFormatter().format(record))["limit"] == expected
