@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock
@@ -478,8 +479,24 @@ def test_delete_runtime_confirmed_refuses_when_check_fails(mock_k8s_apis, list_e
     verify_tool_error(result, error_code=error_code)
     assert result["error"].startswith("Did not delete ClusterTrainingRuntime 'torchtune-llama'")
     assert result["details"]["exception"] == "ApiException"
-    assert ("hint" in result["details"]) is (error_code == PERMISSION_DENIED)
+    if error_code == PERMISSION_DENIED:
+        assert "TrainJobs in all namespaces" in result["hint"]
+    else:
+        assert result["hint"] is None
+    assert "hint" not in result["details"]
     api.delete_cluster_custom_object.assert_not_called()
+
+
+def test_delete_runtime_logs_failed_dependency_check_with_trace(mock_k8s_apis, caplog):
+    api = mock_k8s_apis["custom"]
+    api.list_cluster_custom_object.side_effect = ApiException(status=500, reason="Server Error")
+
+    with caplog.at_level(logging.WARNING, logger="kubeflow_mcp.trainer.api.platform"):
+        delete_runtime("torchtune-llama", confirmed=False)
+
+    records = [r for r in caplog.records if "Could not list TrainJobs" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].exc_info
 
 
 @pytest.mark.parametrize(
@@ -583,6 +600,9 @@ def test_inspect_controller_reports_failed_lookup_instead_of_missing_pod(
 
     error = verify_tool_error(result, error_code=error_code)
     assert "No controller pod found" not in error["error"]
+    if error_code == PERMISSION_DENIED:
+        assert "list access to pods" in error["hint"]
+        assert "hint" not in error["details"]
 
 
 def test_inspect_controller_missing_pod_is_still_not_found(mock_k8s_apis, scan_default_namespaces):
