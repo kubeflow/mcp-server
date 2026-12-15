@@ -140,6 +140,25 @@ def test_get_suggestion_happy_path(katib):
     assert data["namespace"] == "kubeflow"
 
 
+def test_get_suggestion_says_why_it_failed(katib):
+    """The Experiment only reports "Suggestion has failed"; the reason is on the Suggestion."""
+    reason = "Validation failed: Max Trial Count: 10 > all possible search combinations: 4"
+    katib.custom.suggestions["exp-1"] = {
+        "metadata": {"name": "exp-1"},
+        "status": {
+            "conditions": [
+                {
+                    "type": "Failed",
+                    "status": "True",
+                    "reason": "SuggestionFailed",
+                    "message": reason,
+                }
+            ]
+        },
+    }
+    assert monitoring.get_suggestion("exp-1")["data"]["conditions"][0]["message"] == reason
+
+
 def test_get_suggestion_not_found_names_the_right_kind(katib):
     result = monitoring.get_suggestion("missing")
     assert result["error_code"] == "RESOURCE_NOT_FOUND"

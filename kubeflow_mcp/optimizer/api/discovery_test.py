@@ -301,12 +301,17 @@ def test_list_suggestions_happy_path(katib):
     katib.custom.suggestions["exp-1"] = {
         "metadata": {"name": "exp-1"},
         "spec": {"algorithm": {"algorithmName": "random"}, "requests": 5},
-        "status": {"suggestionCount": 5, "conditions": [{"type": "Succeeded"}]},
+        "status": {
+            "suggestionCount": 5,
+            "conditions": [{"type": "Failed", "message": "Max Trial Count: 10 > 4"}],
+        },
     }
     data = discovery.list_suggestions()["data"]
     assert data["total"] == 1
     assert data["suggestions"][0]["algorithm"] == "random"
-    assert [c["type"] for c in data["suggestions"][0]["conditions"]] == ["Succeeded"]
+    condition = data["suggestions"][0]["conditions"][0]
+    assert condition["type"] == "Failed"
+    assert condition["message"] == "Max Trial Count: 10 > 4"
 
 
 def test_list_suggestions_api_error(katib, monkeypatch):
