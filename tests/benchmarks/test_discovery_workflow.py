@@ -24,7 +24,7 @@ import pytest
 from fastmcp import Client
 from pydantic import BaseModel
 
-from kubeflow_mcp.core import dynamic_tools
+from kubeflow_mcp.core import dynamic_tools, policy
 from kubeflow_mcp.core.server import create_server
 from kubeflow_mcp.trainer.api import discovery
 from tests.benchmarks.conftest import OUTPUT_DIR
@@ -91,6 +91,7 @@ async def _measure(mode: str) -> dict[str, Any]:
 async def test_list_jobs_discovery_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
     trainer = Mock()
     trainer.list_jobs.return_value = []
+    monkeypatch.setattr(policy, "_load_policy_file", lambda: {})
     monkeypatch.setattr(discovery, "get_trainer_client_for_namespace", lambda namespace: trainer)
     monkeypatch.setattr(dynamic_tools._embedding_cache, "get", lambda: (None, None))
     results = []
