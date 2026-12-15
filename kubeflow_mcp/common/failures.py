@@ -76,7 +76,7 @@ FAILURE_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
         "Check service account permissions and storage credentials.",
     ),
     (
-        re.compile(r"Connection(Error|Refused|Reset)", re.IGNORECASE),
+        re.compile(r"Connection(Error|Refused|Reset| refused| reset by peer)", re.IGNORECASE),
         "NETWORK_ERROR",
         "Check network policies, DNS, and endpoint reachability.",
     ),

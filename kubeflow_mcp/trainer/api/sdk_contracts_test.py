@@ -1140,6 +1140,33 @@ class TestMCPToolSignatures:
         )
         assert hint5 is not None and hint5["category"] == "PERMISSION_ERROR"
 
+    @pytest.mark.parametrize(
+        "log_line",
+        [
+            # Python exception names have no space
+            "ConnectionRefusedError: [Errno 111]",
+            # OS error text, printed by ssh and other system tools, has one
+            "ssh: connect to host job-node-0 port 22: Connection refused",
+            "read: Connection reset by peer",
+        ],
+    )
+    def test_extract_failure_hint_network_errors(self, log_line: str) -> None:
+        """Network errors are detected with or without a space after "Connection"."""
+        from kubeflow_mcp.common.failures import extract_failure_hint
+
+        hint = extract_failure_hint(log_line)
+        assert hint is not None and hint["category"] == "NETWORK_ERROR"
+
+    @pytest.mark.parametrize(
+        "log_line",
+        ["INFO Connection error rate: 0", "INFO Connection reset count: 0"],
+    )
+    def test_extract_failure_hint_ignores_connection_metrics(self, log_line: str) -> None:
+        """A metric that mentions connection errors is not a failure."""
+        from kubeflow_mcp.common.failures import extract_failure_hint
+
+        assert extract_failure_hint(log_line) is None
+
     def test_get_training_logs_fallback_to_previous_logs(self):
         """Verify get_training_logs queries previous=True pod logs when active container logs are empty."""
         from unittest.mock import MagicMock, patch
