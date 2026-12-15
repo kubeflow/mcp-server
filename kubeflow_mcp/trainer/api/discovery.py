@@ -512,12 +512,15 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
         },
     }
 
+    owns_pod = True
     try:
         try:
             core.create_namespaced_pod(
                 namespace=ns, body=pod_manifest, _request_timeout=K8S_WRITE_TIMEOUT
             )
         except Exception as e:
+            # 409: a Pod of that name already exists and is not ours to delete.
+            owns_pod = getattr(e, "status", None) != 409
             return {"packages_error": f"Failed to create pip-list pod: {e}"}
 
         deadline = time.monotonic() + _PACKAGES_POD_TIMEOUT
@@ -561,17 +564,18 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
         return {"packages": packages, "total": len(packages)}
 
     finally:
-        try:
-            core.delete_namespaced_pod(
-                name=pod_name,
-                namespace=ns,
-                grace_period_seconds=0,
-                _request_timeout=K8S_WRITE_TIMEOUT,
-            )
-        except Exception as e:
-            # Not found is expected when the create itself was refused.
-            if not is_k8s_not_found(e):
-                logger.warning("Failed to delete pip-list pod %s/%s", ns, pod_name)
+        if owns_pod:
+            try:
+                core.delete_namespaced_pod(
+                    name=pod_name,
+                    namespace=ns,
+                    grace_period_seconds=0,
+                    _request_timeout=K8S_WRITE_TIMEOUT,
+                )
+            except Exception as e:
+                # Not found is expected when the create itself was refused.
+                if not is_k8s_not_found(e):
+                    logger.warning("Failed to delete pip-list pod %s/%s", ns, pod_name)
 
 
 def _extract_runtime_metadata(rt: Any) -> dict[str, Any]:

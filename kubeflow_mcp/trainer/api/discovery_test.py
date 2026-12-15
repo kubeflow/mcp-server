@@ -1011,6 +1011,11 @@ class TestFetchPackagesPodLog:
         assert "read timed out" in result["packages_error"]
         self.core.delete_namespaced_pod.assert_called_once()
 
+    def test_name_conflict_does_not_delete_the_other_pod(self):
+        result = self._fetch("", create_error=ApiException(status=409, reason="AlreadyExists"))
+        assert "AlreadyExists" in result["packages_error"]
+        self.core.delete_namespaced_pod.assert_not_called()
+
     def test_missing_pip_is_reported_instead_of_parsed(self):
         """The pod command's own fallback text is not a package list."""
         result = self._fetch("pip not found\n")
