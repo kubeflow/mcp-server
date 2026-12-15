@@ -14,7 +14,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import threading
+import time
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +40,28 @@ def mock_k8s_client():
     """Patch kubernetes.client and return the mock for assertion."""
     with patch("kubernetes.client") as mock_client:
         yield mock_client
+
+
+@pytest.fixture
+def tool_call():
+    """Run a sync test as if an MCP request drove the tool; set the event to cancel it."""
+    from kubeflow_mcp.core import long_running
+
+    state = long_running._CallState(
+        cancelled=threading.Event(),
+        started=time.monotonic(),
+        send_progress=None,
+        cancelled_exc_class=asyncio.CancelledError,
+    )
+    token = long_running._call_state.set(state)
+    yield state.cancelled
+    long_running._call_state.reset(token)
+
+
+@pytest.fixture
+def cancelled_tool_call(tool_call):
+    """Run a sync test as if the MCP request driving the tool had been cancelled."""
+    tool_call.set()
 
 
 def _make_mock_job(name: str, *, status: str = "Running") -> MagicMock:
