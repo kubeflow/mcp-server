@@ -35,6 +35,11 @@ TRIAL_TEMPLATE = {
         "trainer": {"image": "my/trainer:1", "args": ARGS},
     },
 }
+TRIAL_TEMPLATE_CONFIG_MAP = {
+    "configMapName": "trial-templates",
+    "configMapNamespace": "kubeflow",
+    "templatePath": "job.yaml",
+}
 
 
 def _template_for(*names):
@@ -568,6 +573,46 @@ def test_from_spec_confirmed_creates():
         result = opt.create_hpo_experiment_from_spec(spec=_manifest(), confirmed=True)
     assert result["success"] is True
     assert api.create_namespaced_custom_object.call_args.kwargs["plural"] == "experiments"
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize(
+    "trial_template",
+    [
+        {"trialSpec": TRIAL_TEMPLATE, "configMap": TRIAL_TEMPLATE_CONFIG_MAP},
+        {"retain": True},
+        {},
+        {"trialSpec": None, "configMap": None},
+        {"trialSpec": TRIAL_TEMPLATE, "configMap": {}},
+    ],
+    ids=["both", "neither", "empty-template", "null-sources", "empty-second-source"],
+)
+def test_from_spec_requires_exactly_one_trial_source(trial_template, confirmed):
+    manifest = _manifest()
+    manifest["spec"]["trialTemplate"] = trial_template
+    with (
+        patch.object(opt, "check_optimizer_namespace") as ns_check,
+        patch(f"{_UTILS}.get_optimizer_effective_namespace") as resolve_namespace,
+        patch(f"{_UTILS}.get_custom_objects_api") as get_api,
+    ):
+        result = opt.create_hpo_experiment_from_spec(spec=manifest, confirmed=confirmed)
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert (
+        "spec.spec.trialTemplate must set exactly one of trialSpec or configMap" in result["error"]
+    )
+    ns_check.assert_not_called()
+    resolve_namespace.assert_not_called()
+    get_api.assert_not_called()
+
+
+def test_from_spec_accepts_config_map_as_the_only_trial_source():
+    manifest = _manifest()
+    manifest["spec"]["trialTemplate"] = {"configMap": TRIAL_TEMPLATE_CONFIG_MAP}
+    with cluster() as api:
+        result = opt.create_hpo_experiment_from_spec(spec=manifest)
+    assert result["status"] == "preview"
+    assert result["config"]["spec"]["trialTemplate"]["configMap"] == TRIAL_TEMPLATE_CONFIG_MAP
+    api.create_namespaced_custom_object.assert_not_called()
 
 
 @pytest.mark.parametrize(

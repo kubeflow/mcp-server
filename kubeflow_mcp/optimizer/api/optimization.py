@@ -641,12 +641,11 @@ _REQUIRED_SPEC_FIELDS: tuple[tuple[str, ...], ...] = (
     ("objective", "type"),
     ("objective", "objectiveMetricName"),
     ("algorithm", "algorithmName"),
-    ("trialTemplate",),
 )
 
 
 def _manifest_problem(manifest: dict[str, Any]) -> str | None:
-    """Describe the first way a raw Experiment manifest is incomplete, if any."""
+    """Return the first validation problem in a raw Experiment manifest."""
     expected_api_version = f"{KATIB_API_GROUP}/{KATIB_API_VERSION}"
     if manifest.get("apiVersion") != expected_api_version:
         return (
@@ -665,6 +664,15 @@ def _manifest_problem(manifest: dict[str, Any]) -> str | None:
             node = node.get(key) if isinstance(node, dict) else None
         if not node:
             return f"spec.spec.{'.'.join(path)} is required"
+    template = body.get("trialTemplate", {})
+    if not isinstance(template, dict):
+        return "spec.spec.trialTemplate must be an object"
+    trial_spec = template.get("trialSpec")
+    # Katib treats null as absent but counts an empty object as a source.
+    has_trial_spec = trial_spec is not None
+    has_config_map = template.get("configMap") is not None
+    if has_trial_spec == has_config_map:
+        return "spec.spec.trialTemplate must set exactly one of trialSpec or configMap"
     if not body.get("parameters") and not body.get("nasConfig"):
         return "spec.spec.parameters (or spec.spec.nasConfig) is required"
     if body.get("maxTrialCount") is None:
@@ -679,8 +687,6 @@ def _manifest_problem(manifest: dict[str, Any]) -> str | None:
         value = body.get(field)
         if isinstance(value, int) and not isinstance(value, bool) and value > limit:
             return f"spec.spec.{field} must be at most {limit}, got {value}"
-    template = body["trialTemplate"]
-    trial_spec = template.get("trialSpec") if isinstance(template, dict) else None
     kind = trial_spec.get("kind") if isinstance(trial_spec, dict) else None
     if (
         kind is not None
