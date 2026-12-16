@@ -165,6 +165,19 @@ PIPELINES_URL_ENV = "KUBEFLOW_MCP_PIPELINES_URL"
 PIPELINES_TOKEN_ENV = "KUBEFLOW_MCP_PIPELINES_TOKEN"
 PIPELINES_NAMESPACE_ENV = "KUBEFLOW_MCP_PIPELINES_NAMESPACE"
 
+# Kubeflow Semantic Operator settings come only from the server environment, never
+# from tool arguments, so an agent cannot point the server at another endpoint or
+# escalate its query-plane role.
+SEMANTIC_SERVER_URL_ENV = "KUBEFLOW_MCP_SEMANTIC_SERVER_URL"
+SEMANTIC_TOKEN_ENV = "KUBEFLOW_MCP_SEMANTIC_TOKEN"
+SEMANTIC_USER_ENV = "KUBEFLOW_MCP_SEMANTIC_USER"
+SEMANTIC_ROLE_ENV = "KUBEFLOW_MCP_SEMANTIC_ROLE"
+SEMANTIC_NAMESPACE_ENV = "KUBEFLOW_MCP_SEMANTIC_NAMESPACE"
+
+SEMANTIC_MODEL_GROUP = "semantic.ossie.io"
+SEMANTIC_MODEL_VERSION = "v1alpha1"
+SEMANTIC_MODEL_PLURAL = "semanticmodels"
+
 _pipelines_client_cache: dict[str, Any] = {}
 _pipelines_client_lock = threading.Lock()
 
@@ -383,6 +396,105 @@ def get_optimizer_effective_namespace(namespace: str | None = None) -> str:
         RuntimeError: No kubeconfig is found and the server is not in-cluster.
     """
     return namespace or get_default_kubeconfig_namespace()
+
+
+# =============================================================================
+# Semantic Operator namespace, server URL, and ownership helpers
+# =============================================================================
+
+
+def get_semantic_effective_namespace(namespace: str | None = None) -> str:
+    """Namespace for Semantic Operator CRD operations.
+
+    Explicit argument first, then ``KUBEFLOW_MCP_SEMANTIC_NAMESPACE``, then the
+    active kubeconfig default namespace (or in-cluster ServiceAccount namespace).
+
+    Raises:
+        RuntimeError: No kubeconfig is found and the server is not in-cluster.
+    """
+    if namespace:
+        return namespace
+    configured = os.environ.get(SEMANTIC_NAMESPACE_ENV, "").strip()
+    if configured:
+        return configured
+    return get_default_kubeconfig_namespace()
+
+
+def get_semantic_server_url() -> str | None:
+    """Return the configured Semantic Server REST base URL, or None.
+
+    Only reads ``KUBEFLOW_MCP_SEMANTIC_SERVER_URL`` from the server environment
+    and requires an ``http`` or ``https`` URL with a host and no embedded
+    credentials, whitespace, query, or fragment.
+    """
+    from urllib.parse import urlparse
+
+    raw = os.environ.get(SEMANTIC_SERVER_URL_ENV, "").strip()
+    if not raw:
+        return None
+    if any(ch.isspace() for ch in raw):
+        logger.warning(
+            "Ignoring invalid %s (URL must not contain whitespace)",
+            SEMANTIC_SERVER_URL_ENV,
+        )
+        return None
+    try:
+        parsed = urlparse(raw)
+        _ = parsed.port
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid %s (malformed URL or port)",
+            SEMANTIC_SERVER_URL_ENV,
+        )
+        return None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        logger.warning(
+            "Ignoring invalid %s (expected http/https base URL without credentials, query, or fragment)",
+            SEMANTIC_SERVER_URL_ENV,
+        )
+        return None
+    # Normalize the scheme to lowercase so downstream HTTPS checks match HTTPS:// URLs.
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+
+
+def get_semantic_model_ownership(name: str, namespace: str) -> str:
+    """Classify a ``SemanticModel`` CR for the MCP ownership gate.
+
+    Returns:
+        ``OWNERSHIP_MANAGED`` if the CR carries the MCP ownership label,
+        ``OWNERSHIP_UNMANAGED`` if it exists without the label, or
+        ``OWNERSHIP_MISSING`` if no such CR exists.
+
+    Unexpected Kubernetes/network failures (including 401/403 and 5xx) propagate
+    to the caller's error mapper so failures stay fail-closed and diagnostic.
+    """
+    try:
+        api = get_custom_objects_api()
+        obj = api.get_namespaced_custom_object(
+            group=SEMANTIC_MODEL_GROUP,
+            version=SEMANTIC_MODEL_VERSION,
+            namespace=namespace,
+            plural=SEMANTIC_MODEL_PLURAL,
+            name=name,
+            _request_timeout=K8S_TIMEOUT,
+        )
+        labels = (obj or {}).get("metadata", {}).get("labels", {}) or {}
+        managed = labels.get(MCP_MANAGED_LABEL) == MCP_MANAGED_VALUE
+        return OWNERSHIP_MANAGED if managed else OWNERSHIP_UNMANAGED
+    except Exception as e:
+        from kubeflow_mcp.common.types import is_k8s_not_found
+
+        if is_k8s_not_found(e):
+            return OWNERSHIP_MISSING
+        raise
 
 
 _SPARK_CONNECT_GROUP = "sparkoperator.k8s.io"

@@ -88,6 +88,25 @@ KATIB_EXPERIMENT: dict[str, Any] = {
     "status": {"trials": 0},
 }
 
+# What a GET of one SemanticModel CR returns, so update_semantic_model and
+# delete_semantic_model can verify ownership and build previews against a real shape.
+SEMANTIC_MODEL: dict[str, Any] = {
+    "apiVersion": "semantic.ossie.io/v1alpha1",
+    "kind": "SemanticModel",
+    "metadata": {
+        "name": "retail",
+        "namespace": "default",
+        "uid": "uid-retail",
+        "resourceVersion": "1",
+        "labels": {"kubeflow-mcp/managed-by": "mcp"},
+    },
+    "spec": {
+        "connection": {"catalog": "iceberg", "database": "retail_db"},
+        "ossie": {"name": "retail", "datasets": [{"name": "orders", "source": "orders"}]},
+    },
+    "status": {"modelVersion": "v1", "conditions": []},
+}
+
 
 @dataclass
 class FakeKubernetes:
@@ -105,6 +124,8 @@ class FakeKubernetes:
             body = copy.deepcopy(RUNTIME)
         elif method == "GET" and params.get("plural") == "experiments" and "name" in params:
             body = copy.deepcopy(KATIB_EXPERIMENT)
+        elif method == "GET" and params.get("plural") == "semanticmodels" and "name" in params:
+            body = copy.deepcopy(SEMANTIC_MODEL)
         elif method == "GET" and params.get("plural") == "trials":
             body = {"items": []}
         if not async_req or isinstance(body, MagicMock):

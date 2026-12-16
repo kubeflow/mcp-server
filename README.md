@@ -17,7 +17,7 @@ The Kubeflow MCP Server exposes Kubeflow operations as [Model Context Protocol (
 - **Security-First**: Persona gating (`readonly` by default), namespace allowlists, input validation, and Bearer/JWT HTTP auth
 - **Multi-Platform**: Auto-detects OpenShift, EKS, and GKE with platform-specific guidance
 - **Token-Efficient**: Progressive and semantic tool modes compress tools into 2–3 meta-tools
-- **Modular Clients**: Load only what you need (`trainer`, `spark`, `pipelines`, `optimizer`; planned: `hub`)
+- **Modular Clients**: Load only what you need (`trainer`, `spark`, `pipelines`, `optimizer`, `semantic`; planned: `hub`)
 
 ## Demo
 
@@ -190,6 +190,19 @@ Requires Katib v0.19 on the cluster, and the `katib.kubeflow.org/metrics-collect
 
 Katib has no pause: lowering `parallel_trial_count` makes Katib delete trials, newest first and whatever their state, so `update_hpo_experiment` is destructive and its preview lists those trials. See `optimizer://guides/hpo-patterns`.
 
+### Semantic Operator (`--clients semantic` — 11 tools)
+
+Requires [Kubeflow Semantic Operator](https://github.com/kubeflow/semantic-operator) (`semantic.ossie.io/v1alpha1` `SemanticModel` CRD) on the cluster. Query-plane tools additionally require `KUBEFLOW_MCP_SEMANTIC_SERVER_URL`. (`--clients semantic` enables the Semantic Operator client and is independent of `--mode semantic` tool search.)
+
+| Phase | Tools | Description |
+|-------|-------|-------------|
+| **Discovery** | `list_semantic_models`, `get_semantic_model` | Browse `SemanticModel` CRs, datasets, metrics, governance, views, bindings, and conditions |
+| **Monitoring** | `check_semantic_drift`, `get_semantic_model_events` | Check physical schema drift (`DriftDetected`) and operator reconciliation events |
+| **Lifecycle** | `create_semantic_model`, `update_semantic_model`, `delete_semantic_model` | Create, update (replace), and delete MCP-managed `SemanticModel` CRs with preview confirmation |
+| **Query** | `list_semantic_metrics`, `list_semantic_dimensions`, `preview_semantic_sql`, `query_semantic_metric` | Ground certified metrics/dimensions, dry-run compile governed SQL, and run bounded queries |
+
+Replacing `views` via `update_semantic_model` causes the operator to drop removed SQL views in the warehouse, so both `update_semantic_model` and `delete_semantic_model` are marked destructive and reserved for `ml-engineer` and above. See `semantic://guides/workflow-patterns`.
+
 ## Personas & Configuration
 
 `--persona` controls which tools are exposed. Each level includes all tools from the level above it:
@@ -207,7 +220,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 
 | Flag | Values / Default | Description |
 |------|------------------|-------------|
-| `--clients` | `trainer`, `spark`, `pipelines`, `optimizer` *(default: `trainer`)* | Comma-separated client modules to enable |
+| `--clients` | `trainer`, `spark`, `pipelines`, `optimizer`, `semantic` *(default: `trainer`)* | Comma-separated client modules to enable |
 | `--persona` | `readonly` \| `data-scientist` \| `ml-engineer` \| `platform-admin` | Tool access persona |
 | `--mode` | `full` \| `progressive` \| `semantic` | `progressive` (3 meta-tools) and `semantic` (2 meta-tools) reduce token usage |
 | `--instruction-tier` | `full` \| `compact` \| `minimal` | Agent instruction verbosity |
@@ -237,6 +250,11 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `KUBEFLOW_MCP_PIPELINES_URL` | _(auto)_ | Override Kubeflow Pipelines endpoint URL |
 | `KUBEFLOW_MCP_PIPELINES_TOKEN` | _(auto)_ | Override Kubeflow Pipelines auth token |
 | `KUBEFLOW_MCP_PIPELINES_NAMESPACE` | _(auto)_ | Override Kubeflow Pipelines namespace |
+| `KUBEFLOW_MCP_SEMANTIC_NAMESPACE` | _(auto)_ | Override default namespace for `SemanticModel` CRD operations |
+| `KUBEFLOW_MCP_SEMANTIC_SERVER_URL` | _(none)_ | Optional Semantic Server REST base URL (`http`/`https`) for query-plane tools |
+| `KUBEFLOW_MCP_SEMANTIC_TOKEN` | _(none)_ | Bearer JWT for Semantic Server (JWT auth mode; requires `https://` URL) |
+| `KUBEFLOW_MCP_SEMANTIC_USER` | _(none)_ | Caller user sent via `X-Semantic-User` (header auth mode; requires `https://` URL) |
+| `KUBEFLOW_MCP_SEMANTIC_ROLE` | _(none)_ | Caller role sent via `X-Semantic-Role` (header auth mode; requires `https://` URL) |
 | `LOG_FORMAT` / `LOG_LEVEL` | `auto` / `INFO` | Logging format and level |
 
 `KUBEFLOW_MCP_JWT_ISSUER` and `KUBEFLOW_MCP_JWT_AUDIENCE` are required with `KUBEFLOW_MCP_JWKS_URI`; the server refuses to start without them.
