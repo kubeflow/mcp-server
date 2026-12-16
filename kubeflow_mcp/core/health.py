@@ -77,6 +77,11 @@ def get_server_logs(
         JSON with {logs: [{timestamp, level, message}]}
     """
     try:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return ToolError(
+                error=f"limit must be an integer, got {limit!r}",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            ).model_dump()
         if limit < 1:
             return ToolError(
                 error=f"limit must be >= 1, got {limit}",
