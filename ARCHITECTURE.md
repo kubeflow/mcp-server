@@ -292,6 +292,14 @@ rules:
   - apiGroups: ["trainer.kubeflow.org"]
     resources: ["clustertrainingruntimes"]
     verbs: ["list", "get", "create", "delete", "patch"]
+
+  # Optional Semantic Operator client (--clients semantic):
+  # read-only needs list/get (+ core events); create needs create;
+  # update_semantic_model sends a replacement (get + update);
+  # delete_semantic_model needs get + delete.
+  - apiGroups: ["semantic.ossie.io"]
+    resources: ["semanticmodels"]
+    verbs: ["list", "get", "create", "update", "delete"]
 ```
 
 #### Read-Only ClusterRole

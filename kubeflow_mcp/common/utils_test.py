@@ -499,6 +499,7 @@ class TestSemanticHelpers:
             ("   ", None),
             ("http://semantic-server.kubeflow:8080", "http://semantic-server.kubeflow:8080"),
             ("https://semantic.example.com/api/", "https://semantic.example.com/api"),
+            ("HTTPS://semantic.example.com/api/", "https://semantic.example.com/api"),
             ("file:///etc/passwd", None),
             ("ftp://semantic.example.com", None),
             ("https://user:pass@semantic.example.com", None),

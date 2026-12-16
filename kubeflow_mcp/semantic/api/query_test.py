@@ -14,6 +14,7 @@
 
 """Tests for Semantic Server REST query-plane tools."""
 
+import http.client
 import io
 import json
 import urllib.request
@@ -360,3 +361,59 @@ class TestSemanticQueryTools:
         assert res["success"] is True
         assert res["data"]["truncated"] is True
         assert len(json.dumps(res, separators=(",", ":"))) <= _common.MAX_QUERY_CHARS
+
+    def test_rejects_bearer_token_over_plain_http_and_accepts_uppercase_https(
+        self,
+        semantic_apis: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(SEMANTIC_SERVER_URL_ENV, "http://semantic.internal:8080")
+        monkeypatch.setenv(SEMANTIC_TOKEN_ENV, "jwt-secret")
+        opener = _mock_opener(monkeypatch, AssertionError("must not open HTTP request with token"))
+
+        res = list_semantic_metrics("retail")
+
+        assert res["error_code"] == "VALIDATION_ERROR"
+        assert "https://" in res["error"]
+        opener.open.assert_not_called()
+
+        # Uppercase HTTPS is normalized and sends the bearer token normally.
+        monkeypatch.setenv(SEMANTIC_SERVER_URL_ENV, "HTTPS://semantic.example.com/")
+        _mock_opener(
+            monkeypatch,
+            lambda req, timeout: FakeJsonResponse({"model": "retail", "metrics": []}),
+        )
+        ok = list_semantic_metrics("retail")
+        assert ok["success"] is True
+
+    def test_maps_incomplete_read_on_body_and_error_body_to_tool_error(
+        self,
+        semantic_apis: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(SEMANTIC_SERVER_URL_ENV, "https://semantic.example.com")
+
+        class _BrokenResp(FakeJsonResponse):
+            def read(self, size: int | None = -1) -> bytes:
+                raise http.client.IncompleteRead(b"partial")
+
+        _mock_opener(monkeypatch, lambda req, timeout: _BrokenResp(b""))
+        res1 = list_semantic_metrics("retail")
+        assert res1["success"] is False
+        assert res1["error_code"] == "SDK_ERROR"
+
+        class _BrokenErrBody:
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"err")
+
+        http_err = HTTPError(
+            "https://semantic.example.com/v1/models/retail/metrics",
+            502,
+            "Bad Gateway",
+            {},
+            _BrokenErrBody(),  # type: ignore[arg-type]
+        )
+        _mock_opener(monkeypatch, http_err)
+        res2 = list_semantic_metrics("retail")
+        assert res2["success"] is False
+        assert res2["error_code"] == "SDK_ERROR"

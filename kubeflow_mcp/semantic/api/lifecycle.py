@@ -118,11 +118,9 @@ def _validate_extensions(
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
         roles = governance.get("roles")
-        if roles is not None and (
-            not isinstance(roles, list) or any(not isinstance(r, dict) for r in roles)
-        ):
+        if not isinstance(roles, list) or any(not isinstance(r, dict) for r in roles):
             return ToolError(
-                error="governance.roles must be a list of role policy objects",
+                error="governance.roles is required and must be a list of role policy objects",
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
     for field_name, val in (
@@ -268,6 +266,49 @@ def create_semantic_model(
         ).model_dump()
 
 
+def _check_view_database_migration(
+    name: str,
+    current_dict: dict[str, Any],
+    connection: dict[str, Any] | None,
+    views: list[dict[str, Any]] | None,
+) -> ToolError | None:
+    """Prevent silently changing ``viewDatabase`` while governed views remain declared."""
+    current_spec = current_dict.get("spec") or {}
+    effective_views_after = views if views is not None else (current_spec.get("views") or [])
+    if connection is None or not effective_views_after:
+        return None
+    old_view_db = (current_spec.get("connection") or {}).get("viewDatabase") or "semantic_views"
+    new_view_db = connection.get("viewDatabase") or "semantic_views"
+    if old_view_db == new_view_db:
+        return None
+    return ToolError(
+        error=(
+            f"Cannot change connection.viewDatabase from '{old_view_db}' to "
+            f"'{new_view_db}' while governed views are declared on SemanticModel '{name}'"
+        ),
+        error_code=ErrorCode.VALIDATION_ERROR,
+        hint=(
+            f"Preserve viewDatabase='{old_view_db}' in connection, or remove views "
+            "(views=[]) first so the operator drops old views before migrating"
+        ),
+    )
+
+
+def _build_replacement_manifest(
+    current_dict: dict[str, Any], patch_spec: dict[str, Any]
+) -> dict[str, Any]:
+    """Replace supplied top-level spec blocks while preserving untouched blocks and RV."""
+    replacement = copy.deepcopy(current_dict)
+    replacement.setdefault("apiVersion", CRD_API_VERSION)
+    replacement.setdefault("kind", CRD_KIND)
+    replacement_spec = dict(replacement.get("spec") or {})
+    for key, value in patch_spec.items():
+        replacement_spec[key] = copy.deepcopy(value)
+    replacement["spec"] = replacement_spec
+    replacement.pop("status", None)
+    return replacement
+
+
 def update_semantic_model(
     name: str,
     connection: dict[str, Any] | None = None,
@@ -335,11 +376,21 @@ def update_semantic_model(
         assert ns_err is not None
         return ns_err.model_dump()
 
-    api = get_custom_objects_api()
+    try:
+        api = get_custom_objects_api()
+    except Exception as e:
+        return semantic_k8s_error(
+            e, f"update SemanticModel '{name}' in namespace '{ns}'"
+        ).model_dump()
+
     current_dict, auth_err = get_authorized_semantic_model(name, ns, action="updated", api=api)
     if auth_err is not None or current_dict is None:
         assert auth_err is not None
         return auth_err.model_dump()
+
+    view_db_err = _check_view_database_migration(name, current_dict, connection, views)
+    if view_db_err is not None:
+        return view_db_err.model_dump()
 
     current_summary = semantic_model_summary(current_dict)
 
@@ -360,17 +411,7 @@ def update_semantic_model(
             },
         ).model_dump()
 
-    # Replace each supplied top-level spec block completely (rather than JSON Merge Patch,
-    # which would keep omitted nested keys) while preserving untouched spec blocks and the
-    # authorized snapshot's metadata.resourceVersion for optimistic concurrency.
-    replacement = copy.deepcopy(current_dict)
-    replacement.setdefault("apiVersion", CRD_API_VERSION)
-    replacement.setdefault("kind", CRD_KIND)
-    replacement_spec = dict(replacement.get("spec") or {})
-    for key, value in patch_spec.items():
-        replacement_spec[key] = copy.deepcopy(value)
-    replacement["spec"] = replacement_spec
-    replacement.pop("status", None)
+    replacement = _build_replacement_manifest(current_dict, patch_spec)
 
     try:
         updated = api.replace_namespaced_custom_object(
@@ -430,7 +471,13 @@ def delete_semantic_model(
         assert ns_err is not None
         return ns_err.model_dump()
 
-    api = get_custom_objects_api()
+    try:
+        api = get_custom_objects_api()
+    except Exception as e:
+        return semantic_k8s_error(
+            e, f"delete SemanticModel '{name}' in namespace '{ns}'"
+        ).model_dump()
+
     current_dict, auth_err = get_authorized_semantic_model(name, ns, action="deleted", api=api)
     if auth_err is not None or current_dict is None:
         assert auth_err is not None

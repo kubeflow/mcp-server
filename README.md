@@ -198,7 +198,7 @@ Requires [Kubeflow Semantic Operator](https://github.com/kubeflow/semantic-opera
 |-------|-------|-------------|
 | **Discovery** | `list_semantic_models`, `get_semantic_model` | Browse `SemanticModel` CRs, datasets, metrics, governance, views, bindings, and conditions |
 | **Monitoring** | `check_semantic_drift`, `get_semantic_model_events` | Check physical schema drift (`DriftDetected`) and operator reconciliation events |
-| **Lifecycle** | `create_semantic_model`, `update_semantic_model`, `delete_semantic_model` | Create, patch, and delete MCP-managed `SemanticModel` CRs with preview confirmation |
+| **Lifecycle** | `create_semantic_model`, `update_semantic_model`, `delete_semantic_model` | Create, update (replace), and delete MCP-managed `SemanticModel` CRs with preview confirmation |
 | **Query** | `list_semantic_metrics`, `list_semantic_dimensions`, `preview_semantic_sql`, `query_semantic_metric` | Ground certified metrics/dimensions, dry-run compile governed SQL, and run bounded queries |
 
 ## Personas & Configuration

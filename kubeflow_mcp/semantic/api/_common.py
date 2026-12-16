@@ -14,6 +14,7 @@
 
 """Shared validation, ownership, error mapping, and REST helpers for semantic tools."""
 
+import http.client
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import re
 import urllib.request
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import (
@@ -172,8 +174,8 @@ def get_authorized_semantic_model(
     Returning the checked snapshot ensures subsequent update/delete operations bind
     to the same ``uid`` and ``resourceVersion`` that passed authorization (no TOCTOU).
     """
-    client = api if api is not None else get_custom_objects_api()
     try:
+        client = api if api is not None else get_custom_objects_api()
         raw = client.get_namespaced_custom_object(
             group=CRD_GROUP,
             version=CRD_VERSION,
@@ -313,12 +315,26 @@ _HTTP_ERROR_CODES: dict[int, str] = {
 }
 
 
-def _build_semantic_headers(has_body: bool) -> dict[str, str]:
+def _build_semantic_headers(
+    base_url: str, has_body: bool
+) -> tuple[dict[str, str] | None, ToolError | None]:
     headers: dict[str, str] = {"Accept": "application/json"}
     if has_body:
         headers["Content-Type"] = "application/json"
     token = os.environ.get(SEMANTIC_TOKEN_ENV, "").strip()
     if token:
+        if urlparse(base_url).scheme != "https":
+            return None, ToolError(
+                error=(
+                    f"Refusing to send {SEMANTIC_TOKEN_ENV} over plain HTTP "
+                    f"({SEMANTIC_SERVER_URL_ENV} must use https:// when a bearer token is set)"
+                ),
+                error_code=ErrorCode.VALIDATION_ERROR,
+                hint=(
+                    f"Configure an https:// {SEMANTIC_SERVER_URL_ENV} or unset "
+                    f"{SEMANTIC_TOKEN_ENV} for unauthenticated in-cluster HTTP"
+                ),
+            )
         headers["Authorization"] = f"Bearer {token}"
     user = os.environ.get(SEMANTIC_USER_ENV, "").strip()
     if user:
@@ -326,13 +342,13 @@ def _build_semantic_headers(has_body: bool) -> dict[str, str]:
     role = os.environ.get(SEMANTIC_ROLE_ENV, "").strip()
     if role:
         headers[SEMANTIC_ROLE_HEADER] = role
-    return headers
+    return headers, None
 
 
 def _map_http_error(exc: HTTPError) -> ToolError:
     try:
         err_body = exc.read(4096) if hasattr(exc, "read") else b""
-    except OSError:
+    except (OSError, http.client.HTTPException):
         err_body = b""
     message = _extract_error_message(err_body, f"HTTP {exc.code} {exc.reason}")
     code = _HTTP_ERROR_CODES.get(exc.code, ErrorCode.SDK_ERROR)
@@ -352,10 +368,14 @@ def semantic_server_request(
             error=f"{SEMANTIC_SERVER_URL_ENV} is not configured on the MCP server",
             error_code=ErrorCode.VALIDATION_ERROR,
             hint=(
-                f"Set {SEMANTIC_SERVER_URL_ENV} (e.g. http://semantic-server.kubeflow:8080) "
+                f"Set {SEMANTIC_SERVER_URL_ENV} (e.g. https://semantic-server.kubeflow:8443) "
                 "on the server host to enable Semantic Operator query tools"
             ),
         )
+
+    headers, header_err = _build_semantic_headers(base_url, body is not None)
+    if header_err is not None or headers is None:
+        return None, header_err
 
     payload_bytes = (
         json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
@@ -363,7 +383,7 @@ def semantic_server_request(
     req = urllib.request.Request(
         f"{base_url}{path}",
         data=payload_bytes,
-        headers=_build_semantic_headers(body is not None),
+        headers=headers,
         method=method,
     )
     opener = urllib.request.build_opener(_NoRedirectHandler())
@@ -391,7 +411,7 @@ def semantic_server_request(
         return None, ToolError(
             error=f"Semantic Server request timed out: {e}", error_code=ErrorCode.TIMEOUT
         )
-    except (URLError, OSError) as e:
+    except (URLError, OSError, UnicodeError, http.client.HTTPException) as e:
         logger.warning("Semantic Server request %s %s failed: %s", method, path, e)
         return None, ToolError(
             error=f"Could not reach Semantic Server: {e}",

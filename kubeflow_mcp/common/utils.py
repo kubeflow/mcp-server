@@ -461,7 +461,8 @@ def get_semantic_server_url() -> str | None:
             SEMANTIC_SERVER_URL_ENV,
         )
         return None
-    return raw.rstrip("/")
+    # Normalize the scheme to lowercase so downstream HTTPS checks match HTTPS:// URLs.
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
 
 def get_semantic_model_ownership(name: str, namespace: str) -> str:

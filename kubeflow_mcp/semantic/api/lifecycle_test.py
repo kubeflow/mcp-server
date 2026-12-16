@@ -172,12 +172,17 @@ class TestUpdateSemanticModel:
 
         semantic_apis.custom.replace_namespaced_custom_object.side_effect = fake_replace
 
-        # Replace connection (omitting viewDatabase), ossie (omitting metrics), and governance ({}).
+        # Replace connection (preserving viewDatabase so views stay intact), ossie (omitting
+        # metrics), and governance (with required roles list, omitting defaultRole/external).
         res = update_semantic_model(
             name="retail",
-            connection={"catalog": "trino", "database": "sales_db"},
+            connection={
+                "catalog": "trino",
+                "database": "sales_db",
+                "viewDatabase": "semantic_views",
+            },
             ossie={"name": "retail", "datasets": [{"name": "orders", "source": "orders"}]},
-            governance={},
+            governance={"roles": []},
             confirmed=True,
         )
 
@@ -187,9 +192,10 @@ class TestUpdateSemanticModel:
         assert semantic_apis.custom.get_namespaced_custom_object.call_count == 1
         assert stored["metadata"]["resourceVersion"] == "99"
         # Omitted nested fields were removed rather than merge-retained.
-        assert "viewDatabase" not in stored["spec"]["connection"]
         assert "metrics" not in stored["spec"]["ossie"]
-        assert stored["spec"]["governance"] == {}
+        assert stored["spec"]["governance"] == {"roles": []}
+        assert "defaultRole" not in stored["spec"]["governance"]
+        assert "external" not in stored["spec"]["governance"]
         # Untouched top-level spec blocks are preserved.
         assert stored["spec"]["views"] == [
             {
@@ -200,6 +206,65 @@ class TestUpdateSemanticModel:
                 "role": "analyst",
             }
         ]
+
+    def test_rejects_empty_governance_and_view_database_shift_with_active_views(
+        self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "kubeflow_mcp.semantic.api._common.get_effective_persona", lambda: "ml-engineer"
+        )
+        # Empty governance object lacks CRD-required 'roles'.
+        assert (
+            create_semantic_model(
+                name="retail",
+                connection=sample_connection(),
+                ossie=sample_ossie(),
+                governance={},
+            )["error_code"]
+            == "VALIDATION_ERROR"
+        )
+        assert (
+            update_semantic_model(name="retail", governance={})["error_code"] == "VALIDATION_ERROR"
+        )
+
+        # Changing viewDatabase while views are declared would orphan views.
+        stored = make_semantic_model("retail", managed=True)
+        stored["spec"]["connection"]["viewDatabase"] = "custom_views"
+        semantic_apis.custom.get_namespaced_custom_object.return_value = stored
+        shifted = update_semantic_model(
+            name="retail",
+            connection={"catalog": "iceberg", "database": "retail_db"},
+            confirmed=True,
+        )
+        assert shifted["error_code"] == "VALIDATION_ERROR"
+        assert "viewDatabase" in shifted["error"]
+        semantic_apis.custom.replace_namespaced_custom_object.assert_not_called()
+
+        # Clearing views at the same time permits changing viewDatabase cleanly.
+        semantic_apis.custom.replace_namespaced_custom_object.return_value = stored
+        migrated = update_semantic_model(
+            name="retail",
+            connection={"catalog": "iceberg", "database": "retail_db"},
+            views=[],
+            confirmed=True,
+        )
+        assert migrated["success"] is True
+
+    def test_maps_k8s_client_construction_errors_to_tool_error(
+        self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "kubeflow_mcp.semantic.api.lifecycle.get_custom_objects_api",
+            lambda: (_ for _ in ()).throw(RuntimeError("kubeconfig unreadable")),
+        )
+
+        upd = update_semantic_model(name="retail", connection=sample_connection())
+        assert upd["success"] is False
+        assert upd["error_code"] == "KUBERNETES_ERROR"
+
+        dele = delete_semantic_model(name="retail")
+        assert dele["success"] is False
+        assert dele["error_code"] == "KUBERNETES_ERROR"
 
     def test_blocks_non_admin_on_unmanaged_model_and_concurrent_conflict(
         self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
