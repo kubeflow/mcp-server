@@ -8,7 +8,7 @@ from kubeflow_mcp.trainer.api import training
 
 @pytest.mark.parametrize(
     "key",
-    ["1bad", "has-dash", "has space", "def", "import", "", "a.b", "name!"],
+    ["1bad", "has-dash", "has space", "def", "import", "", "a.b", "name!", "__debug__"],
 )
 def test_validate_func_args_rejects_non_identifier_keys(key):
     err = training._validate_func_args({key: 1})
@@ -25,9 +25,10 @@ def test_validate_func_args_rejects_non_dict():
     assert isinstance(training._validate_func_args([("lr", 1)]), ToolError)
 
 
-def test_make_train_func_refuses_non_identifier_key():
+@pytest.mark.parametrize("key", ["has space", "__debug__"])
+def test_make_train_func_refuses_non_identifier_key(key):
     with pytest.raises(ValueError, match="parameter name"):
-        training._make_train_func("pass", func_args={"has space": 1})
+        training._make_train_func("pass", func_args={key: 1})
 
 
 def test_make_train_func_still_builds_for_valid_keys():

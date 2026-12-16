@@ -212,8 +212,17 @@ def _get_script_dir() -> str:
 
 
 def _is_parameter_name(key: Any) -> bool:
-    """True when *key* can name a keyword parameter of the generated ``train``."""
-    return isinstance(key, str) and key.isidentifier() and not keyword.iskeyword(key)
+    """True when *key* can name a keyword parameter of the generated ``train``.
+
+    ``__debug__`` is an identifier and not a keyword, but Python forbids assigning
+    to it, so ``def train(__debug__=None)`` fails to compile; reject it here too.
+    """
+    return (
+        isinstance(key, str)
+        and key.isidentifier()
+        and not keyword.iskeyword(key)
+        and key != "__debug__"
+    )
 
 
 def _validate_func_args(func_args: Any) -> ToolError | None:
