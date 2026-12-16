@@ -28,7 +28,13 @@ from kubeflow_mcp.common.constants import (
     ErrorCode,
 )
 from kubeflow_mcp.common.huggingface import is_confirmed_missing as _is_confirmed_missing
-from kubeflow_mcp.common.types import ToolError, ToolResponse, exception_details, is_k8s_forbidden
+from kubeflow_mcp.common.types import (
+    ToolError,
+    ToolResponse,
+    exception_details,
+    has_k8s_status,
+    is_k8s_forbidden,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -285,6 +291,11 @@ def _check_trainer_crd(
         if is_k8s_forbidden(e):
             raise
         checks["trainer_crd"] = {"status": "fail", "error": str(e)}
+        if not has_k8s_status(e, 404):
+            logger.warning("pre_flight: cannot read the Trainer CRD", exc_info=True)
+            checks["trainer_api_version"] = {"status": "fail", "error": "CRD could not be read"}
+            blockers.append(f"Cannot check Kubeflow Trainer CRD: {e}")
+            return False
         checks["trainer_api_version"] = {"status": "fail", "error": "CRD not found"}
         blockers.append(
             "Kubeflow Trainer CRD not installed. "
