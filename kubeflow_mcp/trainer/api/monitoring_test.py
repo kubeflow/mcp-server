@@ -1428,6 +1428,53 @@ class TestWaitForTraining:
         assert "polling_interval must be strictly less than timeout_seconds" in res_clamped["error"]
         mock_client_fn.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("kwargs", "expected_field"),
+        [
+            ({"timeout_seconds": True}, "timeout_seconds"),
+            ({"timeout_seconds": False}, "timeout_seconds"),
+            ({"timeout_seconds": 10.5}, "timeout_seconds"),
+            ({"timeout_seconds": "600"}, "timeout_seconds"),
+            ({"timeout_seconds": None}, "timeout_seconds"),
+            ({"polling_interval": True}, "polling_interval"),
+            ({"polling_interval": False}, "polling_interval"),
+            ({"polling_interval": 2.5}, "polling_interval"),
+            ({"polling_interval": "5"}, "polling_interval"),
+            ({"polling_interval": None}, "polling_interval"),
+        ],
+    )
+    def test_invalid_wait_bound_types_rejected_before_namespace_and_breaker(
+        self, kwargs: dict[str, object], expected_field: str
+    ) -> None:
+        wrapped = _audit_wrap(wait_for_training)
+        breaker = get_breaker("wait_for_training")
+        with (
+            patch(PATCH_NS_CHECK) as mock_ns_check,
+            patch(PATCH_CLIENT) as mock_client_fn,
+        ):
+            for _ in range(5):
+                result = wrapped(name="my-job", **kwargs)
+                assert result["success"] is False
+                assert result["error_code"] == "VALIDATION_ERROR"
+                assert expected_field in result["error"]
+
+        mock_ns_check.assert_not_called()
+        mock_client_fn.assert_not_called()
+        assert breaker.state == CircuitState.CLOSED
+        assert breaker.failure_count == 0
+
+    def test_wait_bounds_checked_before_namespace_policy(self) -> None:
+        with (
+            patch(PATCH_NS_CHECK) as mock_ns_check,
+            patch(PATCH_CLIENT) as mock_client_fn,
+        ):
+            result = wait_for_training("my-job", timeout_seconds=0, polling_interval=2)
+
+        assert result["success"] is False
+        assert result["error_code"] == "VALIDATION_ERROR"
+        mock_ns_check.assert_not_called()
+        mock_client_fn.assert_not_called()
+
 
 @pytest.mark.parametrize("status", ["Created", "Running"])
 @pytest.mark.parametrize("blocked", [False, True])
