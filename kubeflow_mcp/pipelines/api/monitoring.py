@@ -22,7 +22,7 @@ import urllib.request
 from collections import deque
 from typing import Any, NamedTuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import ToolError, ToolResponse
@@ -349,6 +349,74 @@ def _apply_archived_result(entry: dict[str, Any], archived: _ArchivedLogResult) 
         entry["error"] = "pod no longer exists"
 
 
+_CREATEDAT_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:$|[T\s])")
+
+
+def _format_createdat(created_at: str | None) -> str | None:
+    """Extract ``YYYY-MM-DD`` for KFP UI's date-partitioned archive key."""
+    if not isinstance(created_at, str):
+        return None
+    match = _CREATEDAT_DATE_RE.match(created_at.strip())
+    return match.group(1) if match else None
+
+
+def _expected_content_length(headers: Any) -> int | None:
+    raw_len = (headers or {}).get("Content-Length")
+    if raw_len is None:
+        return None
+    try:
+        parsed_len = int(str(raw_len).strip())
+    except ValueError:
+        return None
+    return parsed_len if parsed_len >= 0 else None
+
+
+def _read_archive_stream(
+    resp: Any, tail_lines: int, run_id: str, namespace: str, pod: str
+) -> _ArchivedLogResult:
+    headers = getattr(resp, "headers", None) or {}
+    content_type = headers.get("Content-Type", "").lower()
+    if any(html_type in content_type for html_type in ("text/html", "application/xhtml")):
+        logger.debug("Ignoring HTML response from archived log endpoint for pod %s", pod)
+        return _ArchivedLogResult(logs=None)
+
+    window: deque[str] = deque(maxlen=tail_lines)
+    bytes_read = 0
+    while bytes_read < MAX_ARCHIVED_LOG_BYTES:
+        raw_line = resp.readline(MAX_ARCHIVED_LOG_BYTES - bytes_read)
+        if not raw_line:
+            break
+        bytes_read += len(raw_line)
+        window.append(raw_line.decode("utf-8", errors="replace"))
+
+    expected_len = _expected_content_length(headers)
+    if (
+        expected_len is not None
+        and bytes_read < expected_len
+        and bytes_read < MAX_ARCHIVED_LOG_BYTES
+    ):
+        logger.warning(
+            "Archived log response ended early (%s/%s bytes) for run_id=%s namespace=%s pod=%s",
+            bytes_read,
+            expected_len,
+            run_id,
+            namespace,
+            pod,
+        )
+        return _ArchivedLogResult(
+            logs=None,
+            error=(
+                f"pod no longer exists; archived log stream ended early "
+                f"({bytes_read}/{expected_len} bytes) — retry or check {PIPELINES_UI_URL_ENV}"
+            ),
+        )
+
+    archive_truncated = bytes_read >= MAX_ARCHIVED_LOG_BYTES and (
+        bool(resp.read(1)) or (expected_len is not None and expected_len > bytes_read)
+    )
+    return _ArchivedLogResult(logs="".join(window), archive_truncated=archive_truncated)
+
+
 def _read_archived_pod_log(
     pod: str,
     run_id: str,
@@ -368,14 +436,15 @@ def _read_archived_pod_log(
     if not resolved_url:
         return _ArchivedLogResult(logs=None)
     params: dict[str, str] = {"podname": pod, "runid": run_id, "podnamespace": namespace}
-    if created_at:
-        params["createdat"] = created_at
+    createdat_date = _format_createdat(created_at)
+    if createdat_date:
+        params["createdat"] = createdat_date
     url = f"{resolved_url}/k8s/pod/logs?{urlencode(params)}"
     headers: dict[str, str] = {"Accept": "text/plain"}
     token = os.environ.get(PIPELINES_TOKEN_ENV, "").strip()
     token_withheld = False
     if token:
-        if resolved_url.startswith("https://"):
+        if urlparse(resolved_url).scheme == "https":
             headers["Authorization"] = f"Bearer {token}"
         else:
             token_withheld = True
@@ -421,20 +490,7 @@ def _read_archived_pod_log(
                         f"check {PIPELINES_UI_URL_ENV} health"
                     ),
                 )
-            content_type = (getattr(resp, "headers", None) or {}).get("Content-Type", "").lower()
-            if any(html_type in content_type for html_type in ("text/html", "application/xhtml")):
-                logger.debug("Ignoring HTML response from archived log endpoint for pod %s", pod)
-                return _ArchivedLogResult(logs=None)
-            window: deque[str] = deque(maxlen=tail_lines)
-            bytes_read = 0
-            while bytes_read < MAX_ARCHIVED_LOG_BYTES:
-                raw_line = resp.readline(MAX_ARCHIVED_LOG_BYTES - bytes_read)
-                if not raw_line:
-                    break
-                bytes_read += len(raw_line)
-                window.append(raw_line.decode("utf-8", errors="replace"))
-            archive_truncated = bytes_read >= MAX_ARCHIVED_LOG_BYTES and bool(resp.read(1))
-            return _ArchivedLogResult(logs="".join(window), archive_truncated=archive_truncated)
+            return _read_archive_stream(resp, tail_lines, run_id, namespace, pod)
     except HTTPError as e:
         if e.code == 404:
             logger.debug("No archived log found (HTTP 404) for pod %s", pod)
@@ -456,7 +512,7 @@ def _read_archived_pod_log(
                 f"check {PIPELINES_UI_URL_ENV} availability"
             ),
         )
-    except (URLError, OSError, TimeoutError, http.client.HTTPException) as e:
+    except (URLError, OSError, TimeoutError, UnicodeError, http.client.HTTPException) as e:
         logger.warning(
             "Archived log lookup failed for run_id=%s namespace=%s pod=%s: %s",
             run_id,
@@ -505,7 +561,9 @@ def _read_pod_logs(
             _apply_archived_result(entry, archived)
         else:
             try:
-                entry["logs"] = _read_pod_log(pod, namespace, tail_lines) or ""
+                # Cap per-pod live text immediately so multi-pod large lines stay memory-bounded.
+                raw_live = _read_pod_log(pod, namespace, tail_lines) or ""
+                entry["logs"] = truncate_log_output(raw_live, MAX_LOG_CHARS)
             except Exception as e:
                 status = getattr(e, "status", None)
                 if status == 404:

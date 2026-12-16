@@ -695,7 +695,7 @@ class TestGetPipelineLogsArchivedFallback:
             "podname": ["gone-pod"],
             "runid": [RUN_ID],
             "podnamespace": ["team-a"],
-            "createdat": ["2026-10-20T09:30:00+00:00"],
+            "createdat": ["2026-10-20"],
         }
         assert captured["headers"]["Authorization"] == "Bearer tok-123"
         assert captured["headers"]["Accept"] == "text/plain"
@@ -748,6 +748,64 @@ class TestGetPipelineLogsArchivedFallback:
 
         assert "HTTPS" in data["pods"][0]["error"]
         assert "get_pipeline_run" in data["hint"]
+
+    def test_uppercase_https_sends_bearer_token(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "HTTPS://kfp-ui.example.com/pipeline/")
+        monkeypatch.setenv(PIPELINES_TOKEN_ENV, "tok-upper")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+        captured_headers: dict[str, str] = {}
+
+        def fake_open(req: urllib.request.Request, timeout: int) -> _FakeHttpResponse:
+            captured_headers.update(dict(req.header_items()))
+            return _FakeHttpResponse(b"ok\n")
+
+        self._mock_opener(monkeypatch, fake_open)
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0]["logs"] == "ok\n"
+        assert captured_headers["Authorization"] == "Bearer tok-upper"
+
+    def test_unicode_error_and_short_content_length_contained_per_pod(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "RUNNING",
+            tasks=[
+                make_task("prep", pod="prep-node"),
+                make_task("train", pod="train-node"),
+            ],
+        )
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[make_pod("train-launcher", node="train-node", role="launcher")]
+        )
+        core_api.read_namespaced_pod_log.return_value = "live train log"
+
+        self._mock_opener(monkeypatch, UnicodeError("label too long"))
+        data_unicode = get_pipeline_logs(RUN_ID)["data"]
+        by_pod = {p["pod"]: p for p in data_unicode["pods"]}
+        assert by_pod["train-launcher"]["logs"] == "live train log"
+        assert "UnicodeError" in by_pod["prep-node"]["error"]
+
+        short_resp = _FakeHttpResponse(b"abc")
+        short_resp.headers["Content-Length"] = "100"
+        self._mock_opener(monkeypatch, lambda req, timeout: short_resp)
+        data_short = get_pipeline_logs(RUN_ID)["data"]
+        by_pod_short = {p["pod"]: p for p in data_short["pods"]}
+        assert by_pod_short["train-launcher"]["logs"] == "live train log"
+        assert "ended early" in by_pod_short["prep-node"]["error"]
 
     def test_live_pod_does_not_call_archived_endpoint(
         self,

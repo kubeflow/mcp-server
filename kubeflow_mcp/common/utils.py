@@ -282,7 +282,8 @@ def get_pipelines_ui_url() -> str | None:
             PIPELINES_UI_URL_ENV,
         )
         return None
-    return raw.rstrip("/")
+    # Normalize the scheme to lowercase so downstream HTTPS checks match HTTPS:// URLs.
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
 
 def get_pipelines_client(namespace: str) -> Any:

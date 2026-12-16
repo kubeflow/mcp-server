@@ -490,6 +490,7 @@ class TestGetPipelinesUiUrl:
         [
             ("http://ml-pipeline-ui.kubeflow:80", "http://ml-pipeline-ui.kubeflow:80"),
             ("https://kfp.example.com/pipeline/", "https://kfp.example.com/pipeline"),
+            ("HTTPS://kfp.example.com/pipeline/", "https://kfp.example.com/pipeline"),
             ("  https://kfp.example.com///  ", "https://kfp.example.com"),
         ],
     )
