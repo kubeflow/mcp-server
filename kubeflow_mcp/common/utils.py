@@ -259,7 +259,15 @@ def get_pipelines_ui_url() -> str | None:
             PIPELINES_UI_URL_ENV,
         )
         return None
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+        _ = parsed.port
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid %s (malformed URL or port)",
+            PIPELINES_UI_URL_ENV,
+        )
+        return None
     if (
         parsed.scheme not in ("http", "https")
         or not parsed.hostname

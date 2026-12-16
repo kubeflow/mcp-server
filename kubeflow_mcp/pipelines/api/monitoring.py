@@ -14,12 +14,13 @@
 
 """Monitoring tools for Kubeflow Pipelines runs."""
 
+import http.client
 import logging
 import os
 import re
 import urllib.request
 from collections import deque
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 
@@ -313,6 +314,41 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, fp)
 
 
+class _ArchivedLogResult(NamedTuple):
+    logs: str | None
+    archive_truncated: bool = False
+    error: str | None = None
+
+
+def _archive_auth_error(status: int, token_withheld: bool) -> str:
+    if token_withheld:
+        return (
+            f"pod no longer exists; archived log lookup rejected (HTTP {status}) because "
+            f"{PIPELINES_TOKEN_ENV} is only sent over HTTPS — use an https:// "
+            f"{PIPELINES_UI_URL_ENV}"
+        )
+    return (
+        f"pod no longer exists; archived log lookup unauthorized (HTTP {status}); "
+        f"check {PIPELINES_TOKEN_ENV} and KFP UI access permissions"
+    )
+
+
+def _apply_archived_result(entry: dict[str, Any], archived: _ArchivedLogResult) -> None:
+    if archived.logs is not None:
+        entry["logs"] = archived.logs
+        entry["source"] = "archived"
+        if archived.archive_truncated:
+            entry["archive_truncated"] = True
+            entry["note"] = (
+                f"Archived log exceeded {MAX_ARCHIVED_LOG_BYTES} bytes; showing lines from "
+                f"the first {MAX_ARCHIVED_LOG_BYTES} bytes rather than the final tail."
+            )
+    elif archived.error:
+        entry["error"] = archived.error
+    else:
+        entry["error"] = "pod no longer exists"
+
+
 def _read_archived_pod_log(
     pod: str,
     run_id: str,
@@ -320,31 +356,75 @@ def _read_archived_pod_log(
     tail_lines: int,
     *,
     base_url: str | None = None,
-) -> str | None:
+    created_at: str | None = None,
+) -> _ArchivedLogResult:
     """Fetch archived pod logs from the KFP UI ``/k8s/pod/logs`` endpoint when configured.
 
-    Returns the trailing ``tail_lines`` lines (bounded by ``MAX_ARCHIVED_LOG_BYTES``),
-    or ``None`` if no KFP UI URL is configured or archived logs are unavailable.
+    Returns an ``_ArchivedLogResult`` with trailing ``tail_lines`` lines (bounded by
+    ``MAX_ARCHIVED_LOG_BYTES``), ``archive_truncated`` if the archive exceeded the byte
+    cap, or an actionable error string when an operational lookup failure occurred.
     """
     resolved_url = base_url if base_url is not None else get_pipelines_ui_url()
     if not resolved_url:
-        return None
-    query = urlencode({"podname": pod, "runid": run_id, "podnamespace": namespace})
-    url = f"{resolved_url}/k8s/pod/logs?{query}"
+        return _ArchivedLogResult(logs=None)
+    params: dict[str, str] = {"podname": pod, "runid": run_id, "podnamespace": namespace}
+    if created_at:
+        params["createdat"] = created_at
+    url = f"{resolved_url}/k8s/pod/logs?{urlencode(params)}"
     headers: dict[str, str] = {"Accept": "text/plain"}
     token = os.environ.get(PIPELINES_TOKEN_ENV, "").strip()
+    token_withheld = False
     if token:
-        headers["Authorization"] = f"Bearer {token}"
+        if resolved_url.startswith("https://"):
+            headers["Authorization"] = f"Bearer {token}"
+        else:
+            token_withheld = True
+            logger.warning(
+                "Withholding %s for archived log lookup on non-HTTPS %s "
+                "(run_id=%s, namespace=%s, pod=%s)",
+                PIPELINES_TOKEN_ENV,
+                PIPELINES_UI_URL_ENV,
+                run_id,
+                namespace,
+                pod,
+            )
     req = urllib.request.Request(url, headers=headers, method="GET")
     opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=K8S_TIMEOUT) as resp:
-            if getattr(resp, "status", 200) != 200:
-                return None
+            status = getattr(resp, "status", 200)
+            if status == 404:
+                return _ArchivedLogResult(logs=None)
+            if status in (401, 403):
+                logger.warning(
+                    "Archived log lookup unauthorized (HTTP %s) for run_id=%s namespace=%s pod=%s",
+                    status,
+                    run_id,
+                    namespace,
+                    pod,
+                )
+                return _ArchivedLogResult(
+                    logs=None, error=_archive_auth_error(status, token_withheld)
+                )
+            if status != 200:
+                logger.warning(
+                    "Archived log lookup returned HTTP %s for run_id=%s namespace=%s pod=%s",
+                    status,
+                    run_id,
+                    namespace,
+                    pod,
+                )
+                return _ArchivedLogResult(
+                    logs=None,
+                    error=(
+                        f"pod no longer exists; archived log endpoint returned HTTP {status} — "
+                        f"check {PIPELINES_UI_URL_ENV} health"
+                    ),
+                )
             content_type = (getattr(resp, "headers", None) or {}).get("Content-Type", "").lower()
             if any(html_type in content_type for html_type in ("text/html", "application/xhtml")):
                 logger.debug("Ignoring HTML response from archived log endpoint for pod %s", pod)
-                return None
+                return _ArchivedLogResult(logs=None)
             window: deque[str] = deque(maxlen=tail_lines)
             bytes_read = 0
             while bytes_read < MAX_ARCHIVED_LOG_BYTES:
@@ -353,10 +433,45 @@ def _read_archived_pod_log(
                     break
                 bytes_read += len(raw_line)
                 window.append(raw_line.decode("utf-8", errors="replace"))
-            return "".join(window)
-    except (HTTPError, URLError, OSError, TimeoutError) as e:
-        logger.debug("Archived log lookup for pod %s failed: %s", pod, e)
-        return None
+            archive_truncated = bytes_read >= MAX_ARCHIVED_LOG_BYTES and bool(resp.read(1))
+            return _ArchivedLogResult(logs="".join(window), archive_truncated=archive_truncated)
+    except HTTPError as e:
+        if e.code == 404:
+            logger.debug("No archived log found (HTTP 404) for pod %s", pod)
+            return _ArchivedLogResult(logs=None)
+        logger.warning(
+            "Archived log lookup failed (HTTP %s) for run_id=%s namespace=%s pod=%s",
+            e.code,
+            run_id,
+            namespace,
+            pod,
+            exc_info=True,
+        )
+        if e.code in (401, 403):
+            return _ArchivedLogResult(logs=None, error=_archive_auth_error(e.code, token_withheld))
+        return _ArchivedLogResult(
+            logs=None,
+            error=(
+                f"pod no longer exists; archived log lookup failed (HTTP {e.code}) — "
+                f"check {PIPELINES_UI_URL_ENV} availability"
+            ),
+        )
+    except (URLError, OSError, TimeoutError, http.client.HTTPException) as e:
+        logger.warning(
+            "Archived log lookup failed for run_id=%s namespace=%s pod=%s: %s",
+            run_id,
+            namespace,
+            pod,
+            e,
+            exc_info=True,
+        )
+        return _ArchivedLogResult(
+            logs=None,
+            error=(
+                f"pod no longer exists; archived log lookup failed ({type(e).__name__}) — "
+                f"verify {PIPELINES_UI_URL_ENV} connectivity"
+            ),
+        )
 
 
 def _read_pod_logs(
@@ -366,12 +481,9 @@ def _read_pod_logs(
     tail_lines: int,
     *,
     ui_url: str | None = None,
+    created_at: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Read each pod's log tail, sharing the character budget among the pods read."""
-    ui_configured = ui_url is not None
-    # Entries already known to be gone take no share of the budget unless archived lookup is on.
-    readable = sum(1 for _, _, missing in pods if not missing or ui_configured)
-    budget = MAX_LOG_CHARS // max(1, readable)
+    """Read each pod's log tail, sharing the character budget among pods that return logs."""
     results: list[dict[str, Any]] = []
     for name, pod, missing in pods:
         entry: dict[str, Any] = {"task": name, "pod": pod}
@@ -379,36 +491,48 @@ def _read_pod_logs(
             entry["error"] = "invalid pod name"
         elif missing:
             archived = (
-                _read_archived_pod_log(pod, run_id, namespace, tail_lines, base_url=ui_url)
+                _read_archived_pod_log(
+                    pod,
+                    run_id,
+                    namespace,
+                    tail_lines,
+                    base_url=ui_url,
+                    created_at=created_at,
+                )
                 if ui_url
-                else None
+                else _ArchivedLogResult(logs=None)
             )
-            if archived is not None:
-                entry["logs"] = truncate_log_output(archived, budget)
-                entry["source"] = "archived"
-            else:
-                entry["error"] = "pod no longer exists"
+            _apply_archived_result(entry, archived)
         else:
             try:
-                log = _read_pod_log(pod, namespace, tail_lines) or ""
-                entry["logs"] = truncate_log_output(log, budget)
+                entry["logs"] = _read_pod_log(pod, namespace, tail_lines) or ""
             except Exception as e:
                 status = getattr(e, "status", None)
                 if status == 404:
                     archived = (
-                        _read_archived_pod_log(pod, run_id, namespace, tail_lines, base_url=ui_url)
+                        _read_archived_pod_log(
+                            pod,
+                            run_id,
+                            namespace,
+                            tail_lines,
+                            base_url=ui_url,
+                            created_at=created_at,
+                        )
                         if ui_url
-                        else None
+                        else _ArchivedLogResult(logs=None)
                     )
-                    if archived is not None:
-                        entry["logs"] = truncate_log_output(archived, budget)
-                        entry["source"] = "archived"
-                    else:
-                        entry["error"] = "pod no longer exists"
+                    _apply_archived_result(entry, archived)
                 else:
                     entry["error"] = f"could not read logs: {e}"
                 logger.debug("Reading logs of pod %s failed: %s", pod, e)
         results.append(entry)
+
+    # Share the character budget only among pods that actually returned log text so
+    # missing pods without archives never shrink live pod output.
+    with_logs = [entry for entry in results if "logs" in entry]
+    budget = MAX_LOG_CHARS // max(1, len(with_logs))
+    for entry in with_logs:
+        entry["logs"] = truncate_log_output(entry["logs"], budget)
     return results
 
 
@@ -494,16 +618,27 @@ def get_pipeline_logs(
             details={"tasks": task_names},
         ).model_dump()
 
+    run_summary = run_to_dict(run)
+    created_at = run_summary.get("created_at")
     ui_url = get_pipelines_ui_url()
-    pod_results = _read_pod_logs(pods[:MAX_LOG_PODS], run_id, ns, tail_lines, ui_url=ui_url)
+    pod_results = _read_pod_logs(
+        pods[:MAX_LOG_PODS],
+        run_id,
+        ns,
+        tail_lines,
+        ui_url=ui_url,
+        created_at=created_at if isinstance(created_at, str) else None,
+    )
     data: dict[str, Any] = {
         "run_id": run_id,
-        "state": run_to_dict(run).get("state"),
+        "state": run_summary.get("state"),
         "pods": pod_results,
         "pods_truncated": len(pods) > MAX_LOG_PODS,
         "tasks": task_names,
     }
-    if pod_results and all(p.get("error") == "pod no longer exists" for p in pod_results):
+    if pod_results and all(
+        str(p.get("error", "")).startswith("pod no longer exists") for p in pod_results
+    ):
         if ui_url:
             data["hint"] = (
                 "Pods for this run were cleaned up and no archived logs were returned by "

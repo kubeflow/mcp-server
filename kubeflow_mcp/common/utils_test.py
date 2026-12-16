@@ -511,6 +511,10 @@ class TestGetPipelinesUiUrl:
             "https://kfp.example.com#section",
             "https://kfp.example.com/path;params",
             "https://kfp.example.com/path with space",
+            "http://[broken",
+            "https://[::1",
+            "http://kfp.example.com:abc",
+            "https://kfp.example.com:99999",
         ],
     )
     def test_rejects_invalid_urls(self, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
