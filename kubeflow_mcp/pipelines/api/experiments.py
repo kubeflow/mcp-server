@@ -22,9 +22,11 @@ from typing import Any
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import PreviewResponse, ToolError, ToolResponse
-from kubeflow_mcp.common.utils import get_pipelines_client
+from kubeflow_mcp.common.utils import K8S_TIMEOUT, get_pipelines_client
 from kubeflow_mcp.pipelines.api._common import (
     _NOT_FOUND_RE,
+    _get_recurring_run_api,
+    _get_run_api,
     check_experiment_namespace,
     page_fields,
     pipelines_error,
@@ -36,10 +38,71 @@ from kubeflow_mcp.pipelines.api._common import (
 from kubeflow_mcp.pipelines.types import experiment_to_dict
 
 MAX_DESCRIPTION_LENGTH = 1000
-_DELETE_NOTE = (
-    "KFP deletes the experiment but not its runs or recurring runs; they stay in the "
-    "namespace without an experiment."
-)
+_DELETE_NOTE = "KFP does not cascade-delete runs or recurring schedules with an experiment."
+
+
+def _page_has_resources(response: Any, field: str) -> bool:
+    """Return whether a bounded list response contains or indicates any resources."""
+    missing = object()
+    if isinstance(response, dict):
+        resources = response.get(field)
+        next_page_token = response.get("next_page_token")
+        total_size = response.get("total_size")
+    else:
+        resources = getattr(response, field, missing)
+        next_page_token = getattr(response, "next_page_token", None)
+        total_size = getattr(response, "total_size", None)
+
+    if resources is missing:
+        raise ValueError(f"KFP dependency response did not contain a '{field}' list")
+    if resources is None:
+        resources = []
+    elif not isinstance(resources, list):
+        raise ValueError(f"KFP dependency response did not contain a '{field}' list")
+    if resources or next_page_token:
+        return True
+    if total_size is None:
+        return False
+    if not isinstance(total_size, int) or isinstance(total_size, bool) or total_size < 0:
+        raise ValueError("KFP dependency response contained an invalid total_size")
+    return total_size > 0
+
+
+def _experiment_dependencies(client: Any, namespace: str, experiment_id: str) -> list[str]:
+    """List retained runs and recurring schedules before deleting their parent experiment."""
+    run_api = _get_run_api(client)
+    if run_api is None:
+        raise RuntimeError(
+            "KFP run service API is unavailable; cannot verify experiment dependencies"
+        )
+
+    run_response = run_api.run_service_list_runs(
+        namespace=namespace,
+        experiment_id=experiment_id,
+        page_token="",
+        page_size=1,
+        _request_timeout=K8S_TIMEOUT,
+    )
+    dependencies = []
+    if _page_has_resources(run_response, "runs"):
+        dependencies.append("pipeline runs")
+
+    recurring_run_api = _get_recurring_run_api(client)
+    if recurring_run_api is None:
+        raise RuntimeError(
+            "KFP recurring-run service API is unavailable; cannot verify experiment dependencies"
+        )
+    recurring_response = recurring_run_api.recurring_run_service_list_recurring_runs(
+        namespace=namespace,
+        experiment_id=experiment_id,
+        page_token="",
+        page_size=1,
+        _request_timeout=K8S_TIMEOUT,
+    )
+    if _page_has_resources(recurring_response, "recurring_runs"):
+        dependencies.append("recurring runs")
+
+    return dependencies
 
 
 def validate_description(description: str | None) -> ToolError | None:
@@ -237,7 +300,8 @@ def delete_experiment(
     """[DESTRUCTIVE] Delete an experiment (two-phase confirm).
 
     Call once with ``confirmed=False`` to preview, then again with ``confirmed=True``.
-    KFP keeps the experiment's runs and recurring runs; only the experiment goes away.
+    KFP retains the experiment's runs and recurring runs. Deletion is refused while either
+    exists because MCP cannot verify their namespace after the experiment is gone.
 
     Args:
         name: Experiment display name.
@@ -268,6 +332,34 @@ def delete_experiment(
     exp_ns_err = check_experiment_namespace(experiment, ns)
     if exp_ns_err is not None:
         return exp_ns_err.model_dump()
+
+    experiment_id = getattr(experiment, "experiment_id", None)
+    if isinstance(experiment, dict):
+        experiment_id = experiment.get("experiment_id", experiment_id)
+    if not isinstance(experiment_id, str) or not experiment_id:
+        return ToolError(
+            error=f"Cannot verify dependencies for experiment '{name}': experiment ID is missing",
+            error_code=ErrorCode.PERMISSION_DENIED,
+        ).model_dump()
+
+    try:
+        dependencies = _experiment_dependencies(client, ns, experiment_id)
+    except Exception as e:
+        return pipelines_error(
+            e, f"check dependencies for experiment '{name}' before deletion"
+        ).model_dump()
+    if dependencies:
+        resources = " and ".join(dependencies)
+        return ToolError(
+            error=(
+                f"Cannot delete experiment '{name}' while it has {resources}. "
+                "KFP would retain them without the parent experiment, so MCP could no "
+                "longer verify their namespace."
+            ),
+            error_code=ErrorCode.VALIDATION_ERROR,
+            details={"retained_resources": dependencies},
+            hint="Manage retained runs and recurring schedules through KFP before retrying deletion.",
+        ).model_dump()
 
     if not confirmed:
         return PreviewResponse(
