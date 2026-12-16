@@ -19,8 +19,35 @@ from unittest.mock import patch
 from kubeflow_mcp.core import dynamic_tools
 from kubeflow_mcp.core.server import create_server
 
-# Follow-up queries written after tuning the ranking on the original 23 requests.
-QUERIES = [
+# Queries used while tuning the ranking.
+TUNING_QUERIES = [
+    ("Is my cluster ready to fine-tune llama 3?", "pre_flight"),
+    ("Which Kubernetes version and Trainer CRD version do I have?", "check_compatibility"),
+    ("How many GPUs are free in the cluster?", "get_cluster_resources"),
+    ("How much GPU memory do I need for gemma-7b?", "estimate_resources"),
+    ("Show me all my training jobs", "list_training_jobs"),
+    ("What is the status of job llama-ft-1?", "get_training_job"),
+    ("Which training runtimes are installed?", "list_runtimes"),
+    ("What container image does the torch-distributed runtime use?", "get_runtime"),
+    ("Fine-tune gemma-2b on the alpaca dataset with LoRA", "fine_tune"),
+    ("Run my own PyTorch training script on 2 nodes", "run_custom_training"),
+    ("Launch a training job from my docker image", "run_container_training"),
+    ("Show the logs of job llama-ft-1", "get_training_logs"),
+    ("Why is my job stuck in pending?", "get_training_events"),
+    ("Block until my job finishes", "wait_for_training"),
+    ("Delete the job llama-ft-1", "delete_training_job"),
+    ("Pause training job llama-ft-1", "update_training_job"),
+    ("Is the MCP server healthy?", "health_check"),
+    ("Show recent errors from the MCP server", "get_server_logs"),
+    ("Describe the TrainJob custom resource definition", "inspect_crd"),
+    ("Is the trainer controller pod running?", "inspect_controller"),
+    ("Change the image in the torchtune runtime", "patch_runtime"),
+    ("Create a new ClusterTrainingRuntime", "create_runtime"),
+    ("Remove the old runtime", "delete_runtime"),
+]
+
+# Follow-up queries written after tuning, to check the ranking beyond the tuning set.
+FOLLOW_UP_QUERIES = [
     ("Can my cluster run a 70B model?", "pre_flight"),
     ("Do I have enough GPU memory to train mistral-7b?", "estimate_resources"),
     ("Which runtimes can I use for training?", "list_runtimes"),
@@ -38,24 +65,29 @@ QUERIES = [
 
 def main() -> None:
     """Print each ranking so the aggregate scores can be checked against the rows."""
-    top_one = 0
-    top_three = 0
     with (
         patch("kubeflow_mcp.core.policy._get_cached_policy", return_value={}),
         patch.object(dynamic_tools._embedding_cache, "get", return_value=(None, None)),
     ):
         create_server(clients=["trainer"], persona="platform-admin", mode="semantic")
-        print("| Query | Expected tool | Rank | Returned tools (in order) |")
-        print("| --- | --- | --- | --- |")
-        for query, expected in QUERIES:
-            result = dynamic_tools.find_tools(query, top_k=3)
-            assert result["mode"] == "keyword_fallback", query
-            names = [tool["name"] for tool in result["tools"]]
-            rank = names.index(expected) + 1 if expected in names else None
-            top_one += rank == 1
-            top_three += rank is not None
-            print(f"| {query} | {expected} | {rank or 'Miss'} | {', '.join(names)} |")
-    print(f"\nTop-1: {top_one}/{len(QUERIES)}. Top-3: {top_three}/{len(QUERIES)}.")
+        for title, queries in [
+            ("Tuning queries", TUNING_QUERIES),
+            ("Follow-up queries", FOLLOW_UP_QUERIES),
+        ]:
+            top_one = 0
+            top_three = 0
+            print(f"\n## {title}\n")
+            print("| Query | Expected tool | Rank | Returned tools (in order) |")
+            print("| --- | --- | --- | --- |")
+            for query, expected in queries:
+                result = dynamic_tools.find_tools(query, top_k=3)
+                assert result["mode"] == "keyword_fallback", query
+                names = [tool["name"] for tool in result["tools"]]
+                rank = names.index(expected) + 1 if expected in names else None
+                top_one += rank == 1
+                top_three += rank is not None
+                print(f"| {query} | {expected} | {rank or 'Miss'} | {', '.join(names)} |")
+            print(f"\nTop-1: {top_one}/{len(queries)}. Top-3: {top_three}/{len(queries)}.")
 
 
 if __name__ == "__main__":
