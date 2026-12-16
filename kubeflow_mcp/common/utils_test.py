@@ -31,6 +31,7 @@ from kubeflow_mcp.common.utils import (
     OWNERSHIP_UNMANAGED,
     PIPELINES_NAMESPACE_ENV,
     PIPELINES_TOKEN_ENV,
+    PIPELINES_UI_URL_ENV,
     PIPELINES_URL_ENV,
     _get_api_client,
     get_core_v1_api,
@@ -39,6 +40,7 @@ from kubeflow_mcp.common.utils import (
     get_optimizer_effective_namespace,
     get_pipelines_client,
     get_pipelines_effective_namespace,
+    get_pipelines_ui_url,
     get_spark_session_ownership,
     get_trainer_client_for_namespace,
     get_trainer_effective_namespace,
@@ -473,3 +475,49 @@ def test_optimizer_namespace_resolves_without_building_an_sdk_client():
     ):
         assert get_optimizer_effective_namespace(None) == "kube-default"
         assert get_optimizer_effective_namespace("explicit") == "explicit"
+
+
+class TestGetPipelinesUiUrl:
+    def test_returns_none_when_unset_or_blank(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(PIPELINES_UI_URL_ENV, raising=False)
+        assert get_pipelines_ui_url() is None
+
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "   ")
+        assert get_pipelines_ui_url() is None
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("http://ml-pipeline-ui.kubeflow:80", "http://ml-pipeline-ui.kubeflow:80"),
+            ("https://kfp.example.com/pipeline/", "https://kfp.example.com/pipeline"),
+            ("HTTPS://kfp.example.com/pipeline/", "https://kfp.example.com/pipeline"),
+            ("  https://kfp.example.com///  ", "https://kfp.example.com"),
+        ],
+    )
+    def test_accepts_http_and_https_and_strips_trailing_slash(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str, expected: str
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, raw)
+        assert get_pipelines_ui_url() == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "file:///etc/passwd",
+            "ftp://kfp.example.com",
+            "kfp.example.com",
+            "http://:8080",
+            "https://user:pass@kfp.example.com",
+            "https://kfp.example.com?foo=bar",
+            "https://kfp.example.com#section",
+            "https://kfp.example.com/path;params",
+            "https://kfp.example.com/path with space",
+            "http://[broken",
+            "https://[::1",
+            "http://kfp.example.com:abc",
+            "https://kfp.example.com:99999",
+        ],
+    )
+    def test_rejects_invalid_urls(self, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, raw)
+        assert get_pipelines_ui_url() is None

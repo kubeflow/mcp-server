@@ -46,12 +46,17 @@ get_pipeline_run(run_id)                           # follow the state until it f
 
 ```
 list_pipeline_runs(pipeline=name, status="failed")
-get_pipeline_run(run_id)                  # which task failed, its error
-get_pipeline_logs(run_id, task="train")   # that task's pod output
+get_pipeline_run(run_id)                  # task states, timing, errors, artifact IDs
+get_pipeline_logs(run_id, task="train")   # live pod output, or archived logs if configured
 retry_pipeline_run(run_id)                # preview, then confirmed=True to retry
 ```
 
-- `get_pipeline_run` lists task names; pass one as `task=` to read only its logs.
+- `get_pipeline_run` lists task names, timing (`start_time`, `end_time`), `execution_id`, and
+  `inputs`/`outputs` artifact IDs even after pods are cleaned up; pass a task name as `task=`
+  to read only its logs.
+- `get_pipeline_logs` reads live pods first. After Kubernetes/Argo deletes completed pods, it
+  falls back to KFP UI `/k8s/pod/logs` (`source: "archived"`) when `KUBEFLOW_MCP_PIPELINES_UI_URL`
+  is configured on the server; otherwise it returns a hint pointing back to `get_pipeline_run`.
 - Retry re-runs the tasks that did not succeed. Only `failed` or `canceled` runs can be retried.
 
 ## Stop a run

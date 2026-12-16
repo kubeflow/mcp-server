@@ -14,11 +14,19 @@
 
 """Tests for list_pipeline_runs, get_pipeline_run and get_pipeline_logs."""
 
+import http.client
+import io
+import urllib.request
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from kubeflow_mcp.common.utils import PIPELINES_TOKEN_ENV, PIPELINES_UI_URL_ENV
 from kubeflow_mcp.pipelines.api import monitoring
 from kubeflow_mcp.pipelines.api.monitoring import (
     get_pipeline_logs,
@@ -191,6 +199,34 @@ class TestGetPipelineRun:
 
         assert result["error_code"] == "VALIDATION_ERROR"
         kfp_client.get_run.assert_not_called()
+
+    def test_exposes_task_timing_execution_and_artifact_ids(self, kfp_client: MagicMock) -> None:
+        start = datetime(2026, 10, 20, 9, 31, tzinfo=timezone.utc)
+        end = datetime(2026, 10, 20, 9, 45, tzinfo=timezone.utc)
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED",
+            tasks=[
+                make_task(
+                    "train",
+                    pod="train-pod",
+                    execution_id="99",
+                    start_time=start,
+                    end_time=end,
+                    inputs={"dataset": SimpleNamespace(artifact_ids=["1"])},
+                    outputs={"model": SimpleNamespace(artifact_ids=["2", "3"])},
+                )
+            ],
+        )
+
+        data = get_pipeline_run(RUN_ID)["data"]
+
+        task = data["tasks"][0]
+        assert task["execution_id"] == "99"
+        assert task["start_time"] == "2026-10-20T09:31:00+00:00"
+        assert task["end_time"] == "2026-10-20T09:45:00+00:00"
+        assert task["inputs"] == {"dataset": ["1"]}
+        assert task["outputs"] == {"model": ["2", "3"]}
+        assert task["artifacts_truncated"] is False
 
 
 class TestGetPipelineLogs:
@@ -571,3 +607,486 @@ class TestKfpV2LogsLiveShape:
         # Two pod-less DAG nodes take no share: each read pod gets a third, not a fifth.
         for pod in read:
             assert len(pod["logs"]) >= monitoring.MAX_LOG_CHARS // 3
+
+
+class _FakeHttpResponse(io.BytesIO):
+    """Minimal ``urllib`` response stub supporting streaming ``readline`` and headers."""
+
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        status: int = 200,
+        content_type: str = "text/plain; charset=utf-8",
+    ) -> None:
+        super().__init__(body)
+        self.status = status
+        self.headers = {"Content-Type": content_type}
+
+    def __enter__(self) -> "_FakeHttpResponse":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
+class TestGetPipelineLogsArchivedFallback:
+    def _mock_opener(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        side_effect: Any,
+    ) -> MagicMock:
+        opener = MagicMock(name="OpenerDirector")
+        opener.open.side_effect = side_effect
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: opener)
+        return opener
+
+    def test_deleted_pod_without_ui_url_returns_hint(
+        self, kfp_client: MagicMock, core_api: MagicMock
+    ) -> None:
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0]["error"] == "pod no longer exists"
+        assert "get_pipeline_run" in data["hint"]
+        assert PIPELINES_UI_URL_ENV in data["hint"]
+
+    def test_deleted_pod_falls_back_to_kfp_ui_archived_logs(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com/pipeline/")
+        monkeypatch.setenv(PIPELINES_TOKEN_ENV, "tok-123")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+
+        captured: dict[str, Any] = {}
+
+        def fake_open(req: urllib.request.Request, timeout: int) -> _FakeHttpResponse:
+            captured["url"] = req.full_url
+            captured["headers"] = dict(req.header_items())
+            captured["timeout"] = timeout
+            return _FakeHttpResponse(b"line1\nline2\nline3\nline4\n")
+
+        self._mock_opener(monkeypatch, fake_open)
+
+        data = get_pipeline_logs(RUN_ID, tail_lines=2)["data"]
+
+        assert data["pods"][0] == {
+            "task": "train",
+            "pod": "gone-pod",
+            "logs": "line3\nline4\n",
+            "source": "archived",
+        }
+        assert "hint" not in data
+        parsed_url = urlparse(captured["url"])
+        assert parsed_url.scheme == "https"
+        assert parsed_url.netloc == "kfp-ui.example.com"
+        assert parsed_url.path == "/pipeline/k8s/pod/logs"
+        assert parse_qs(parsed_url.query) == {
+            "podname": ["gone-pod"],
+            "runid": [RUN_ID],
+            "podnamespace": ["team-a"],
+            "createdat": ["2026-10-20"],
+        }
+        assert captured["headers"]["Authorization"] == "Bearer tok-123"
+        assert captured["headers"]["Accept"] == "text/plain"
+        assert captured["timeout"] == monitoring.K8S_TIMEOUT
+
+    def test_http_ui_url_withholds_bearer_token(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "http://ml-pipeline-ui.kubeflow:80")
+        monkeypatch.setenv(PIPELINES_TOKEN_ENV, "tok-secret")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+
+        captured_headers: dict[str, str] = {}
+
+        def fake_open(req: urllib.request.Request, timeout: int) -> _FakeHttpResponse:
+            captured_headers.update(dict(req.header_items()))
+            return _FakeHttpResponse(b"internal log\n")
+
+        self._mock_opener(monkeypatch, fake_open)
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0]["logs"] == "internal log\n"
+        assert "Authorization" not in captured_headers
+
+    def test_http_ui_url_401_explains_https_requirement_for_token(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "http://ml-pipeline-ui.kubeflow:80")
+        monkeypatch.setenv(PIPELINES_TOKEN_ENV, "tok-secret")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+        self._mock_opener(
+            monkeypatch,
+            HTTPError("http://ml-pipeline-ui.kubeflow/k8s/pod/logs", 401, "Unauthorized", {}, None),
+        )
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert "HTTPS" in data["pods"][0]["error"]
+        assert "get_pipeline_run" in data["hint"]
+
+    def test_uppercase_https_sends_bearer_token(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "HTTPS://kfp-ui.example.com/pipeline/")
+        monkeypatch.setenv(PIPELINES_TOKEN_ENV, "tok-upper")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+        captured_headers: dict[str, str] = {}
+
+        def fake_open(req: urllib.request.Request, timeout: int) -> _FakeHttpResponse:
+            captured_headers.update(dict(req.header_items()))
+            return _FakeHttpResponse(b"ok\n")
+
+        self._mock_opener(monkeypatch, fake_open)
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0]["logs"] == "ok\n"
+        assert captured_headers["Authorization"] == "Bearer tok-upper"
+
+    def test_unicode_error_and_short_content_length_contained_per_pod(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "RUNNING",
+            tasks=[
+                make_task("prep", pod="prep-node"),
+                make_task("train", pod="train-node"),
+            ],
+        )
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[make_pod("train-launcher", node="train-node", role="launcher")]
+        )
+        core_api.read_namespaced_pod_log.return_value = "live train log"
+
+        self._mock_opener(monkeypatch, UnicodeError("label too long"))
+        data_unicode = get_pipeline_logs(RUN_ID)["data"]
+        by_pod = {p["pod"]: p for p in data_unicode["pods"]}
+        assert by_pod["train-launcher"]["logs"] == "live train log"
+        assert "UnicodeError" in by_pod["prep-node"]["error"]
+
+        short_resp = _FakeHttpResponse(b"abc")
+        short_resp.headers["Content-Length"] = "100"
+        self._mock_opener(monkeypatch, lambda req, timeout: short_resp)
+        data_short = get_pipeline_logs(RUN_ID)["data"]
+        by_pod_short = {p["pod"]: p for p in data_short["pods"]}
+        assert by_pod_short["train-launcher"]["logs"] == "live train log"
+        assert "ended early" in by_pod_short["prep-node"]["error"]
+
+    def test_live_pod_does_not_call_archived_endpoint(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "RUNNING", tasks=[make_task("train", pod="live-pod")]
+        )
+        core_api.read_namespaced_pod_log.return_value = "live output"
+        opener = self._mock_opener(monkeypatch, AssertionError("should not be called"))
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0] == {"task": "train", "pod": "live-pod", "logs": "live output"}
+        opener.open.assert_not_called()
+
+    def test_partially_cleaned_run_recovers_missing_pod_from_archive(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "RUNNING",
+            tasks=[
+                make_task("prep", pod="prep-node"),
+                make_task("train", pod="train-node"),
+            ],
+        )
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[make_pod("train-launcher", node="train-node", role="launcher")]
+        )
+        core_api.read_namespaced_pod_log.return_value = "live train log"
+        self._mock_opener(
+            monkeypatch,
+            lambda req, timeout: _FakeHttpResponse(b"archived prep log\n"),
+        )
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        by_pod = {p["pod"]: p for p in data["pods"]}
+        assert by_pod["train-launcher"] == {
+            "task": "train",
+            "pod": "train-launcher",
+            "logs": "live train log",
+        }
+        assert by_pod["prep-node"] == {
+            "task": "prep",
+            "pod": "prep-node",
+            "logs": "archived prep log\n",
+            "source": "archived",
+        }
+        assert "hint" not in data
+
+    @pytest.mark.parametrize(
+        ("outcome", "expected_fragment"),
+        [
+            (
+                HTTPError("https://kfp-ui.example.com/k8s/pod/logs", 404, "Not Found", {}, None),
+                "pod no longer exists",
+            ),
+            (
+                _FakeHttpResponse(b"<html>login</html>", content_type="text/html; charset=utf-8"),
+                "pod no longer exists",
+            ),
+            (
+                HTTPError("https://kfp-ui.example.com/k8s/pod/logs", 403, "Forbidden", {}, None),
+                "unauthorized (HTTP 403)",
+            ),
+            (URLError("connection refused"), "URLError"),
+            (_FakeHttpResponse(b"error", status=503), "HTTP 503"),
+        ],
+    )
+    def test_archived_fallback_degrades_on_error_html_or_non_200(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        outcome: Any,
+        expected_fragment: str,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+
+        def fake_open(req: urllib.request.Request, timeout: int) -> Any:
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        self._mock_opener(monkeypatch, fake_open)
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0]["error"].startswith("pod no longer exists")
+        assert expected_fragment in data["pods"][0]["error"]
+        assert "source" not in data["pods"][0]
+        assert "get_pipeline_run" in data["hint"]
+        assert "archiveLogs" in data["hint"]
+
+    def test_incomplete_read_is_contained_to_single_pod(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "RUNNING",
+            tasks=[
+                make_task("prep", pod="prep-node"),
+                make_task("train", pod="train-node"),
+            ],
+        )
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[make_pod("train-launcher", node="train-node", role="launcher")]
+        )
+        core_api.read_namespaced_pod_log.return_value = "live train log"
+
+        class _TruncatedStream(_FakeHttpResponse):
+            def readline(self, size: int | None = -1) -> bytes:
+                raise http.client.IncompleteRead(b"partial")
+
+        self._mock_opener(monkeypatch, lambda req, timeout: _TruncatedStream(b""))
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        by_pod = {p["pod"]: p for p in data["pods"]}
+        assert by_pod["train-launcher"]["logs"] == "live train log"
+        assert "IncompleteRead" in by_pod["prep-node"]["error"]
+
+    def test_missing_pod_without_archive_does_not_shrink_live_pod_budget(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "RUNNING",
+            tasks=[
+                make_task("prep", pod="prep-node"),
+                make_task("train", pod="train-node"),
+            ],
+        )
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[make_pod("train-launcher", node="train-node", role="launcher")]
+        )
+        core_api.read_namespaced_pod_log.return_value = "x" * 20_000
+        self._mock_opener(
+            monkeypatch,
+            HTTPError("https://kfp-ui.example.com/k8s/pod/logs", 404, "Not Found", {}, None),
+        )
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        by_pod = {p["pod"]: p for p in data["pods"]}
+        assert by_pod["prep-node"]["error"] == "pod no longer exists"
+        assert len(by_pod["train-launcher"]["logs"]) >= monitoring.MAX_LOG_CHARS
+
+    def test_no_redirect_handler_refuses_redirects(self) -> None:
+        handler = monitoring._NoRedirectHandler()
+        req = urllib.request.Request("https://kfp-ui.example.com/k8s/pod/logs")
+        with pytest.raises(HTTPError, match="Redirect refused"):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com")
+
+    def test_archived_log_respects_byte_cap_and_marks_truncation(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        monkeypatch.setattr(monitoring, "MAX_ARCHIVED_LOG_BYTES", 32)
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+        self._mock_opener(monkeypatch, lambda req, timeout: _FakeHttpResponse(b"a" * 200))
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0]["source"] == "archived"
+        assert len(data["pods"][0]["logs"]) == 32
+        assert data["pods"][0]["archive_truncated"] is True
+        assert (
+            "not the final tail" in data["pods"][0]["note"]
+            or "rather than the final tail" in data["pods"][0]["note"]
+        )
+
+    def test_invalid_pod_name_never_calls_archived_endpoint(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("t", pod="../../etc")]
+        )
+        opener = self._mock_opener(monkeypatch, AssertionError("should not be called"))
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0]["error"] == "invalid pod name"
+        opener.open.assert_not_called()
+
+    def test_archived_fallback_enforces_total_time_budget_across_pods(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "RUNNING",
+            tasks=[
+                make_task("train", pod="train-node"),
+                make_task("step-1", pod="missing-1"),
+                make_task("step-2", pod="missing-2"),
+                make_task("step-3", pod="missing-3"),
+            ],
+        )
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[make_pod("train-launcher", node="train-node", role="launcher")]
+        )
+        core_api.read_namespaced_pod_log.return_value = "live train log"
+
+        now = [100.0]
+        monkeypatch.setattr(monitoring.time, "monotonic", lambda: now[0])
+
+        seen_timeouts: list[float] = []
+
+        def fake_open(req: urllib.request.Request, timeout: float) -> _FakeHttpResponse:
+            seen_timeouts.append(timeout)
+            if "missing-1" in req.full_url:
+                now[0] = 108.0
+                return _FakeHttpResponse(b"step 1 archived\n")
+            now[0] = 111.0
+            raise TimeoutError("slow kfp ui")
+
+        self._mock_opener(monkeypatch, fake_open)
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        by_pod = {p["pod"]: p for p in data["pods"]}
+        assert by_pod["train-launcher"]["logs"] == "live train log"
+        assert by_pod["missing-1"]["logs"] == "step 1 archived\n"
+        assert "TimeoutError" in by_pod["missing-2"]["error"]
+        assert "time budget" in by_pod["missing-3"]["error"]
+        assert seen_timeouts == [5.0, 2.0]
+
+    def test_archived_stream_stops_when_budget_expires_mid_stream(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+
+        now = [100.0]
+        monkeypatch.setattr(monitoring.time, "monotonic", lambda: now[0])
+
+        class _SlowStream(_FakeHttpResponse):
+            def readline(self, size: int | None = -1) -> bytes:
+                now[0] += 15.0
+                return b"trickle\n"
+
+        self._mock_opener(monkeypatch, lambda req, timeout: _SlowStream(b""))
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert "time budget" in data["pods"][0]["error"]
+        assert "source" not in data["pods"][0]
