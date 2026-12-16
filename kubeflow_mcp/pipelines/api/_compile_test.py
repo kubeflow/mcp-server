@@ -105,6 +105,42 @@ class TestAccepted:
             {"name": "n", "type": "int", "default": None, "required": True}
         ]
 
+    def test_keyword_only_parameters_are_reported(self) -> None:
+        summary, err = check_pipeline_code(
+            _pipeline("step(x=a)", params="a: int, *, b: str = 'x', c: int")
+        )
+        assert err is None
+        assert summary.parameters == [
+            {"name": "a", "type": "int", "default": None, "required": True},
+            {"name": "b", "type": "str", "default": "x", "required": False},
+            {"name": "c", "type": "int", "default": None, "required": True},
+        ]
+
+    def test_default_constants_are_captured_at_definition_time(self) -> None:
+        code = textwrap.dedent(
+            """
+            from kfp import dsl
+
+            LIMIT = 1
+
+            @dsl.component
+            def step(x: int):
+                pass
+
+            @dsl.pipeline
+            def p(a: int = LIMIT, *, b: int = LIMIT):
+                step(x=a)
+
+            LIMIT = 2
+            """
+        )
+        summary, err = check_pipeline_code(code)
+        assert err is None
+        assert summary.parameters == [
+            {"name": "a", "type": "int", "default": 1, "required": False},
+            {"name": "b", "type": "int", "default": 1, "required": False},
+        ]
+
     @pytest.mark.parametrize(
         "body",
         [
@@ -707,11 +743,58 @@ class TestInspectSpec:
                 {"image": "python:3.11", "resources": {"accelerator": {"count": "lots"}}},
                 "-1 accelerators",
             ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"count": "inf"}}},
+                "-1 accelerators",
+            ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"count": float("-inf")}}},
+                "-1 accelerators",
+            ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"count": True}}},
+                "-1 accelerators",
+            ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"count": False}}},
+                "-1 accelerators",
+            ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"resourceCount": True}}},
+                "-1 accelerators",
+            ),
+            (
+                {"image": "python:3.11", "resources": {"accelerator": {"resourceCount": False}}},
+                "-1 accelerators",
+            ),
         ],
     )
     def test_bad_steps(self, container, message):
         _, err = inspect_pipeline_spec(_spec(executors={"exec-a": {"container": container}}))
         assert message in err.error
+
+    @pytest.mark.parametrize(
+        "accelerator",
+        [
+            {"count": 0},
+            {"resourceCount": 0},
+        ],
+    )
+    def test_zero_accelerator_count_is_accepted(self, accelerator: dict[str, int]) -> None:
+        summary, err = inspect_pipeline_spec(
+            _spec(
+                executors={
+                    "exec-a": {
+                        "container": {
+                            "image": "python:3.11",
+                            "resources": {"accelerator": accelerator},
+                        }
+                    }
+                }
+            )
+        )
+        assert err is None
+        assert summary["steps"][0]["accelerators"] == 0
 
     def test_importer_steps_need_no_image(self):
         summary, err = inspect_pipeline_spec(
