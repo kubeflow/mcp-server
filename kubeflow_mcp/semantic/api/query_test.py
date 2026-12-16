@@ -386,6 +386,46 @@ class TestSemanticQueryTools:
         ok = list_semantic_metrics("retail")
         assert ok["success"] is True
 
+    @pytest.mark.parametrize(
+        ("env_var", "value"),
+        [
+            (SEMANTIC_USER_ENV, "alice"),
+            (SEMANTIC_ROLE_ENV, "analyst"),
+        ],
+    )
+    def test_rejects_header_mode_auth_over_plain_http(
+        self,
+        semantic_apis: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        env_var: str,
+        value: str,
+    ) -> None:
+        monkeypatch.setenv(SEMANTIC_SERVER_URL_ENV, "http://semantic.internal:8080")
+        monkeypatch.setenv(env_var, value)
+        opener = _mock_opener(monkeypatch, AssertionError("must not send identity over HTTP"))
+
+        res = list_semantic_metrics("retail")
+
+        assert res["error_code"] == "VALIDATION_ERROR"
+        assert env_var in res["error"]
+        assert "https://" in res["error"]
+        opener.open.assert_not_called()
+
+    def test_allows_unauthenticated_in_cluster_http(
+        self,
+        semantic_apis: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(SEMANTIC_SERVER_URL_ENV, "http://semantic.internal:8080")
+        _mock_opener(
+            monkeypatch,
+            lambda req, timeout: FakeJsonResponse({"model": "retail", "metrics": []}),
+        )
+
+        res = list_semantic_metrics("retail")
+
+        assert res["success"] is True
+
     def test_maps_incomplete_read_on_body_and_error_body_to_tool_error(
         self,
         semantic_apis: SimpleNamespace,

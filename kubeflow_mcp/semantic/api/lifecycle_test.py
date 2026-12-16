@@ -154,6 +154,7 @@ class TestUpdateSemanticModel:
 
         assert res["status"] == "preview"
         assert res["config"]["changed_fields"] == ["views"]
+        assert res["config"]["removed_views"] == ["v_revenue_monthly"]
         semantic_apis.custom.replace_namespaced_custom_object.assert_not_called()
 
     def test_confirmed_replaces_supplied_blocks_and_removes_omitted_keys(
@@ -227,7 +228,8 @@ class TestUpdateSemanticModel:
             update_semantic_model(name="retail", governance={})["error_code"] == "VALIDATION_ERROR"
         )
 
-        # Changing viewDatabase while views are declared would orphan views.
+        # Changing viewDatabase (explicit -> omitted, omitted -> explicit, or explicit A -> B)
+        # while views are declared is rejected conservatively without assuming operator defaults.
         stored = make_semantic_model("retail", managed=True)
         stored["spec"]["connection"]["viewDatabase"] = "custom_views"
         semantic_apis.custom.get_namespaced_custom_object.return_value = stored
@@ -240,7 +242,34 @@ class TestUpdateSemanticModel:
         assert "viewDatabase" in shifted["error"]
         semantic_apis.custom.replace_namespaced_custom_object.assert_not_called()
 
+        # Omitted -> explicit "semantic_views" is also rejected because operator default may differ.
+        stored_omitted = make_semantic_model("retail", managed=True)
+        stored_omitted["spec"]["connection"].pop("viewDatabase", None)
+        semantic_apis.custom.get_namespaced_custom_object.return_value = stored_omitted
+        omitted_to_explicit = update_semantic_model(
+            name="retail",
+            connection={
+                "catalog": "iceberg",
+                "database": "retail_db",
+                "viewDatabase": "semantic_views",
+            },
+            confirmed=True,
+        )
+        assert omitted_to_explicit["error_code"] == "VALIDATION_ERROR"
+        assert "operator default" in omitted_to_explicit["error"]
+        semantic_apis.custom.replace_namespaced_custom_object.assert_not_called()
+
+        # Omitted -> omitted preserves the operator default and succeeds.
+        semantic_apis.custom.replace_namespaced_custom_object.return_value = stored_omitted
+        omitted_preserved = update_semantic_model(
+            name="retail",
+            connection={"catalog": "trino", "database": "retail_db"},
+            confirmed=True,
+        )
+        assert omitted_preserved["success"] is True
+
         # Clearing views at the same time permits changing viewDatabase cleanly.
+        semantic_apis.custom.get_namespaced_custom_object.return_value = stored
         semantic_apis.custom.replace_namespaced_custom_object.return_value = stored
         migrated = update_semantic_model(
             name="retail",

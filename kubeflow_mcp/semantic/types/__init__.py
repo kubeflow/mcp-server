@@ -59,13 +59,45 @@ def condition_map(cr: dict[str, Any]) -> dict[str, dict[str, Any]]:
         cond_type = cond.get("type")
         if not cond_type:
             continue
-        result[str(cond_type)] = {
+        entry: dict[str, Any] = {
             "status": cond.get("status"),
             "reason": cond.get("reason"),
             "message": cond.get("message"),
             "last_transition_time": _iso(cond.get("lastTransitionTime")),
         }
+        if "observedGeneration" in cond:
+            entry["observed_generation"] = cond.get("observedGeneration")
+        result[str(cond_type)] = entry
     return result
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_reconciled(
+    generation: Any,
+    observed_generation: Any,
+    conditions: dict[str, dict[str, Any]],
+    *,
+    has_views: bool,
+) -> bool | None:
+    """Determine whether status reflects the CR's current ``metadata.generation``."""
+    if not _is_int(generation):
+        return None
+    if not _is_int(observed_generation) or observed_generation != generation:
+        return False
+    check_types = (
+        (CONDITION_PUBLISHED, CONDITION_VIEWS_READY) if has_views else (CONDITION_PUBLISHED,)
+    )
+    for cond_type in check_types:
+        cond = conditions.get(cond_type)
+        if not cond or "observed_generation" not in cond:
+            continue
+        cond_gen = cond.get("observed_generation")
+        if not _is_int(cond_gen) or cond_gen != generation:
+            return False
+    return True
 
 
 def classify_model_health(
@@ -74,16 +106,29 @@ def classify_model_health(
     published: bool | None,
     drift_detected: bool | None,
     views_ready: bool | None,
+    *,
+    has_views: bool = False,
+    reconciled: bool | None = None,
 ) -> str:
-    """Summarize condition flags into one of: ready, drifted, invalid, pending."""
+    """Summarize condition flags into one of: ready, drifted, invalid, pending.
+
+    When ``reconciled`` is ``False`` (``status.observedGeneration`` does not match
+    ``metadata.generation``), older conditions are never reported as ``ready``.
+    When ``has_views`` is ``True``, ``ViewsReady`` must explicitly be ``True``
+    before the model counts as ``ready``.
+    """
+    if reconciled is False:
+        return "pending"
     if validated is False or compiled is False:
         return "invalid"
     if drift_detected is True:
         return "drifted"
-    if published is True and views_ready is not False:
-        return "ready"
     if published is False or views_ready is False:
         return "invalid"
+    if published is True:
+        if has_views:
+            return "ready" if views_ready is True else "pending"
+        return "ready"
     return "pending"
 
 
@@ -104,6 +149,12 @@ def semantic_model_summary(cr: dict[str, Any]) -> dict[str, Any]:
     drift_detected = _condition_bool(conditions, CONDITION_DRIFT_DETECTED)
     views_ready = _condition_bool(conditions, CONDITION_VIEWS_READY)
 
+    views = spec.get("views") or []
+    has_views = len(views) > 0
+    generation = meta.get("generation")
+    observed_generation = status.get("observedGeneration")
+    reconciled = _is_reconciled(generation, observed_generation, conditions, has_views=has_views)
+
     return {
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
@@ -111,13 +162,16 @@ def semantic_model_summary(cr: dict[str, Any]) -> dict[str, Any]:
         "catalog": connection.get("catalog"),
         "database": connection.get("database"),
         "model_version": status.get("modelVersion"),
+        "generation": generation,
+        "observed_generation": observed_generation,
+        "reconciled": reconciled,
         "published_configmap": status.get("publishedConfigMap"),
         "managed_by_mcp": labels.get(MCP_MANAGED_LABEL) == MCP_MANAGED_VALUE,
         "created_at": _iso(meta.get("creationTimestamp")),
         "dataset_count": len(ossie.get("datasets") or []),
         "metric_count": len(ossie.get("metrics") or []),
         "relationship_count": len(ossie.get("relationships") or []),
-        "view_count": len(spec.get("views") or []),
+        "view_count": len(views),
         "role_count": len(governance.get("roles") or []),
         "validated": validated,
         "compiled": compiled,
@@ -125,7 +179,13 @@ def semantic_model_summary(cr: dict[str, Any]) -> dict[str, Any]:
         "drift_detected": drift_detected,
         "views_ready": views_ready,
         "health": classify_model_health(
-            validated, compiled, published, drift_detected, views_ready
+            validated,
+            compiled,
+            published,
+            drift_detected,
+            views_ready,
+            has_views=has_views,
+            reconciled=reconciled,
         ),
     }
 
@@ -256,7 +316,6 @@ def semantic_model_to_dict(cr: dict[str, Any]) -> dict[str, Any]:
             "governance": gov_summary,
             "bindings": bindings,
             "conditions": condition_map(cr),
-            "observed_generation": status.get("observedGeneration"),
             "truncated": truncated,
         }
     )
@@ -291,6 +350,9 @@ def drift_report_for_model(cr: dict[str, Any]) -> dict[str, Any]:
         "name": summary["name"],
         "namespace": summary["namespace"],
         "model_version": summary["model_version"],
+        "generation": summary["generation"],
+        "observed_generation": summary["observed_generation"],
+        "reconciled": summary["reconciled"],
         "health": summary["health"],
         "validated": summary["validated"],
         "compiled": summary["compiled"],

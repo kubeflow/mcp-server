@@ -110,10 +110,13 @@ def make_semantic_model(
     compiled: str = "True",
     published: str = "True",
     drift_detected: str = "False",
-    views_ready: str = "True",
+    views_ready: str | None = "True",
+    views: list[dict[str, Any]] | None = None,
     bindings: list[dict[str, Any]] | None = None,
     resource_version: str = "42",
     uid: str = "uid-123",
+    generation: int = 1,
+    observed_generation: int | None = 1,
 ) -> dict[str, Any]:
     labels: dict[str, str] = {}
     if managed:
@@ -151,13 +154,25 @@ def make_semantic_model(
             ),
             "lastTransitionTime": CREATED,
         },
+    ]
+    if views_ready is not None:
+        conditions.append(
+            {
+                "type": "ViewsReady",
+                "status": views_ready,
+                "reason": "ViewsReady" if views_ready == "True" else "ViewError",
+                "message": "Views synced" if views_ready == "True" else "DDL denied",
+                "lastTransitionTime": CREATED,
+            }
+        )
+    default_views = [
         {
-            "type": "ViewsReady",
-            "status": views_ready,
-            "reason": "ViewsReady" if views_ready == "True" else "ViewError",
-            "message": "Views synced" if views_ready == "True" else "DDL denied",
-            "lastTransitionTime": CREATED,
-        },
+            "name": "v_revenue_monthly",
+            "metrics": ["total_revenue"],
+            "dimensions": ["orders.order_date"],
+            "timeGrain": "month",
+            "role": "analyst",
+        }
     ]
     default_bindings = [
         {
@@ -166,6 +181,14 @@ def make_semantic_model(
             "drift": ("column 'amount' removed" if drift_detected == "True" else ""),
         }
     ]
+    status_block: dict[str, Any] = {
+        "modelVersion": model_version,
+        "publishedConfigMap": f"semantic-model-{name}",
+        "bindings": bindings if bindings is not None else default_bindings,
+        "conditions": conditions,
+    }
+    if observed_generation is not None:
+        status_block["observedGeneration"] = observed_generation
     return {
         "apiVersion": "semantic.ossie.io/v1alpha1",
         "kind": "SemanticModel",
@@ -173,6 +196,7 @@ def make_semantic_model(
             "name": name,
             "namespace": namespace,
             "uid": uid,
+            "generation": generation,
             "resourceVersion": resource_version,
             "creationTimestamp": CREATED,
             "labels": labels,
@@ -192,23 +216,9 @@ def make_semantic_model(
                 ],
                 "external": {"providerRef": "opa-prod"},
             },
-            "views": [
-                {
-                    "name": "v_revenue_monthly",
-                    "metrics": ["total_revenue"],
-                    "dimensions": ["orders.order_date"],
-                    "timeGrain": "month",
-                    "role": "analyst",
-                }
-            ],
+            "views": views if views is not None else default_views,
         },
-        "status": {
-            "modelVersion": model_version,
-            "observedGeneration": 1,
-            "publishedConfigMap": f"semantic-model-{name}",
-            "bindings": bindings if bindings is not None else default_bindings,
-            "conditions": conditions,
-        },
+        "status": status_block,
     }
 
 

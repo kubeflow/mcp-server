@@ -266,32 +266,100 @@ def create_semantic_model(
         ).model_dump()
 
 
+def _normalize_view_database(connection: dict[str, Any] | None) -> str | None:
+    """Return an explicit ``viewDatabase`` string or ``None`` when omitted (operator default)."""
+    if not isinstance(connection, dict):
+        return None
+    raw = connection.get("viewDatabase")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        return stripped or None
+    return None
+
+
 def _check_view_database_migration(
     name: str,
     current_dict: dict[str, Any],
     connection: dict[str, Any] | None,
     views: list[dict[str, Any]] | None,
 ) -> ToolError | None:
-    """Prevent silently changing ``viewDatabase`` while governed views remain declared."""
+    """Prevent silently changing ``viewDatabase`` while governed views remain declared.
+
+    The operator's default view database is cluster-configurable (not necessarily
+    ``semantic_views``), so transitions between omitted and explicit ``viewDatabase``
+    values are rejected conservatively whenever governed views remain declared.
+    Omitted-to-omitted and explicit-equal updates are preserved.
+    """
     current_spec = current_dict.get("spec") or {}
     effective_views_after = views if views is not None else (current_spec.get("views") or [])
     if connection is None or not effective_views_after:
         return None
-    old_view_db = (current_spec.get("connection") or {}).get("viewDatabase") or "semantic_views"
-    new_view_db = connection.get("viewDatabase") or "semantic_views"
+    old_view_db = _normalize_view_database(current_spec.get("connection"))
+    new_view_db = _normalize_view_database(connection)
     if old_view_db == new_view_db:
         return None
+    old_desc = f"'{old_view_db}'" if old_view_db else "the operator default (omitted)"
+    new_desc = f"'{new_view_db}'" if new_view_db else "the operator default (omitted)"
+    preserve_hint = (
+        f"Preserve viewDatabase='{old_view_db}' in connection"
+        if old_view_db
+        else "Keep viewDatabase omitted in connection"
+    )
     return ToolError(
         error=(
-            f"Cannot change connection.viewDatabase from '{old_view_db}' to "
-            f"'{new_view_db}' while governed views are declared on SemanticModel '{name}'"
+            f"Cannot change connection.viewDatabase from {old_desc} to "
+            f"{new_desc} while governed views are declared on SemanticModel '{name}'"
         ),
         error_code=ErrorCode.VALIDATION_ERROR,
         hint=(
-            f"Preserve viewDatabase='{old_view_db}' in connection, or remove views "
-            "(views=[]) first so the operator drops old views before migrating"
+            f"{preserve_hint}, or remove views (views=[]) first so the operator "
+            "drops old views before migrating"
         ),
     )
+
+
+def _removed_view_names(
+    current_dict: dict[str, Any], views: list[dict[str, Any]] | None
+) -> list[str]:
+    """Return sorted names of governed views that would be dropped by replacing ``views``."""
+    if views is None:
+        return []
+    old_names = {
+        v["name"]
+        for v in ((current_dict.get("spec") or {}).get("views") or [])
+        if isinstance(v, dict) and isinstance(v.get("name"), str)
+    }
+    new_names = {v["name"] for v in views if isinstance(v, dict) and isinstance(v.get("name"), str)}
+    return sorted(old_names - new_names)
+
+
+def _build_update_preview(
+    name: str,
+    namespace: str,
+    current_dict: dict[str, Any],
+    current_summary: dict[str, Any],
+    patch_spec: dict[str, Any],
+    views: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    preview_config: dict[str, Any] = {
+        "action": "update_semantic_model",
+        "name": name,
+        "namespace": namespace,
+        "current_model_version": current_summary["model_version"],
+        "current_health": current_summary["health"],
+        "changed_fields": sorted(patch_spec),
+    }
+    removed_views = _removed_view_names(current_dict, views)
+    if removed_views:
+        preview_config["removed_views"] = removed_views
+    return PreviewResponse(
+        message=(
+            f"Preview: will update SemanticModel '{name}' in namespace '{namespace}' "
+            f"(replacing fields: {', '.join(sorted(patch_spec))}). "
+            "Set confirmed=True to execute."
+        ),
+        config=preview_config,
+    ).model_dump()
 
 
 def _build_replacement_manifest(
@@ -395,21 +463,7 @@ def update_semantic_model(
     current_summary = semantic_model_summary(current_dict)
 
     if not confirmed:
-        return PreviewResponse(
-            message=(
-                f"Preview: will update SemanticModel '{name}' in namespace '{ns}' "
-                f"(replacing fields: {', '.join(sorted(patch_spec))}). "
-                "Set confirmed=True to execute."
-            ),
-            config={
-                "action": "update_semantic_model",
-                "name": name,
-                "namespace": ns,
-                "current_model_version": current_summary["model_version"],
-                "current_health": current_summary["health"],
-                "changed_fields": sorted(patch_spec),
-            },
-        ).model_dump()
+        return _build_update_preview(name, ns, current_dict, current_summary, patch_spec, views)
 
     replacement = _build_replacement_manifest(current_dict, patch_spec)
 

@@ -330,6 +330,10 @@ rules:
   - apiGroups: ["trainer.kubeflow.org"]
     resources: ["trainjobs", "clustertrainingruntimes"]
     verbs: ["list", "get"]
+  # Semantic Operator (--clients semantic)
+  - apiGroups: ["semantic.ossie.io"]
+    resources: ["semanticmodels"]
+    verbs: ["list", "get"]
   - apiGroups: [""]
     resources: ["pods", "pods/log", "events"]
     verbs: ["list", "get"]

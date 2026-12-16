@@ -28,13 +28,50 @@ from kubeflow_mcp.semantic.types import (
 
 
 def test_classify_model_health_states() -> None:
-    assert classify_model_health(True, True, True, False, True) == "ready"
-    assert classify_model_health(True, True, True, False, None) == "ready"
+    assert classify_model_health(True, True, True, False, True, has_views=True) == "ready"
+    assert classify_model_health(True, True, True, False, None, has_views=False) == "ready"
+    assert classify_model_health(True, True, True, False, None, has_views=True) == "pending"
+    assert (
+        classify_model_health(True, True, True, False, True, has_views=True, reconciled=False)
+        == "pending"
+    )
     assert classify_model_health(True, True, True, True, True) == "drifted"
     assert classify_model_health(False, None, None, None, None) == "invalid"
     assert classify_model_health(True, False, None, None, None) == "invalid"
     assert classify_model_health(True, True, True, False, False) == "invalid"
     assert classify_model_health(None, None, None, None, None) == "pending"
+
+
+def test_stale_generation_and_unconfirmed_views_never_report_ready() -> None:
+    # Spec bumped to generation 2 while status still reflects generation 1.
+    stale_cr = make_semantic_model("retail", generation=2, observed_generation=1)
+    details = semantic_model_to_dict(stale_cr)
+    drift = drift_report_for_model(stale_cr)
+
+    assert details["generation"] == 2
+    assert details["observed_generation"] == 1
+    assert details["reconciled"] is False
+    assert details["health"] == "pending"
+    assert drift["generation"] == 2
+    assert drift["observed_generation"] == 1
+    assert drift["reconciled"] is False
+    assert drift["health"] == "pending"
+
+    # Condition-level observedGeneration mismatch is also treated as not yet reconciled.
+    cond_stale = make_semantic_model("retail", generation=2, observed_generation=2)
+    for cond in cond_stale["status"]["conditions"]:
+        if cond["type"] == "Published":
+            cond["observedGeneration"] = 1
+    assert semantic_model_summary(cond_stale)["reconciled"] is False
+    assert semantic_model_summary(cond_stale)["health"] == "pending"
+
+    # Model declaring views without a ViewsReady condition is pending until confirmed.
+    unconfirmed_views = make_semantic_model("retail", views_ready=None)
+    assert semantic_model_summary(unconfirmed_views)["health"] == "pending"
+
+    # Model with no declared views does not require ViewsReady to be ready.
+    no_views = make_semantic_model("retail", views=[], views_ready=None)
+    assert semantic_model_summary(no_views)["health"] == "ready"
 
 
 def test_semantic_model_summary_and_details_are_json_safe() -> None:
@@ -54,6 +91,9 @@ def test_semantic_model_summary_and_details_are_json_safe() -> None:
     assert summary["metric_count"] == 1
     assert summary["view_count"] == 1
     assert summary["role_count"] == 1
+    assert summary["generation"] == 1
+    assert summary["observed_generation"] == 1
+    assert summary["reconciled"] is True
     assert summary["health"] == "ready"
 
     assert details["datasets"][0]["dimensions"] == ["order_date", "region"]

@@ -201,6 +201,8 @@ Requires [Kubeflow Semantic Operator](https://github.com/kubeflow/semantic-opera
 | **Lifecycle** | `create_semantic_model`, `update_semantic_model`, `delete_semantic_model` | Create, update (replace), and delete MCP-managed `SemanticModel` CRs with preview confirmation |
 | **Query** | `list_semantic_metrics`, `list_semantic_dimensions`, `preview_semantic_sql`, `query_semantic_metric` | Ground certified metrics/dimensions, dry-run compile governed SQL, and run bounded queries |
 
+Replacing `views` via `update_semantic_model` causes the operator to drop removed SQL views in the warehouse, so both `update_semantic_model` and `delete_semantic_model` are marked destructive and reserved for `ml-engineer` and above. See `semantic://guides/workflow-patterns`.
+
 ## Personas & Configuration
 
 `--persona` controls which tools are exposed. Each level includes all tools from the level above it:
@@ -250,9 +252,9 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `KUBEFLOW_MCP_PIPELINES_NAMESPACE` | _(auto)_ | Override Kubeflow Pipelines namespace |
 | `KUBEFLOW_MCP_SEMANTIC_NAMESPACE` | _(auto)_ | Override default namespace for `SemanticModel` CRD operations |
 | `KUBEFLOW_MCP_SEMANTIC_SERVER_URL` | _(none)_ | Optional Semantic Server REST base URL (`http`/`https`) for query-plane tools |
-| `KUBEFLOW_MCP_SEMANTIC_TOKEN` | _(none)_ | Bearer JWT for Semantic Server (JWT auth mode) |
-| `KUBEFLOW_MCP_SEMANTIC_USER` | _(none)_ | Caller user sent via `X-Semantic-User` (header auth mode) |
-| `KUBEFLOW_MCP_SEMANTIC_ROLE` | _(none)_ | Caller role sent via `X-Semantic-Role` (header auth mode) |
+| `KUBEFLOW_MCP_SEMANTIC_TOKEN` | _(none)_ | Bearer JWT for Semantic Server (JWT auth mode; requires `https://` URL) |
+| `KUBEFLOW_MCP_SEMANTIC_USER` | _(none)_ | Caller user sent via `X-Semantic-User` (header auth mode; requires `https://` URL) |
+| `KUBEFLOW_MCP_SEMANTIC_ROLE` | _(none)_ | Caller role sent via `X-Semantic-Role` (header auth mode; requires `https://` URL) |
 | `LOG_FORMAT` / `LOG_LEVEL` | `auto` / `INFO` | Logging format and level |
 
 `KUBEFLOW_MCP_JWT_ISSUER` and `KUBEFLOW_MCP_JWT_AUDIENCE` are required with `KUBEFLOW_MCP_JWKS_URI`; the server refuses to start without them.

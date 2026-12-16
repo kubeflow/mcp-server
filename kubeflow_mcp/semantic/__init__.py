@@ -80,8 +80,10 @@ CLIENT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "then set confirmed=True to apply."
     ),
     "update_semantic_model": (
-        "Update an existing SemanticModel CR. Non-admin personas may only update MCP-managed "
-        "models. Preview first (confirmed=False), then set confirmed=True."
+        "[DESTRUCTIVE] Update an existing SemanticModel CR (replacing views drops removed "
+        "SQL views in the warehouse; replacing governance alters access policy). Non-admin "
+        "personas may only update MCP-managed models. Preview first (confirmed=False), "
+        "then set confirmed=True."
     ),
     "delete_semantic_model": (
         "[DESTRUCTIVE] Permanently delete a SemanticModel CR and its published ConfigMap and "
@@ -144,7 +146,7 @@ CLIENT_TOOL_ANNOTATIONS: dict[str, dict] = {
     "update_semantic_model": {
         "title": "Update Semantic Model",
         "readOnlyHint": False,
-        "destructiveHint": False,
+        "destructiveHint": True,
         "idempotentHint": True,
         "openWorldHint": True,
         "tags": ["semantic_lifecycle", "semantic", "models", "update"],

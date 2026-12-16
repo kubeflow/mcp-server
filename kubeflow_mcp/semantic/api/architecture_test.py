@@ -92,10 +92,11 @@ class TestModuleContract:
                 param = inspect.signature(tool).parameters["confirmed"]
                 assert param.default is False, tool.__name__
 
-    def test_delete_is_marked_destructive(self) -> None:
-        assert CLIENT_TOOL_ANNOTATIONS["delete_semantic_model"]["destructiveHint"] is True
-        assert CLIENT_TOOL_DESCRIPTIONS["delete_semantic_model"].startswith("[DESTRUCTIVE]")
-        assert "delete_semantic_model" in DESTRUCTIVE_TOOLS
+    def test_update_and_delete_are_marked_destructive(self) -> None:
+        for name in ("update_semantic_model", "delete_semantic_model"):
+            assert CLIENT_TOOL_ANNOTATIONS[name]["destructiveHint"] is True, name
+            assert CLIENT_TOOL_DESCRIPTIONS[name].startswith("[DESTRUCTIVE]"), name
+            assert name in DESTRUCTIVE_TOOLS, name
 
     def test_destructive_set_matches_hints(self) -> None:
         for name in TOOL_NAMES:
@@ -130,11 +131,12 @@ class TestPersonas:
         assert READ_TOOLS <= allowed
         assert not (MUTATING_TOOLS & allowed)
 
-    def test_data_scientist_can_create_and_delete_own_but_not_update(self) -> None:
+    def test_data_scientist_can_create_but_not_update_or_delete(self) -> None:
         allowed = get_allowed_tools("data-scientist")
         assert allowed is not None
-        assert {"create_semantic_model", "delete_semantic_model"} <= allowed
+        assert "create_semantic_model" in allowed
         assert "update_semantic_model" not in allowed
+        assert "delete_semantic_model" not in allowed
 
     def test_ml_engineer_gets_all_semantic_tools(self) -> None:
         allowed = get_allowed_tools("ml-engineer")

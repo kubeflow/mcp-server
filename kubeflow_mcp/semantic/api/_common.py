@@ -322,24 +322,35 @@ def _build_semantic_headers(
     if has_body:
         headers["Content-Type"] = "application/json"
     token = os.environ.get(SEMANTIC_TOKEN_ENV, "").strip()
-    if token:
-        if urlparse(base_url).scheme != "https":
-            return None, ToolError(
-                error=(
-                    f"Refusing to send {SEMANTIC_TOKEN_ENV} over plain HTTP "
-                    f"({SEMANTIC_SERVER_URL_ENV} must use https:// when a bearer token is set)"
-                ),
-                error_code=ErrorCode.VALIDATION_ERROR,
-                hint=(
-                    f"Configure an https:// {SEMANTIC_SERVER_URL_ENV} or unset "
-                    f"{SEMANTIC_TOKEN_ENV} for unauthenticated in-cluster HTTP"
-                ),
-            )
-        headers["Authorization"] = f"Bearer {token}"
     user = os.environ.get(SEMANTIC_USER_ENV, "").strip()
+    role = os.environ.get(SEMANTIC_ROLE_ENV, "").strip()
+    auth_envs = [
+        env_name
+        for env_name, val in (
+            (SEMANTIC_TOKEN_ENV, token),
+            (SEMANTIC_USER_ENV, user),
+            (SEMANTIC_ROLE_ENV, role),
+        )
+        if val
+    ]
+    if auth_envs and urlparse(base_url).scheme != "https":
+        joined = ", ".join(auth_envs)
+        return None, ToolError(
+            error=(
+                f"Refusing to send {joined} over plain HTTP "
+                f"({SEMANTIC_SERVER_URL_ENV} must use https:// when authentication or "
+                "identity headers are configured)"
+            ),
+            error_code=ErrorCode.VALIDATION_ERROR,
+            hint=(
+                f"Configure an https:// {SEMANTIC_SERVER_URL_ENV} or unset {joined} for "
+                "unauthenticated in-cluster HTTP"
+            ),
+        )
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     if user:
         headers[SEMANTIC_USER_HEADER] = user
-    role = os.environ.get(SEMANTIC_ROLE_ENV, "").strip()
     if role:
         headers[SEMANTIC_ROLE_HEADER] = role
     return headers, None

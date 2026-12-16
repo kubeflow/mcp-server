@@ -143,9 +143,10 @@ PERSONAS: dict[str, dict[str, Any]] = {
             # it is granted to the persona that submits experiments.
             "wait_for_hpo_experiment",
             "delete_hpo_experiment",
-            # Semantic Operator (create + delete own MCP-managed models)
+            # Semantic Operator: create new MCP-managed models only. Updating or deleting
+            # existing models stays at ml-engineer so data-scientist cannot bypass
+            # governance restrictions by deleting and recreating a shared model name.
             "create_semantic_model",
-            "delete_semantic_model",
         ],
     },
     "ml-engineer": {
@@ -166,8 +167,9 @@ PERSONAS: dict[str, dict[str, Any]] = {
             # Optimizer
             "create_hpo_experiment_from_spec",
             "update_hpo_experiment",
-            # Semantic Operator
+            # Semantic Operator (modify or delete MCP-managed models)
             "update_semantic_model",
+            "delete_semantic_model",
         ],
     },
     "platform-admin": {"tools": "*"},
@@ -184,6 +186,8 @@ DESTRUCTIVE_TOOLS = {
     "delete_hpo_experiment",
     # Lowering parallel_trial_count makes Katib delete trials, including completed ones.
     "update_hpo_experiment",
+    # Replacing views drops governed SQL views in the warehouse; replacing governance alters policy.
+    "update_semantic_model",
     "delete_semantic_model",
 }
 
