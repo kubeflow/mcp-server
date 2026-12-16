@@ -161,6 +161,20 @@ TOOL_PHASES: dict[str, list[str]] = {
         "get_hpo_experiment_events",
     ],
     "optimizer_lifecycle": ["delete_hpo_experiment", "update_hpo_experiment"],
+    # ── Semantic Operator (semantic.ossie.io/v1alpha1) phases ──
+    "semantic_discovery": ["list_semantic_models", "get_semantic_model"],
+    "semantic_monitoring": ["check_semantic_drift", "get_semantic_model_events"],
+    "semantic_lifecycle": [
+        "create_semantic_model",
+        "update_semantic_model",
+        "delete_semantic_model",
+    ],
+    "semantic_query": [
+        "list_semantic_metrics",
+        "list_semantic_dimensions",
+        "preview_semantic_sql",
+        "query_semantic_metric",
+    ],
 }
 
 # Reverse mapping: tool name -> phase
@@ -268,6 +282,38 @@ TOOL_NEXT_HINTS: dict[str, str] = {
     "create_hpo_experiment_from_spec": "Monitor with get_hpo_experiment_status() or wait_for_hpo_experiment()",
     "delete_hpo_experiment": "Resubmit with create_hpo_experiment() if needed",
     "update_hpo_experiment": "Check get_hpo_experiment(name) to confirm the new trial settings",
+    # ── Semantic Operator hints ──
+    "list_semantic_models": (
+        "Call get_semantic_model(name) for full details or check_semantic_drift() for drift status"
+    ),
+    "get_semantic_model": (
+        "Use check_semantic_drift(name) to inspect drift or list_semantic_metrics(model) to query"
+    ),
+    "check_semantic_drift": (
+        "Use get_semantic_model_events(name) to debug errors, or preview update_semantic_model(name)"
+    ),
+    "get_semantic_model_events": (
+        "Check get_semantic_model(name) for current conditions and bindings"
+    ),
+    "create_semantic_model": (
+        "Monitor reconciliation with get_semantic_model(name) and check_semantic_drift(name)"
+    ),
+    "update_semantic_model": (
+        "Verify the updated model version and conditions with get_semantic_model(name)"
+    ),
+    "delete_semantic_model": "Confirm removal with list_semantic_models()",
+    "list_semantic_metrics": (
+        "Call list_semantic_dimensions(model) before preview_semantic_sql() or query_semantic_metric()"
+    ),
+    "list_semantic_dimensions": (
+        "Preview governed SQL with preview_semantic_sql() or run query_semantic_metric()"
+    ),
+    "preview_semantic_sql": (
+        "Execute the validated request with query_semantic_metric() using the same metrics and dimensions"
+    ),
+    "query_semantic_metric": (
+        "Inspect the returned sql for provenance, or call list_semantic_metrics(model) for more metrics"
+    ),
 }
 
 
@@ -409,6 +455,25 @@ SDK_COMPATIBILITY: dict[str, object] = {
                 "delete_job",
                 "wait_for_job_status",
                 "get_job_logs",
+            ],
+        },
+        "semantic": {
+            "status": "implemented",
+            "sdk_client": "kubernetes.client.CustomObjectsApi (semantic.ossie.io/v1alpha1)",
+            "covered_methods": [],
+            "uncovered_methods": [],
+            "k8s_api_operations": [
+                "list_semantic_models (CustomObjectsApi list)",
+                "get_semantic_model (CustomObjectsApi get)",
+                "check_semantic_drift (CustomObjectsApi get/list)",
+                "get_semantic_model_events (CoreV1Api list_namespaced_event)",
+                "create_semantic_model (CustomObjectsApi create)",
+                "update_semantic_model (CustomObjectsApi get + patch)",
+                "delete_semantic_model (CustomObjectsApi delete)",
+                "list_semantic_metrics (Semantic Server REST GET /v1/models/{model}/metrics)",
+                "list_semantic_dimensions (Semantic Server REST GET /v1/models/{model}/dimensions)",
+                "preview_semantic_sql (Semantic Server REST POST /v1/models/{model}/sql)",
+                "query_semantic_metric (Semantic Server REST POST /v1/models/{model}/query)",
             ],
         },
         "feast": {

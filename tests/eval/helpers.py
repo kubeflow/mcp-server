@@ -86,11 +86,18 @@ GATE_ARGS: dict[str, dict[str, Any]] = {
     "create_pipeline": {"name": "pipe-a", "pipeline_code": PIPELINE_CODE, "namespace": "default"},
     "create_pipeline_run": {"pipeline": "pipe-a", "namespace": "default"},
     "create_runtime": {"name": "rt-a", "spec": {"template": {}}},
+    "create_semantic_model": {
+        "name": "retail",
+        "connection": {"catalog": "iceberg", "database": "retail_db"},
+        "ossie": {"name": "retail", "datasets": [{"name": "orders", "source": "orders"}]},
+        "namespace": "default",
+    },
     "create_spark_session": {"name": "spark-a"},
     "delete_experiment": {"name": EXPERIMENT, "namespace": "default"},
     "delete_hpo_experiment": {"name": "hpo-a", "namespace": "default"},
     "delete_pipeline": {"name": "pipe-a", "namespace": "default"},
     "delete_runtime": {"name": "rt-a"},
+    "delete_semantic_model": {"name": "retail", "namespace": "default"},
     "delete_spark_session": {"name": "spark-a"},
     "delete_training_job": {"name": "job-a"},
     "fine_tune": {"model": "hf://google/gemma-2b", "dataset": "hf://tatsu-lab/alpaca"},
@@ -100,6 +107,11 @@ GATE_ARGS: dict[str, dict[str, Any]] = {
     "run_custom_training": {"script": "print('hi')"},
     "stop_pipeline_run": {"run_id": RUNNING_RUN_ID, "namespace": "default"},
     "update_hpo_experiment": {"name": "hpo-a", "parallel_trial_count": 1, "namespace": "default"},
+    "update_semantic_model": {
+        "name": "retail",
+        "connection": {"catalog": "iceberg", "database": "retail_db"},
+        "namespace": "default",
+    },
     "update_training_job": {"name": "job-a", "action": "suspend"},
 }
 

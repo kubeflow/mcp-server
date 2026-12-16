@@ -1,0 +1,470 @@
+# Copyright The Kubeflow Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Lifecycle tools (create, update, delete) for ``SemanticModel`` resources."""
+
+from typing import Any
+
+from kubeflow_mcp.common.constants import ErrorCode
+from kubeflow_mcp.common.types import PreviewResponse, ToolError, ToolResponse
+from kubeflow_mcp.common.utils import (
+    K8S_TIMEOUT,
+    K8S_WRITE_TIMEOUT,
+    MCP_MANAGED_LABEL,
+    MCP_MANAGED_VALUE,
+    get_custom_objects_api,
+)
+from kubeflow_mcp.core.security import validate_k8s_name
+from kubeflow_mcp.semantic.api._common import (
+    CRD_API_VERSION,
+    CRD_GROUP,
+    CRD_KIND,
+    CRD_PLURAL,
+    CRD_VERSION,
+    check_ownership,
+    resolve_namespace,
+    semantic_k8s_error,
+    validate_confirmed,
+)
+from kubeflow_mcp.semantic.types import semantic_model_summary
+
+
+def _validate_connection(connection: Any) -> ToolError | None:
+    if not isinstance(connection, dict):
+        return ToolError(
+            error="connection must be an object with 'catalog' and 'database'",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    for required in ("catalog", "database"):
+        val = connection.get(required)
+        if not isinstance(val, str) or not val.strip():
+            return ToolError(
+                error=f"connection.{required} must be a non-empty string",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
+    view_db = connection.get("viewDatabase")
+    if view_db is not None and (not isinstance(view_db, str) or not view_db.strip()):
+        return ToolError(
+            error="connection.viewDatabase must be a non-empty string when provided",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    return None
+
+
+def _validate_ossie(ossie: Any) -> ToolError | None:
+    if not isinstance(ossie, dict):
+        return ToolError(
+            error="ossie must be an Apache Ossie semantic model object",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    model_name = ossie.get("name")
+    if not isinstance(model_name, str) or not model_name.strip():
+        return ToolError(
+            error="ossie.name must be a non-empty string",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    datasets = ossie.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        return ToolError(
+            error="ossie.datasets must be a non-empty list of dataset definitions",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    for idx, ds in enumerate(datasets):
+        if not isinstance(ds, dict):
+            return ToolError(
+                error=f"ossie.datasets[{idx}] must be an object",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
+        for field in ("name", "source"):
+            val = ds.get(field)
+            if not isinstance(val, str) or not val.strip():
+                return ToolError(
+                    error=f"ossie.datasets[{idx}].{field} must be a non-empty string",
+                    error_code=ErrorCode.VALIDATION_ERROR,
+                )
+    for list_field in ("metrics", "relationships", "custom_extensions"):
+        val = ossie.get(list_field)
+        if val is not None and (
+            not isinstance(val, list) or any(not isinstance(item, dict) for item in val)
+        ):
+            return ToolError(
+                error=f"ossie.{list_field} must be a list of objects",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
+    return None
+
+
+def _validate_extensions(
+    governance: Any,
+    views: Any,
+    joins: Any,
+    metric_constraints: Any,
+) -> ToolError | None:
+    if governance is not None:
+        if not isinstance(governance, dict):
+            return ToolError(
+                error="governance must be an object",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
+        roles = governance.get("roles")
+        if roles is not None and (
+            not isinstance(roles, list) or any(not isinstance(r, dict) for r in roles)
+        ):
+            return ToolError(
+                error="governance.roles must be a list of role policy objects",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
+    for field_name, val in (
+        ("views", views),
+        ("joins", joins),
+        ("metric_constraints", metric_constraints),
+    ):
+        if val is not None and (
+            not isinstance(val, list) or any(not isinstance(item, dict) for item in val)
+        ):
+            return ToolError(
+                error=f"{field_name} must be a list of objects",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
+    return None
+
+
+def _build_spec(
+    connection: dict[str, Any] | None,
+    ossie: dict[str, Any] | None,
+    governance: dict[str, Any] | None,
+    views: list[dict[str, Any]] | None,
+    joins: list[dict[str, Any]] | None,
+    metric_constraints: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    spec: dict[str, Any] = {}
+    if connection is not None:
+        spec["connection"] = connection
+    if ossie is not None:
+        spec["ossie"] = ossie
+    if governance is not None:
+        spec["governance"] = governance
+    if views is not None:
+        spec["views"] = views
+    if joins is not None:
+        spec["joins"] = joins
+    if metric_constraints is not None:
+        spec["metricConstraints"] = metric_constraints
+    return spec
+
+
+def create_semantic_model(
+    name: str,
+    connection: dict[str, Any],
+    ossie: dict[str, Any],
+    governance: dict[str, Any] | None = None,
+    views: list[dict[str, Any]] | None = None,
+    joins: list[dict[str, Any]] | None = None,
+    metric_constraints: list[dict[str, Any]] | None = None,
+    namespace: str | None = None,
+    confirmed: bool = False,
+) -> dict[str, Any]:
+    """Create a Kubeflow Semantic Operator ``SemanticModel`` custom resource.
+
+    Preview first (``confirmed=False``), then pass ``confirmed=True`` to create the CR
+    with the ``kubeflow-mcp/managed-by=mcp`` ownership label.
+
+    Args:
+        name: Kubernetes name for the ``SemanticModel`` CR.
+        connection: Query-engine catalog binding (``{"catalog": "...", "database": "..."}``).
+        ossie: Apache Ossie semantic model block (``name``, ``datasets``, optional ``metrics``
+            and ``relationships``). Operator extensions stay outside ``ossie``.
+        governance: Optional compile-time access policy (``defaultRole``, ``roles``, ``external``).
+        views: Optional governed SQL view definitions.
+        joins: Optional relationship join-type overrides.
+        metric_constraints: Optional metric-to-dimension grain constraints.
+        namespace: K8s namespace. Uses the configured default when omitted.
+        confirmed: Must be ``True`` to create the CR; defaults to ``False`` (preview).
+
+    Returns:
+        dict: ``PreviewResponse`` when ``confirmed=False``, or ``ToolResponse`` with the
+        created ``SemanticModel`` summary when ``confirmed=True``.
+    """
+    confirmed_err = validate_confirmed(confirmed)
+    if confirmed_err is not None:
+        return confirmed_err.model_dump()
+
+    name_err = validate_k8s_name(name, "name")
+    if name_err is not None:
+        return name_err.model_dump()
+
+    for err in (
+        _validate_connection(connection),
+        _validate_ossie(ossie),
+        _validate_extensions(governance, views, joins, metric_constraints),
+    ):
+        if err is not None:
+            return err.model_dump()
+
+    ns, ns_err = resolve_namespace(namespace)
+    if ns_err is not None or ns is None:
+        assert ns_err is not None
+        return ns_err.model_dump()
+
+    spec = _build_spec(connection, ossie, governance, views, joins, metric_constraints)
+    manifest: dict[str, Any] = {
+        "apiVersion": CRD_API_VERSION,
+        "kind": CRD_KIND,
+        "metadata": {
+            "name": name,
+            "namespace": ns,
+            "labels": {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE},
+        },
+        "spec": spec,
+    }
+
+    if not confirmed:
+        roles = (governance or {}).get("roles") or []
+        return PreviewResponse(
+            message=(
+                f"Preview: will create SemanticModel '{name}' in namespace '{ns}'. "
+                "Set confirmed=True to execute."
+            ),
+            config={
+                "action": "create_semantic_model",
+                "name": name,
+                "namespace": ns,
+                "ossie_name": ossie["name"],
+                "connection": connection,
+                "dataset_names": [ds["name"] for ds in ossie["datasets"]],
+                "metric_names": [m.get("name") for m in (ossie.get("metrics") or [])],
+                "view_count": len(views or []),
+                "role_names": [r.get("name") for r in roles if isinstance(r, dict)],
+                "labels": {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE},
+            },
+        ).model_dump()
+
+    try:
+        api = get_custom_objects_api()
+        created = api.create_namespaced_custom_object(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=ns,
+            plural=CRD_PLURAL,
+            body=manifest,
+            _request_timeout=K8S_WRITE_TIMEOUT,
+        )
+        summary = semantic_model_summary(created if isinstance(created, dict) else manifest)
+        return ToolResponse(data={"created": True, "model": summary}).model_dump()
+    except Exception as e:
+        return semantic_k8s_error(
+            e, f"create SemanticModel '{name}' in namespace '{ns}'"
+        ).model_dump()
+
+
+def update_semantic_model(
+    name: str,
+    connection: dict[str, Any] | None = None,
+    ossie: dict[str, Any] | None = None,
+    governance: dict[str, Any] | None = None,
+    views: list[dict[str, Any]] | None = None,
+    joins: list[dict[str, Any]] | None = None,
+    metric_constraints: list[dict[str, Any]] | None = None,
+    namespace: str | None = None,
+    confirmed: bool = False,
+) -> dict[str, Any]:
+    """Update an existing ``SemanticModel`` custom resource.
+
+    Non-admin personas may only update ``SemanticModel`` resources created by
+    ``kubeflow-mcp`` (carrying ``kubeflow-mcp/managed-by=mcp``). Preview first
+    (``confirmed=False``), then pass ``confirmed=True`` to apply the patch.
+
+    Args:
+        name: ``SemanticModel`` resource name.
+        connection: Replacement connection block, if changing.
+        ossie: Replacement Apache Ossie model block, if changing.
+        governance: Replacement governance policy block, if changing.
+        views: Replacement governed SQL views list, if changing.
+        joins: Replacement join-type overrides list, if changing.
+        metric_constraints: Replacement metric-constraint list, if changing.
+        namespace: K8s namespace. Uses the configured default when omitted.
+        confirmed: Must be ``True`` to patch the CR; defaults to ``False`` (preview).
+
+    Returns:
+        dict: ``PreviewResponse`` when ``confirmed=False``, or ``ToolResponse`` with the
+        updated ``SemanticModel`` summary when ``confirmed=True``.
+    """
+    confirmed_err = validate_confirmed(confirmed)
+    if confirmed_err is not None:
+        return confirmed_err.model_dump()
+
+    name_err = validate_k8s_name(name, "name")
+    if name_err is not None:
+        return name_err.model_dump()
+
+    patch_spec = _build_spec(connection, ossie, governance, views, joins, metric_constraints)
+    if not patch_spec:
+        return ToolError(
+            error=(
+                "Provide at least one field to update: connection, ossie, governance, "
+                "views, joins, or metric_constraints"
+            ),
+            error_code=ErrorCode.VALIDATION_ERROR,
+        ).model_dump()
+
+    if connection is not None:
+        err = _validate_connection(connection)
+        if err is not None:
+            return err.model_dump()
+    if ossie is not None:
+        err = _validate_ossie(ossie)
+        if err is not None:
+            return err.model_dump()
+    ext_err = _validate_extensions(governance, views, joins, metric_constraints)
+    if ext_err is not None:
+        return ext_err.model_dump()
+
+    ns, ns_err = resolve_namespace(namespace)
+    if ns_err is not None or ns is None:
+        assert ns_err is not None
+        return ns_err.model_dump()
+
+    ownership_err = check_ownership(name, ns, action="updated")
+    if ownership_err is not None:
+        return ownership_err.model_dump()
+
+    try:
+        api = get_custom_objects_api()
+        current = api.get_namespaced_custom_object(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=ns,
+            plural=CRD_PLURAL,
+            name=name,
+            _request_timeout=K8S_TIMEOUT,
+        )
+    except Exception as e:
+        return semantic_k8s_error(e, f"get SemanticModel '{name}' in namespace '{ns}'").model_dump()
+
+    current_dict = current if isinstance(current, dict) else {}
+    current_summary = semantic_model_summary(current_dict)
+    resource_version = (current_dict.get("metadata") or {}).get("resourceVersion")
+
+    if not confirmed:
+        return PreviewResponse(
+            message=(
+                f"Preview: will patch SemanticModel '{name}' in namespace '{ns}' "
+                f"(fields: {', '.join(sorted(patch_spec))}). Set confirmed=True to execute."
+            ),
+            config={
+                "action": "update_semantic_model",
+                "name": name,
+                "namespace": ns,
+                "current_model_version": current_summary["model_version"],
+                "current_health": current_summary["health"],
+                "changed_fields": sorted(patch_spec),
+            },
+        ).model_dump()
+
+    patch_body: dict[str, Any] = {"spec": patch_spec}
+    if resource_version:
+        patch_body["metadata"] = {"resourceVersion": resource_version}
+
+    try:
+        updated = api.patch_namespaced_custom_object(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=ns,
+            plural=CRD_PLURAL,
+            name=name,
+            body=patch_body,
+            _request_timeout=K8S_WRITE_TIMEOUT,
+        )
+        summary = semantic_model_summary(updated if isinstance(updated, dict) else current_dict)
+        return ToolResponse(
+            data={
+                "updated": True,
+                "changed_fields": sorted(patch_spec),
+                "model": summary,
+            }
+        ).model_dump()
+    except Exception as e:
+        return semantic_k8s_error(
+            e, f"update SemanticModel '{name}' in namespace '{ns}'"
+        ).model_dump()
+
+
+def delete_semantic_model(
+    name: str,
+    namespace: str | None = None,
+    confirmed: bool = False,
+) -> dict[str, Any]:
+    """Delete a ``SemanticModel`` custom resource permanently.
+
+    Deleting the CR causes the Semantic Operator to clean up its published ConfigMap
+    and any owned governed SQL views. Non-admin personas may only delete resources
+    created by ``kubeflow-mcp``. Preview first (``confirmed=False``), then pass
+    ``confirmed=True`` to execute.
+
+    Args:
+        name: ``SemanticModel`` resource name.
+        namespace: K8s namespace. Uses the configured default when omitted.
+        confirmed: Must be ``True`` to delete the CR; defaults to ``False`` (preview).
+
+    Returns:
+        dict: ``PreviewResponse`` when ``confirmed=False``, or ``ToolResponse`` confirming
+        deletion when ``confirmed=True``.
+    """
+    confirmed_err = validate_confirmed(confirmed)
+    if confirmed_err is not None:
+        return confirmed_err.model_dump()
+
+    name_err = validate_k8s_name(name, "name")
+    if name_err is not None:
+        return name_err.model_dump()
+
+    ns, ns_err = resolve_namespace(namespace)
+    if ns_err is not None or ns is None:
+        assert ns_err is not None
+        return ns_err.model_dump()
+
+    ownership_err = check_ownership(name, ns, action="deleted")
+    if ownership_err is not None:
+        return ownership_err.model_dump()
+
+    if not confirmed:
+        return PreviewResponse(
+            message=(
+                f"Preview: will permanently delete SemanticModel '{name}' in namespace '{ns}' "
+                "(operator will remove its published ConfigMap and owned SQL views). "
+                "Set confirmed=True to execute."
+            ),
+            config={
+                "action": "delete_semantic_model",
+                "name": name,
+                "namespace": ns,
+                "destructive": True,
+            },
+        ).model_dump()
+
+    try:
+        api = get_custom_objects_api()
+        api.delete_namespaced_custom_object(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=ns,
+            plural=CRD_PLURAL,
+            name=name,
+            _request_timeout=K8S_WRITE_TIMEOUT,
+        )
+        return ToolResponse(data={"deleted": True, "name": name, "namespace": ns}).model_dump()
+    except Exception as e:
+        return semantic_k8s_error(
+            e, f"delete SemanticModel '{name}' in namespace '{ns}'"
+        ).model_dump()
