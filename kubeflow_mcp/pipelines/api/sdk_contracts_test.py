@@ -100,8 +100,20 @@ class TestModels:
             ),
             (
                 "V2beta1PipelineTaskDetail",
-                {"display_name", "state", "pod_name", "child_tasks", "error"},
+                {
+                    "display_name",
+                    "state",
+                    "pod_name",
+                    "child_tasks",
+                    "error",
+                    "execution_id",
+                    "start_time",
+                    "end_time",
+                    "inputs",
+                    "outputs",
+                },
             ),
+            ("V2beta1ArtifactList", {"artifact_ids"}),
             ("V2beta1ListRunsResponse", {"runs", "next_page_token", "total_size"}),
             (
                 "V2beta1Experiment",

@@ -17,13 +17,14 @@ Error-to-fix reference for the `pipelines` client tools.
 | `VALIDATION_ERROR` "Invalid run_id" | Not a run UUID | Take the ID from `list_pipeline_runs()` |
 | `PERMISSION_DENIED` | Token or RBAC lacks access to KFP | Check `KUBEFLOW_MCP_PIPELINES_TOKEN` and the server's service account |
 | Run stuck in `pending` | No capacity, or image pull problems | `get_pipeline_logs(run_id)`; check cluster events |
-| `get_pipeline_logs` reports "pod no longer exists" | KFP cleaned up the task pod | Logs are gone from the cluster; check your log store |
+| `get_pipeline_logs` reports "pod no longer exists" | KFP cleaned up the task pod | Set `KUBEFLOW_MCP_PIPELINES_UI_URL` with Argo `archiveLogs` enabled to read archived logs, or check `get_pipeline_run(run_id)` for task timing, errors, and output artifact IDs |
 
 ## Server configuration
 
 | Variable | Purpose |
 |---|---|
 | `KUBEFLOW_MCP_PIPELINES_URL` | KFP API server URL; auto-discovered when unset |
+| `KUBEFLOW_MCP_PIPELINES_UI_URL` | Optional KFP UI base URL for archived `/k8s/pod/logs` fallback after pods are deleted |
 | `KUBEFLOW_MCP_PIPELINES_TOKEN` | Bearer token for the KFP API |
 | `KUBEFLOW_MCP_PIPELINES_NAMESPACE` | Default namespace for pipelines calls |
 
@@ -41,4 +42,4 @@ Error-to-fix reference for the `pipelines` client tools.
 - KFP experiments and pipelines carry no MCP ownership label, so `delete_experiment` and
   `delete_pipeline` are `platform-admin` only.
 - KFP runs carry no MCP ownership label, so stop and retry are limited to the `ml-engineer` persona and above.
-- `get_pipeline_logs` reads live pods only and returns the last lines of up to 10 pods.
+- `get_pipeline_logs` reads live pods first (up to 10 pods) and falls back to KFP UI `/k8s/pod/logs` for archived logs only when `KUBEFLOW_MCP_PIPELINES_UI_URL` is configured.
