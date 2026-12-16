@@ -265,7 +265,7 @@ kind: ClusterRole
 metadata:
   name: kubeflow-mcp-server
 rules:
-  # Health: health_check probes list_namespace
+  # Health: health_check probes list_namespace (optional: a 403 still counts as reachable)
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["list"]
@@ -304,7 +304,7 @@ kind: ClusterRole
 metadata:
   name: kubeflow-mcp-readonly
 rules:
-  # Health: health_check probes list_namespace
+  # Health: health_check probes list_namespace (optional: a 403 still counts as reachable)
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["list"]
