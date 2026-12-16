@@ -19,7 +19,12 @@ import re
 from typing import Any
 
 from kubeflow_mcp.common.constants import ErrorCode
-from kubeflow_mcp.common.types import ToolError, exception_details, is_k8s_forbidden
+from kubeflow_mcp.common.types import (
+    ToolError,
+    exception_details,
+    has_k8s_status,
+    is_k8s_forbidden,
+)
 from kubeflow_mcp.common.utils import get_pipelines_effective_namespace
 from kubeflow_mcp.core.policy import get_allowed_namespaces
 from kubeflow_mcp.core.security import check_namespace_allowed, validate_namespace
@@ -257,16 +262,6 @@ def check_experiment_namespace(experiment: Any, namespace: str) -> ToolError | N
     return check_resource_namespace(experiment, namespace, "Experiment")
 
 
-def _http_status(exc: Exception) -> int | None:
-    # kfp_server_api and kubernetes both raise an ``ApiException`` with an int status.
-    # Matched by class name, including base classes, so this works without importing
-    # either package and still catches subclasses.
-    if not any(cls.__name__ == "ApiException" for cls in type(exc).__mro__):
-        return None
-    status = getattr(exc, "status", None)
-    return status if isinstance(status, int) else None
-
-
 def pipelines_error(exc: Exception, action: str) -> ToolError:
     """Map an exception from the SDK or the KFP API to a ``ToolError``."""
     if isinstance(exc, ImportError):
@@ -284,8 +279,7 @@ def pipelines_error(exc: Exception, action: str) -> ToolError:
     if isinstance(exc, TimeoutError):
         return ToolError(error=str(exc), error_code=ErrorCode.TIMEOUT)
 
-    status = _http_status(exc)
-    if status == 404:
+    if has_k8s_status(exc, 404):
         return ToolError(
             error=f"Not found while trying to {action}", error_code=ErrorCode.RESOURCE_NOT_FOUND
         )
@@ -293,6 +287,12 @@ def pipelines_error(exc: Exception, action: str) -> ToolError:
         return ToolError(
             error=f"Permission denied while trying to {action}",
             error_code=ErrorCode.PERMISSION_DENIED,
+            details=exception_details(exc),
+        )
+    if has_k8s_status(exc, 400, 409, 422):
+        return ToolError(
+            error=f"Invalid request while trying to {action}: {exc}",
+            error_code=ErrorCode.VALIDATION_ERROR,
             details=exception_details(exc),
         )
 
