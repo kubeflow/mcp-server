@@ -19,6 +19,8 @@ from __future__ import annotations
 import ast
 import inspect
 import threading
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -38,6 +40,7 @@ from kubeflow_mcp.trainer.api.training import (
     _should_apply_hf_dataset_workaround,
     _uncalled_train_call,
     _validate_resources_per_node,
+    _validate_scheduling,
     fine_tune,
     run_container_training,
     run_custom_training,
@@ -1465,9 +1468,18 @@ def test_explicit_workspace_does_not_require_runtime_lookup(mount_path: str) -> 
         {"volumes": [{"name": "data", "persistentVolumeClaim": {"claim_name": "data"}}]},
         {"volumes": [{"name": "data", "persistentVolumeClaim": {}}]},
         {"volumes": [{"name": "data"}]},
+        {"volumes": [{"name": "data", "emptyDir": None}]},
         {
             "volumes": [
                 {"name": "data", "emptyDir": {}, "persistentVolumeClaim": {"claimName": "data"}}
+            ]
+        },
+        {
+            "volumes": [
+                {
+                    "name": "data",
+                    "ephemeral": {"volumeClaimTemplate": {"spec": {"storage_class_name": "fast"}}},
+                }
             ]
         },
         {"volume_mounts": [{"name": "data", "mount_path": "/workspace"}]},
@@ -1496,6 +1508,68 @@ def test_storage_accepts_kubernetes_fields_and_runtime_mounts():
         is None
     )
     assert _validate_storage(None, [{"name": "runtime-volume", "mountPath": "/runtime"}]) is None
+
+
+@pytest.mark.parametrize(("tool", "config"), _TRAINING_TOOLS)
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize(
+    ("scheduling", "message"),
+    [
+        (
+            {"affinity": {"node_affinity": {}}},
+            "pod.affinity: unknown Kubernetes fields ['node_affinity']; use camelCase",
+        ),
+        (
+            {
+                "affinity": {
+                    "nodeAffinity": {
+                        "preferredDuringSchedulingIgnoredDuringExecution": [
+                            {"weight": 1, "preference": {"match_expressions": []}}
+                        ]
+                    }
+                }
+            },
+            "pod.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0]"
+            ".preference: unknown Kubernetes fields ['match_expressions']; use camelCase",
+        ),
+        (
+            {"tolerations": [{"operator": "Exists"}, {"key": "spot", "toleration_seconds": 60}]},
+            "pod.tolerations[1]: unknown Kubernetes fields ['toleration_seconds']; use camelCase",
+        ),
+        ({"tolerations": {"operator": "Exists"}}, "pod.tolerations must be a list"),
+        ({"image_pull_secrets": ["regcred"]}, "pod.imagePullSecrets[0] must be an object"),
+    ],
+)
+def test_scheduling_rejected_before_preview_or_submission(
+    tool: Callable[..., dict[str, Any]],
+    config: dict[str, Any],
+    confirmed: bool,
+    scheduling: dict[str, Any],
+    message: str,
+) -> None:
+    with patch(PATCH_CLIENT) as sdk, patch(PATCH_GPU_CHECK) as gpu:
+        result = tool(**config, **scheduling, confirmed=confirmed)
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert result["error"] == message
+    sdk.assert_not_called()
+    gpu.assert_not_called()
+
+
+def test_scheduling_accepts_kubernetes_fields() -> None:
+    term = {"matchExpressions": [{"key": "gpu", "operator": "In", "values": ["a100"]}]}
+    required = {"nodeSelectorTerms": [term]}
+    assert (
+        _validate_scheduling(
+            tolerations=[{"key": "spot", "operator": "Exists", "tolerationSeconds": 60}],
+            affinity={
+                "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": required},
+                "podAffinity": None,
+            },
+            image_pull_secrets=[{"name": "regcred"}],
+        )
+        is None
+    )
+    assert _validate_scheduling(None, None, None) is None
 
 
 @pytest.mark.parametrize("confirmed", [False, True])
