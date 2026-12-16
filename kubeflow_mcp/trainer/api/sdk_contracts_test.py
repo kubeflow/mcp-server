@@ -664,6 +664,22 @@ class TestMCPToSDKConversions:
 
         assert marker == ["ran"]
 
+    def test_make_train_func_leaves_train_to_main(self) -> None:
+        """PyTorch's MNIST example, like many scripts, calls train(...) from main()."""
+        marker = self._run_wrapped_train(
+            """
+                import builtins
+                def train(epoch):
+                    builtins._kubeflow_mcp_train_marker.append(epoch)
+                def main():
+                    for epoch in range(2):
+                        train(epoch)
+                main()
+            """
+        )
+
+        assert marker == [0, 1]
+
     def test_make_train_func_forwards_func_args_to_user_defined_train(self):
         """Generated train() should forward matching func_args to a user-defined train()."""
         marker = self._run_wrapped_train(
