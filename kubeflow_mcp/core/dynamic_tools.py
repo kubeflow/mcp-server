@@ -31,6 +31,8 @@ tool schema overhead.
 
 import inspect
 import logging
+import math
+import re
 import threading
 import warnings
 from collections.abc import Callable
@@ -453,19 +455,66 @@ def find_tools(query: str, top_k: int = 5) -> dict[str, Any]:
     }
 
 
+# Common English words carry no signal about which tool is meant ("is", "the", "my").
+_STOP_WORDS = frozenset(
+    "a about all an and any are as at be been but by can could did do does for from had has "
+    "have how i if in into is it its just me my no not of on or our please show so some than "
+    "that the their them then there these they this those to us was we were what when where "
+    "which who why will with would you your".split()
+)
+
+
+def _words(text: str) -> set[str]:
+    """Lowercase words, with camelCase split (ClusterTrainingRuntime -> cluster training runtime)."""
+    return set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text).lower()))
+
+
+def _word_hit(keyword: str, words: set[str]) -> float:
+    """How well ``keyword`` matches ``words``: 1 for the same word or a shared prefix of
+    4+ letters (runtime/runtimes, health/healthy), 0.9 for a plural of a shorter word
+    (job/jobs, run/runs), else 0.
+
+    The 4-letter floor keeps "run" from matching "runtime". A plural counts a little less
+    than the exact word, so "job" still prefers ``get_training_job`` on a tie.
+    """
+    if keyword in words:
+        return 1.0
+    if len(keyword) >= 4 and any(
+        len(w) >= 4 and (w.startswith(keyword) or keyword.startswith(w)) for w in words
+    ):
+        return 1.0
+    if f"{keyword}s" in words or (keyword.endswith("s") and keyword[:-1] in words):
+        return 0.9
+    return 0.0
+
+
 def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
-    """Fallback keyword search when embeddings unavailable."""
-    query_lower = query.lower()
-    keywords = query_lower.split()
+    """Fallback keyword search when embeddings are unavailable.
 
-    scores = {}
-    for name, info in TOOL_REGISTRY.items():
-        text = f"{name} {info['description']} {info['category']}".lower()
-        score = sum(1 for kw in keywords if kw in text)
-        if score > 0:
-            scores[name] = score
+    Each query word is weighted by how few tools mention it, so a word found in many
+    tools (such as "training") counts for less than the word that tells them apart.
+    A hit in the tool name counts twice as much as one in the description.
+    """
+    docs = {
+        name: (_words(name), _words(f"{info['description']} {info['category']}"))
+        for name, info in TOOL_REGISTRY.items()
+    }
+    scores: dict[str, float] = {}
+    for keyword in _words(query) - _STOP_WORDS:
+        hits: dict[str, float] = {}
+        for name, (name_words, desc_words) in docs.items():
+            strength = max(2 * _word_hit(keyword, name_words), _word_hit(keyword, desc_words))
+            if strength:
+                hits[name] = strength
+        if not hits:
+            continue
+        weight = math.log(1 + len(docs) / len(hits))
+        for name, factor in hits.items():
+            scores[name] = scores.get(name, 0.0) + factor * weight
 
-    sorted_tools = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
+    # Query words come from a set, so ``scores`` is filled in no fixed order. Sorting
+    # the registry order instead keeps equal scores in registry order on every run.
+    sorted_tools = sorted((n for n in docs if n in scores), key=lambda n: -scores[n])[:top_k]
     return {
         "query": query,
         "mode": "keyword_fallback",
@@ -476,7 +525,7 @@ def _keyword_search(query: str, top_k: int = 5) -> dict[str, Any]:
                 "category": TOOL_REGISTRY[name]["category"],
                 "parameters": _tool_parameters(name),
             }
-            for name, _ in sorted_tools
+            for name in sorted_tools
         ],
         "hint": "Use execute_tool(tool_name, {args}) to run a tool",
     }
