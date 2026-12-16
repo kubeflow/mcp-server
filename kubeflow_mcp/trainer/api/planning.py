@@ -705,6 +705,24 @@ def _qlora_hint(estimate: dict[str, Any]) -> str | None:
     return None
 
 
+def _add_pre_flight_estimate(
+    estimate: dict[str, Any], result: dict[str, Any], next_steps: list[str]
+) -> bool:
+    """Add a model estimate to pre_flight, tolerating HuggingFace service errors."""
+    error_code = estimate.get("error_code")
+    if error_code == ErrorCode.SDK_ERROR:
+        # HuggingFace metadata is optional; its outage should not hide cluster checks.
+        result["estimate"] = estimate
+        next_steps.append(
+            "Resource estimate unavailable — check HuggingFace access or model metadata"
+        )
+        return True
+    if error_code:
+        return False
+    result["estimate"] = estimate.get("data", estimate)
+    return True
+
+
 def pre_flight(
     model: str = "",
     num_workers: int = 1,
@@ -781,10 +799,8 @@ def pre_flight(
             batch_size=batch_size,
             quantization=quantization,
         )
-        if estimate.get("error_code"):
+        if not _add_pre_flight_estimate(estimate, result, next_steps):
             return estimate
-        estimate_data = estimate.get("data", estimate)
-        result["estimate"] = estimate_data
 
     from kubeflow_mcp.trainer.api.discovery import list_runtimes as _list_runtimes
 
