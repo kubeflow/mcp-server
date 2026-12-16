@@ -47,6 +47,23 @@ def test_status_shows_stubs():
     assert "stub" in result.output
 
 
+def test_status_reports_client_without_its_extra_as_not_installed():
+    import importlib
+
+    real_import_module = importlib.import_module
+
+    def import_module(name, *args, **kwargs):
+        if name == "kubeflow.spark":
+            raise ImportError("No module named 'pyspark'")
+        return real_import_module(name, *args, **kwargs)
+
+    with patch("importlib.import_module", side_effect=import_module):
+        result = CliRunner().invoke(cli, ["status"])
+    assert result.exit_code == 0
+    assert "spark: not installed" in result.output
+    assert "trainer: implemented" in result.output
+
+
 # --- serve: input validation ---
 
 
