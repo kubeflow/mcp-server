@@ -434,6 +434,7 @@ def test_inspect_controller_events_fall_back_when_first_timestamp_is_missing(
     event.message = "Training job failed"
     event.count = 1
     event.first_timestamp = None
+    event.last_timestamp = None
     event.event_time = None
     event.metadata.creation_timestamp = None
     timestamp = datetime.fromisoformat(expected)
@@ -449,6 +450,7 @@ def test_inspect_controller_events_fall_back_when_first_timestamp_is_missing(
 
     data = verify_tool_success(result)
     assert data["events"][0]["first_seen"] == expected
+    assert data["events"][0]["last_seen"] == expected
     assert data["count"] == 1
 
 
