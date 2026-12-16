@@ -18,6 +18,7 @@ import http.client
 import logging
 import os
 import re
+import time
 import urllib.request
 from collections import deque
 from typing import Any, NamedTuple
@@ -57,6 +58,9 @@ MAX_LOG_PODS = 10
 MAX_LOG_CHARS = 10_000
 # Hard byte cap when streaming archived logs from KFP UI so a huge log cannot OOM the server.
 MAX_ARCHIVED_LOG_BYTES = 1_048_576
+# Total time budget across all archived log reads in one get_pipeline_logs call so a slow
+# KFP UI cannot stall returning live Kubernetes logs already collected in the same response.
+ARCHIVE_TOTAL_TIMEOUT_SECONDS = 10.0
 # Argo, which runs KFP tasks, puts the user's step in the "main" container.
 _STEP_CONTAINER = "main"
 # KFP annotates launcher (user step executor) pods with this runtime role.
@@ -371,8 +375,31 @@ def _expected_content_length(headers: Any) -> int | None:
     return parsed_len if parsed_len >= 0 else None
 
 
+def _archive_budget_error() -> str:
+    return (
+        f"pod no longer exists; archived log fallback time budget "
+        f"({ARCHIVE_TOTAL_TIMEOUT_SECONDS:g}s) exceeded — pass task=... to query a "
+        f"specific pod or check {PIPELINES_UI_URL_ENV}"
+    )
+
+
+def _remaining_archive_timeout(deadline: float | None) -> float | None:
+    if deadline is None:
+        return float(K8S_TIMEOUT)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    return min(float(K8S_TIMEOUT), remaining)
+
+
 def _read_archive_stream(
-    resp: Any, tail_lines: int, run_id: str, namespace: str, pod: str
+    resp: Any,
+    tail_lines: int,
+    run_id: str,
+    namespace: str,
+    pod: str,
+    *,
+    deadline: float | None = None,
 ) -> _ArchivedLogResult:
     headers = getattr(resp, "headers", None) or {}
     content_type = headers.get("Content-Type", "").lower()
@@ -383,6 +410,14 @@ def _read_archive_stream(
     window: deque[str] = deque(maxlen=tail_lines)
     bytes_read = 0
     while bytes_read < MAX_ARCHIVED_LOG_BYTES:
+        if deadline is not None and time.monotonic() >= deadline:
+            logger.warning(
+                "Archived log stream exceeded total time budget for run_id=%s namespace=%s pod=%s",
+                run_id,
+                namespace,
+                pod,
+            )
+            return _ArchivedLogResult(logs=None, error=_archive_budget_error())
         raw_line = resp.readline(MAX_ARCHIVED_LOG_BYTES - bytes_read)
         if not raw_line:
             break
@@ -411,9 +446,14 @@ def _read_archive_stream(
             ),
         )
 
-    archive_truncated = bytes_read >= MAX_ARCHIVED_LOG_BYTES and (
-        bool(resp.read(1)) or (expected_len is not None and expected_len > bytes_read)
-    )
+    archive_truncated = False
+    if bytes_read >= MAX_ARCHIVED_LOG_BYTES:
+        if expected_len is not None and expected_len > bytes_read:
+            archive_truncated = True
+        elif deadline is not None and time.monotonic() >= deadline:
+            archive_truncated = True
+        else:
+            archive_truncated = bool(resp.read(1))
     return _ArchivedLogResult(logs="".join(window), archive_truncated=archive_truncated)
 
 
@@ -425,6 +465,7 @@ def _read_archived_pod_log(
     *,
     base_url: str | None = None,
     created_at: str | None = None,
+    deadline: float | None = None,
 ) -> _ArchivedLogResult:
     """Fetch archived pod logs from the KFP UI ``/k8s/pod/logs`` endpoint when configured.
 
@@ -435,6 +476,16 @@ def _read_archived_pod_log(
     resolved_url = base_url if base_url is not None else get_pipelines_ui_url()
     if not resolved_url:
         return _ArchivedLogResult(logs=None)
+    timeout = _remaining_archive_timeout(deadline)
+    if timeout is None:
+        logger.warning(
+            "Skipping archived log lookup (total time budget exceeded) for "
+            "run_id=%s namespace=%s pod=%s",
+            run_id,
+            namespace,
+            pod,
+        )
+        return _ArchivedLogResult(logs=None, error=_archive_budget_error())
     params: dict[str, str] = {"podname": pod, "runid": run_id, "podnamespace": namespace}
     createdat_date = _format_createdat(created_at)
     if createdat_date:
@@ -460,7 +511,7 @@ def _read_archived_pod_log(
     req = urllib.request.Request(url, headers=headers, method="GET")
     opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with opener.open(req, timeout=K8S_TIMEOUT) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             if status == 404:
                 return _ArchivedLogResult(logs=None)
@@ -490,7 +541,7 @@ def _read_archived_pod_log(
                         f"check {PIPELINES_UI_URL_ENV} health"
                     ),
                 )
-            return _read_archive_stream(resp, tail_lines, run_id, namespace, pod)
+            return _read_archive_stream(resp, tail_lines, run_id, namespace, pod, deadline=deadline)
     except HTTPError as e:
         if e.code == 404:
             logger.debug("No archived log found (HTTP 404) for pod %s", pod)
@@ -541,24 +592,30 @@ def _read_pod_logs(
 ) -> list[dict[str, Any]]:
     """Read each pod's log tail, sharing the character budget among pods that return logs."""
     results: list[dict[str, Any]] = []
+    archive_deadline: float | None = None
+
+    def _lookup_archived(pod_name: str) -> _ArchivedLogResult:
+        nonlocal archive_deadline
+        if not ui_url:
+            return _ArchivedLogResult(logs=None)
+        if archive_deadline is None:
+            archive_deadline = time.monotonic() + ARCHIVE_TOTAL_TIMEOUT_SECONDS
+        return _read_archived_pod_log(
+            pod_name,
+            run_id,
+            namespace,
+            tail_lines,
+            base_url=ui_url,
+            created_at=created_at,
+            deadline=archive_deadline,
+        )
+
     for name, pod, missing in pods:
         entry: dict[str, Any] = {"task": name, "pod": pod}
         if validate_k8s_name(pod, "pod") is not None:
             entry["error"] = "invalid pod name"
         elif missing:
-            archived = (
-                _read_archived_pod_log(
-                    pod,
-                    run_id,
-                    namespace,
-                    tail_lines,
-                    base_url=ui_url,
-                    created_at=created_at,
-                )
-                if ui_url
-                else _ArchivedLogResult(logs=None)
-            )
-            _apply_archived_result(entry, archived)
+            _apply_archived_result(entry, _lookup_archived(pod))
         else:
             try:
                 # Cap per-pod live text immediately so multi-pod large lines stay memory-bounded.
@@ -567,19 +624,7 @@ def _read_pod_logs(
             except Exception as e:
                 status = getattr(e, "status", None)
                 if status == 404:
-                    archived = (
-                        _read_archived_pod_log(
-                            pod,
-                            run_id,
-                            namespace,
-                            tail_lines,
-                            base_url=ui_url,
-                            created_at=created_at,
-                        )
-                        if ui_url
-                        else _ArchivedLogResult(logs=None)
-                    )
-                    _apply_archived_result(entry, archived)
+                    _apply_archived_result(entry, _lookup_archived(pod))
                 else:
                     entry["error"] = f"could not read logs: {e}"
                 logger.debug("Reading logs of pod %s failed: %s", pod, e)

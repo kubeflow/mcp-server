@@ -1018,3 +1018,75 @@ class TestGetPipelineLogsArchivedFallback:
 
         assert data["pods"][0]["error"] == "invalid pod name"
         opener.open.assert_not_called()
+
+    def test_archived_fallback_enforces_total_time_budget_across_pods(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "RUNNING",
+            tasks=[
+                make_task("train", pod="train-node"),
+                make_task("step-1", pod="missing-1"),
+                make_task("step-2", pod="missing-2"),
+                make_task("step-3", pod="missing-3"),
+            ],
+        )
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[make_pod("train-launcher", node="train-node", role="launcher")]
+        )
+        core_api.read_namespaced_pod_log.return_value = "live train log"
+
+        now = [100.0]
+        monkeypatch.setattr(monitoring.time, "monotonic", lambda: now[0])
+
+        seen_timeouts: list[float] = []
+
+        def fake_open(req: urllib.request.Request, timeout: float) -> _FakeHttpResponse:
+            seen_timeouts.append(timeout)
+            if "missing-1" in req.full_url:
+                now[0] = 108.0
+                return _FakeHttpResponse(b"step 1 archived\n")
+            now[0] = 111.0
+            raise TimeoutError("slow kfp ui")
+
+        self._mock_opener(monkeypatch, fake_open)
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        by_pod = {p["pod"]: p for p in data["pods"]}
+        assert by_pod["train-launcher"]["logs"] == "live train log"
+        assert by_pod["missing-1"]["logs"] == "step 1 archived\n"
+        assert "TimeoutError" in by_pod["missing-2"]["error"]
+        assert "time budget" in by_pod["missing-3"]["error"]
+        assert seen_timeouts == [5.0, 2.0]
+
+    def test_archived_stream_stops_when_budget_expires_mid_stream(
+        self,
+        kfp_client: MagicMock,
+        core_api: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(PIPELINES_UI_URL_ENV, "https://kfp-ui.example.com")
+        kfp_client.get_run.return_value = make_run(
+            "SUCCEEDED", tasks=[make_task("train", pod="gone-pod")]
+        )
+        core_api.read_namespaced_pod_log.side_effect = ApiException(404)
+
+        now = [100.0]
+        monkeypatch.setattr(monitoring.time, "monotonic", lambda: now[0])
+
+        class _SlowStream(_FakeHttpResponse):
+            def readline(self, size: int | None = -1) -> bytes:
+                now[0] += 15.0
+                return b"trickle\n"
+
+        self._mock_opener(monkeypatch, lambda req, timeout: _SlowStream(b""))
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert "time budget" in data["pods"][0]["error"]
+        assert "source" not in data["pods"][0]
