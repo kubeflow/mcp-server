@@ -435,6 +435,11 @@ def validate_resource_limits(
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
 
+    if gpu is not None and (isinstance(gpu, bool) or not isinstance(gpu, int)):
+        return ToolError(
+            error="GPU count must be an integer",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
     if gpu is not None and gpu < 0:
         return ToolError(
             error="GPU count cannot be negative",
@@ -475,12 +480,26 @@ def validate_training_bounds(
         ("lora_alpha", lora_alpha, 1, MAX_LORA_RANK * 4),
     ]
     for name, value, lo, hi in checks:
-        if value is not None and not (lo <= value <= hi):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            return ToolError(
+                error=f"{name} must be an integer",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            )
+        if not (lo <= value <= hi):
             return ToolError(
                 error=f"{name} must be between {lo} and {hi}, got {value}",
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
 
+    if lora_dropout is not None and (
+        isinstance(lora_dropout, bool) or not isinstance(lora_dropout, (int, float))
+    ):
+        return ToolError(
+            error="lora_dropout must be a number",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
     if lora_dropout is not None and not (0.0 <= lora_dropout <= 1.0):
         return ToolError(
             error=f"lora_dropout must be between 0.0 and 1.0, got {lora_dropout}",
