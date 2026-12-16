@@ -505,6 +505,8 @@ class TestSemanticHelpers:
             ("https://semantic.example.com?x=1", None),
             ("https://semantic.example.com#frag", None),
             ("https://semantic.example.com/with space", None),
+            ("https://[broken", None),
+            ("http://semantic.example.com:abc", None),
         ],
     )
     def test_server_url_validation(
@@ -533,3 +535,7 @@ class TestSemanticHelpers:
         mock_api.return_value.get_namespaced_custom_object.side_effect = ApiException(status=403)
         with pytest.raises(ApiException):
             get_semantic_model_ownership("denied", "analytics")
+
+        mock_api.return_value.get_namespaced_custom_object.side_effect = ApiException(status=500)
+        with pytest.raises(ApiException):
+            get_semantic_model_ownership("broken", "analytics")

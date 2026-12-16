@@ -289,3 +289,74 @@ class TestSemanticQueryTools:
         req = urllib.request.Request("https://semantic.example.com/v1/models/retail/metrics")
         with pytest.raises(HTTPError, match="Redirect refused"):
             handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com")
+
+    def test_rejects_malformed_server_payloads_and_accepts_empty_lists(
+        self,
+        semantic_apis: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(SEMANTIC_SERVER_URL_ENV, "https://semantic.example.com")
+
+        _mock_opener(monkeypatch, lambda req, timeout: FakeJsonResponse({"metrics": 1}))
+        assert list_semantic_metrics("retail")["error_code"] == "SDK_ERROR"
+
+        _mock_opener(monkeypatch, lambda req, timeout: FakeJsonResponse({"dimensions": "bad"}))
+        assert list_semantic_dimensions("retail")["error_code"] == "SDK_ERROR"
+
+        _mock_opener(monkeypatch, lambda req, timeout: FakeJsonResponse({}))
+        assert preview_semantic_sql("retail", metrics=["m"])["error_code"] == "SDK_ERROR"
+
+        _mock_opener(
+            monkeypatch,
+            lambda req, timeout: FakeJsonResponse(
+                {"rows": {}, "columns": ["a"], "sql": "SELECT 1"}
+            ),
+        )
+        assert query_semantic_metric("retail", metrics=["m"])["error_code"] == "SDK_ERROR"
+
+        # Valid empty lists still succeed.
+        _mock_opener(monkeypatch, lambda req, timeout: FakeJsonResponse({"metrics": []}))
+        assert list_semantic_metrics("retail")["data"]["metrics"] == []
+
+        _mock_opener(
+            monkeypatch,
+            lambda req, timeout: FakeJsonResponse(
+                {"columns": ["region"], "rows": [], "rowCount": 0, "sql": "SELECT region FROM t"}
+            ),
+        )
+        ok = query_semantic_metric("retail", metrics=["m"])
+        assert ok["success"] is True
+        assert ok["data"]["rows"] == []
+
+    def test_enforces_complete_response_character_budget_without_cutting_sql(
+        self,
+        semantic_apis: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(SEMANTIC_SERVER_URL_ENV, "https://semantic.example.com")
+        huge_sql = "SELECT " + ("x" * (_common.MAX_QUERY_CHARS + 500))
+
+        _mock_opener(
+            monkeypatch,
+            lambda req, timeout: FakeJsonResponse({"plan": {"sql": huge_sql}}),
+        )
+        assert preview_semantic_sql("retail", metrics=["m"])["error_code"] == "VALIDATION_ERROR"
+
+        _mock_opener(
+            monkeypatch,
+            lambda req, timeout: FakeJsonResponse(
+                {"columns": ["a"], "rows": [[1]], "rowCount": 1, "sql": huge_sql}
+            ),
+        )
+        assert query_semantic_metric("retail", metrics=["m"])["error_code"] == "VALIDATION_ERROR"
+
+        # Discovery lists are bounded to stay within MAX_QUERY_CHARS.
+        many_metrics = [{"name": f"m_{i}", "description": "d" * 500} for i in range(40)]
+        _mock_opener(
+            monkeypatch,
+            lambda req, timeout: FakeJsonResponse({"model": "retail", "metrics": many_metrics}),
+        )
+        res = list_semantic_metrics("retail")
+        assert res["success"] is True
+        assert res["data"]["truncated"] is True
+        assert len(json.dumps(res, separators=(",", ":"))) <= _common.MAX_QUERY_CHARS

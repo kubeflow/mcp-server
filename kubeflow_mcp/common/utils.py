@@ -438,7 +438,15 @@ def get_semantic_server_url() -> str | None:
             SEMANTIC_SERVER_URL_ENV,
         )
         return None
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+        _ = parsed.port
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid %s (malformed URL or port)",
+            SEMANTIC_SERVER_URL_ENV,
+        )
+        return None
     if (
         parsed.scheme not in ("http", "https")
         or not parsed.hostname
@@ -456,16 +464,16 @@ def get_semantic_server_url() -> str | None:
     return raw.rstrip("/")
 
 
-def get_semantic_model_ownership(name: str, namespace: str) -> str | None:
+def get_semantic_model_ownership(name: str, namespace: str) -> str:
     """Classify a ``SemanticModel`` CR for the MCP ownership gate.
 
     Returns:
         ``OWNERSHIP_MANAGED`` if the CR carries the MCP ownership label,
-        ``OWNERSHIP_UNMANAGED`` if it exists without the label,
-        ``OWNERSHIP_MISSING`` if no such CR exists, or
-        ``None`` if the check could not be performed (other API errors).
+        ``OWNERSHIP_UNMANAGED`` if it exists without the label, or
+        ``OWNERSHIP_MISSING`` if no such CR exists.
 
-    Permission errors propagate so the caller can report ``PERMISSION_DENIED``.
+    Unexpected Kubernetes/network failures (including 401/403 and 5xx) propagate
+    to the caller's error mapper so failures stay fail-closed and diagnostic.
     """
     try:
         api = get_custom_objects_api()
@@ -481,13 +489,11 @@ def get_semantic_model_ownership(name: str, namespace: str) -> str | None:
         managed = labels.get(MCP_MANAGED_LABEL) == MCP_MANAGED_VALUE
         return OWNERSHIP_MANAGED if managed else OWNERSHIP_UNMANAGED
     except Exception as e:
-        from kubeflow_mcp.common.types import is_k8s_forbidden, is_k8s_not_found
+        from kubeflow_mcp.common.types import is_k8s_not_found
 
-        if is_k8s_forbidden(e):
-            raise
         if is_k8s_not_found(e):
             return OWNERSHIP_MISSING
-        return None
+        raise
 
 
 _SPARK_CONNECT_GROUP = "sparkoperator.k8s.io"

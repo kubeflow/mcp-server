@@ -14,12 +14,12 @@
 
 """Lifecycle tools (create, update, delete) for ``SemanticModel`` resources."""
 
+import copy
 from typing import Any
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import PreviewResponse, ToolError, ToolResponse
 from kubeflow_mcp.common.utils import (
-    K8S_TIMEOUT,
     K8S_WRITE_TIMEOUT,
     MCP_MANAGED_LABEL,
     MCP_MANAGED_VALUE,
@@ -32,7 +32,7 @@ from kubeflow_mcp.semantic.api._common import (
     CRD_KIND,
     CRD_PLURAL,
     CRD_VERSION,
-    check_ownership,
+    get_authorized_semantic_model,
     resolve_namespace,
     semantic_k8s_error,
     validate_confirmed,
@@ -335,32 +335,20 @@ def update_semantic_model(
         assert ns_err is not None
         return ns_err.model_dump()
 
-    ownership_err = check_ownership(name, ns, action="updated")
-    if ownership_err is not None:
-        return ownership_err.model_dump()
+    api = get_custom_objects_api()
+    current_dict, auth_err = get_authorized_semantic_model(name, ns, action="updated", api=api)
+    if auth_err is not None or current_dict is None:
+        assert auth_err is not None
+        return auth_err.model_dump()
 
-    try:
-        api = get_custom_objects_api()
-        current = api.get_namespaced_custom_object(
-            group=CRD_GROUP,
-            version=CRD_VERSION,
-            namespace=ns,
-            plural=CRD_PLURAL,
-            name=name,
-            _request_timeout=K8S_TIMEOUT,
-        )
-    except Exception as e:
-        return semantic_k8s_error(e, f"get SemanticModel '{name}' in namespace '{ns}'").model_dump()
-
-    current_dict = current if isinstance(current, dict) else {}
     current_summary = semantic_model_summary(current_dict)
-    resource_version = (current_dict.get("metadata") or {}).get("resourceVersion")
 
     if not confirmed:
         return PreviewResponse(
             message=(
-                f"Preview: will patch SemanticModel '{name}' in namespace '{ns}' "
-                f"(fields: {', '.join(sorted(patch_spec))}). Set confirmed=True to execute."
+                f"Preview: will update SemanticModel '{name}' in namespace '{ns}' "
+                f"(replacing fields: {', '.join(sorted(patch_spec))}). "
+                "Set confirmed=True to execute."
             ),
             config={
                 "action": "update_semantic_model",
@@ -372,21 +360,29 @@ def update_semantic_model(
             },
         ).model_dump()
 
-    patch_body: dict[str, Any] = {"spec": patch_spec}
-    if resource_version:
-        patch_body["metadata"] = {"resourceVersion": resource_version}
+    # Replace each supplied top-level spec block completely (rather than JSON Merge Patch,
+    # which would keep omitted nested keys) while preserving untouched spec blocks and the
+    # authorized snapshot's metadata.resourceVersion for optimistic concurrency.
+    replacement = copy.deepcopy(current_dict)
+    replacement.setdefault("apiVersion", CRD_API_VERSION)
+    replacement.setdefault("kind", CRD_KIND)
+    replacement_spec = dict(replacement.get("spec") or {})
+    for key, value in patch_spec.items():
+        replacement_spec[key] = copy.deepcopy(value)
+    replacement["spec"] = replacement_spec
+    replacement.pop("status", None)
 
     try:
-        updated = api.patch_namespaced_custom_object(
+        updated = api.replace_namespaced_custom_object(
             group=CRD_GROUP,
             version=CRD_VERSION,
             namespace=ns,
             plural=CRD_PLURAL,
             name=name,
-            body=patch_body,
+            body=replacement,
             _request_timeout=K8S_WRITE_TIMEOUT,
         )
-        summary = semantic_model_summary(updated if isinstance(updated, dict) else current_dict)
+        summary = semantic_model_summary(updated if isinstance(updated, dict) else replacement)
         return ToolResponse(
             data={
                 "updated": True,
@@ -434,9 +430,11 @@ def delete_semantic_model(
         assert ns_err is not None
         return ns_err.model_dump()
 
-    ownership_err = check_ownership(name, ns, action="deleted")
-    if ownership_err is not None:
-        return ownership_err.model_dump()
+    api = get_custom_objects_api()
+    current_dict, auth_err = get_authorized_semantic_model(name, ns, action="deleted", api=api)
+    if auth_err is not None or current_dict is None:
+        assert auth_err is not None
+        return auth_err.model_dump()
 
     if not confirmed:
         return PreviewResponse(
@@ -453,16 +451,31 @@ def delete_semantic_model(
             },
         ).model_dump()
 
+    # Bind deletion to the exact UID and resourceVersion that passed ownership checks so
+    # a concurrent replacement or label removal causes Kubernetes to reject with 409 Conflict.
+    meta = current_dict.get("metadata") or {}
+    preconditions: dict[str, str] = {}
+    if meta.get("uid"):
+        preconditions["uid"] = str(meta["uid"])
+    if meta.get("resourceVersion"):
+        preconditions["resourceVersion"] = str(meta["resourceVersion"])
+    delete_kwargs: dict[str, Any] = {
+        "group": CRD_GROUP,
+        "version": CRD_VERSION,
+        "namespace": ns,
+        "plural": CRD_PLURAL,
+        "name": name,
+        "_request_timeout": K8S_WRITE_TIMEOUT,
+    }
+    if preconditions:
+        delete_kwargs["body"] = {
+            "apiVersion": "v1",
+            "kind": "DeleteOptions",
+            "preconditions": preconditions,
+        }
+
     try:
-        api = get_custom_objects_api()
-        api.delete_namespaced_custom_object(
-            group=CRD_GROUP,
-            version=CRD_VERSION,
-            namespace=ns,
-            plural=CRD_PLURAL,
-            name=name,
-            _request_timeout=K8S_WRITE_TIMEOUT,
-        )
+        api.delete_namespaced_custom_object(**delete_kwargs)
         return ToolResponse(data={"deleted": True, "name": name, "namespace": ns}).model_dump()
     except Exception as e:
         return semantic_k8s_error(

@@ -113,6 +113,7 @@ def make_semantic_model(
     views_ready: str = "True",
     bindings: list[dict[str, Any]] | None = None,
     resource_version: str = "42",
+    uid: str = "uid-123",
 ) -> dict[str, Any]:
     labels: dict[str, str] = {}
     if managed:
@@ -171,6 +172,7 @@ def make_semantic_model(
         "metadata": {
             "name": name,
             "namespace": namespace,
+            "uid": uid,
             "resourceVersion": resource_version,
             "creationTimestamp": CREATED,
             "labels": labels,
@@ -252,6 +254,7 @@ def semantic_apis(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     core_api = MagicMock(name="CoreV1Api")
 
     for module_path in (
+        "kubeflow_mcp.semantic.api._common",
         "kubeflow_mcp.semantic.api.discovery",
         "kubeflow_mcp.semantic.api.monitoring",
         "kubeflow_mcp.semantic.api.lifecycle",

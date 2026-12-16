@@ -96,16 +96,30 @@ class TestGetSemanticModel:
 
     def test_returns_drift_and_invalid_next_steps(self, semantic_apis: SimpleNamespace) -> None:
         semantic_apis.custom.get_namespaced_custom_object.return_value = make_semantic_model(
-            "sales", drift_detected="True"
+            "sales", namespace="team-b", drift_detected="True"
         )
-        drifted = get_semantic_model("sales")["data"]
-        assert any("check_semantic_drift" in s for s in drifted["next_steps"])
+        drifted = get_semantic_model("sales", namespace="team-b")["data"]
+        assert any(
+            "check_semantic_drift(name='sales', namespace='team-b')" in s
+            for s in drifted["next_steps"]
+        )
+        assert any(
+            "get_semantic_model_events(name='sales', namespace='team-b')" in s
+            for s in drifted["next_steps"]
+        )
 
         semantic_apis.custom.get_namespaced_custom_object.return_value = make_semantic_model(
-            "broken", validated="False"
+            "broken", namespace="team-b", validated="False"
         )
-        invalid = get_semantic_model("broken")["data"]
-        assert any("get_semantic_model_events" in s for s in invalid["next_steps"])
+        invalid = get_semantic_model("broken", namespace="team-b")["data"]
+        assert any(
+            "get_semantic_model_events(name='broken', namespace='team-b')" in s
+            for s in invalid["next_steps"]
+        )
+        assert any(
+            "update_semantic_model(name='broken', namespace='team-b'" in s
+            for s in invalid["next_steps"]
+        )
         assert not any("confirmed=True" in s for s in invalid["next_steps"])
 
     def test_rejects_invalid_k8s_name(self, semantic_apis: SimpleNamespace) -> None:

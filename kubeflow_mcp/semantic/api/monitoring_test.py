@@ -29,16 +29,23 @@ from kubeflow_mcp.semantic.conftest import make_event, make_semantic_model
 class TestCheckSemanticDrift:
     def test_checks_single_drifted_model(self, semantic_apis: SimpleNamespace) -> None:
         semantic_apis.custom.get_namespaced_custom_object.return_value = make_semantic_model(
-            "sales", drift_detected="True"
+            "sales", namespace="team-b", drift_detected="True"
         )
 
-        data = check_semantic_drift("sales")["data"]
+        data = check_semantic_drift("sales", namespace="team-b")["data"]
 
         assert data["total_models"] == 1
         assert data["drifted_count"] == 1
         assert data["healthy_count"] == 0
         assert data["models"][0]["drifted_bindings"][0]["dataset"] == "orders"
-        assert any("get_semantic_model_events(name='sales')" in s for s in data["next_steps"])
+        assert any(
+            "get_semantic_model_events(name='sales', namespace='team-b')" in s
+            for s in data["next_steps"]
+        )
+        assert any(
+            "update_semantic_model(name='sales', namespace='team-b'" in s
+            for s in data["next_steps"]
+        )
         assert not any("confirmed=True" in s for s in data["next_steps"])
 
     def test_checks_all_models_in_namespace(self, semantic_apis: SimpleNamespace) -> None:

@@ -31,6 +31,8 @@ from kubeflow_mcp.common.types import (
 )
 from kubeflow_mcp.common.utils import (
     K8S_TIMEOUT,
+    MCP_MANAGED_LABEL,
+    MCP_MANAGED_VALUE,
     OWNERSHIP_MANAGED,
     OWNERSHIP_MISSING,
     OWNERSHIP_UNMANAGED,
@@ -41,6 +43,7 @@ from kubeflow_mcp.common.utils import (
     SEMANTIC_SERVER_URL_ENV,
     SEMANTIC_TOKEN_ENV,
     SEMANTIC_USER_ENV,
+    get_custom_objects_api,
     get_semantic_effective_namespace,
     get_semantic_model_ownership,
     get_semantic_server_url,
@@ -140,6 +143,65 @@ def resolve_namespace(namespace: str | None) -> tuple[str | None, ToolError | No
     if ns_err is not None:
         return None, ns_err
     return effective, None
+
+
+def authorize_semantic_snapshot(
+    cr: dict[str, Any], name: str, namespace: str, *, action: str
+) -> ToolError | None:
+    """Enforce MCP ownership rules against an already-fetched ``SemanticModel`` snapshot."""
+    labels = (cr.get("metadata") or {}).get("labels") or {}
+    if labels.get(MCP_MANAGED_LABEL) == MCP_MANAGED_VALUE:
+        return None
+    if get_effective_persona() == "platform-admin":
+        return None
+    return ToolError(
+        error=(
+            f"SemanticModel '{name}' in namespace '{namespace}' was not created by "
+            f"kubeflow-mcp and cannot be {action} by persona '{get_effective_persona()}'"
+        ),
+        error_code=ErrorCode.VALIDATION_ERROR,
+        hint="Only platform-admin can modify or delete unmanaged SemanticModel resources",
+    )
+
+
+def get_authorized_semantic_model(
+    name: str, namespace: str, *, action: str, api: Any | None = None
+) -> tuple[dict[str, Any] | None, ToolError | None]:
+    """Fetch a ``SemanticModel`` CR once and authorize ownership on that exact snapshot.
+
+    Returning the checked snapshot ensures subsequent update/delete operations bind
+    to the same ``uid`` and ``resourceVersion`` that passed authorization (no TOCTOU).
+    """
+    client = api if api is not None else get_custom_objects_api()
+    try:
+        raw = client.get_namespaced_custom_object(
+            group=CRD_GROUP,
+            version=CRD_VERSION,
+            namespace=namespace,
+            plural=CRD_PLURAL,
+            name=name,
+            _request_timeout=K8S_TIMEOUT,
+        )
+    except Exception as e:
+        if is_k8s_not_found(e):
+            return None, ToolError(
+                error=f"SemanticModel '{name}' not found in namespace '{namespace}'",
+                error_code=ErrorCode.RESOURCE_NOT_FOUND,
+                hint="List available models with list_semantic_models()",
+            )
+        if is_k8s_forbidden(e):
+            return None, ToolError(
+                error=f"Permission denied while checking SemanticModel '{name}' in '{namespace}'",
+                error_code=ErrorCode.PERMISSION_DENIED,
+                details=exception_details(e),
+            )
+        return None, semantic_k8s_error(e, f"get SemanticModel '{name}' in namespace '{namespace}'")
+
+    cr = raw if isinstance(raw, dict) else {}
+    auth_err = authorize_semantic_snapshot(cr, name, namespace, action=action)
+    if auth_err is not None:
+        return None, auth_err
+    return cr, None
 
 
 def check_ownership(name: str, namespace: str, *, action: str) -> ToolError | None:

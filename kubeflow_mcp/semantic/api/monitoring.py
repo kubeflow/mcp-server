@@ -97,15 +97,18 @@ def check_semantic_drift(
         if drifted:
             sample = drifted[0]["name"]
             next_steps.append(
-                f"get_semantic_model_events(name='{sample}') to review drift events from the operator"
+                f"get_semantic_model_events(name={sample!r}, namespace={ns!r}) to review drift "
+                "events from the operator"
             )
             next_steps.append(
-                f"update_semantic_model(name='{sample}', ...) to preview updated dataset bindings"
+                f"update_semantic_model(name={sample!r}, namespace={ns!r}, ...) to preview "
+                "updated dataset bindings"
             )
         elif invalid:
             sample = invalid[0]["name"]
             next_steps.append(
-                f"get_semantic_model_events(name='{sample}') to diagnose validation or view failures"
+                f"get_semantic_model_events(name={sample!r}, namespace={ns!r}) to diagnose "
+                "validation or view failures"
             )
 
         data: dict[str, Any] = {

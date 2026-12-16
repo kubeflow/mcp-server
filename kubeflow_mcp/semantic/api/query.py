@@ -234,20 +234,88 @@ def _build_query_payload(
     return payload, None
 
 
-def _bound_rows(rows: list[Any]) -> tuple[list[Any], bool]:
-    """Keep query rows within both row-count and character budgets."""
+def _serialized_size(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+
+def _fit_list_to_response_budget(
+    base_data: dict[str, Any],
+    list_key: str,
+    items: list[Any],
+    *,
+    max_items: int | None = None,
+    truncated_key: str = "truncated",
+    count_key: str | None = None,
+) -> tuple[dict[str, Any] | None, ToolError | None]:
+    """Fit ``items`` into ``base_data[list_key]`` so the full serialized response stays <= ``MAX_QUERY_CHARS``.
+
+    Mandatory provenance/metadata (such as SQL) is never truncated; if the response envelope
+    with an empty list already exceeds ``MAX_QUERY_CHARS``, returns an explicit size error.
+    """
+    envelope = {
+        "success": True,
+        "data": {**base_data, list_key: [], truncated_key: True},
+    }
+    if count_key is not None:
+        envelope["data"][count_key] = len(items)
+    base_chars = _serialized_size(envelope)
+    if base_chars > MAX_QUERY_CHARS:
+        return None, ToolError(
+            error=(
+                f"Semantic Server response metadata/SQL ({base_chars} chars) exceeds the "
+                f"{MAX_QUERY_CHARS}-character response budget"
+            ),
+            error_code=ErrorCode.VALIDATION_ERROR,
+            hint="Narrow the requested metrics, dimensions, or filters so the response fits",
+        )
+
+    capped = items[:max_items] if max_items is not None else items
+    truncated = max_items is not None and len(items) > max_items
     bounded: list[Any] = []
-    truncated = len(rows) > MAX_QUERY_ROWS
-    chars = 2
-    for row in rows[:MAX_QUERY_ROWS]:
-        encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
-        candidate = chars + len(encoded) + (1 if bounded else 0)
-        if candidate > MAX_QUERY_CHARS:
+    # Track cumulative item characters against remaining budget after the empty-list envelope.
+    remaining = MAX_QUERY_CHARS - base_chars
+    used = 0
+    for item in capped:
+        encoded_len = _serialized_size(item) + (1 if bounded else 0)
+        if used + encoded_len > remaining:
             truncated = True
             break
-        bounded.append(row)
-        chars = candidate
-    return bounded, truncated
+        bounded.append(item)
+        used += encoded_len
+
+    final_data = {**base_data, list_key: bounded, truncated_key: truncated}
+    if count_key is not None:
+        final_data[count_key] = len(bounded)
+    return final_data, None
+
+
+def _list_discovery_collection(model: str, resource: str) -> dict[str, Any]:
+    model_err = validate_model_name(model)
+    if model_err is not None:
+        return model_err.model_dump()
+
+    encoded = quote(model, safe="")
+    resp, err = semantic_server_request("GET", f"/v1/models/{encoded}/{resource}")
+    if err is not None or resp is None:
+        assert err is not None
+        return err.model_dump()
+
+    raw_items = resp.get(resource)
+    if not isinstance(raw_items, list):
+        return ToolError(
+            error=f"Semantic Server returned malformed '{resource}' payload (expected a list)",
+            error_code=ErrorCode.SDK_ERROR,
+        ).model_dump()
+
+    base_data: dict[str, Any] = {
+        "model": resp.get("model") or model,
+        "total": len(raw_items),
+    }
+    data, size_err = _fit_list_to_response_budget(base_data, resource, raw_items)
+    if size_err is not None or data is None:
+        assert size_err is not None
+        return size_err.model_dump()
+    return ToolResponse(data=data).model_dump()
 
 
 def list_semantic_metrics(model: str) -> dict[str, Any]:
@@ -257,27 +325,10 @@ def list_semantic_metrics(model: str) -> dict[str, Any]:
         model: Published semantic model name (``ossie.name`` from ``list_semantic_models()``).
 
     Returns:
-        dict: Response containing ``model`` and ``metrics`` (names, descriptions, synonyms,
-        usage instructions, and example questions).
+        dict: Response containing ``model``, bounded ``metrics`` (names, descriptions,
+        synonyms, usage instructions, example questions), ``total``, and ``truncated``.
     """
-    model_err = validate_model_name(model)
-    if model_err is not None:
-        return model_err.model_dump()
-
-    encoded = quote(model, safe="")
-    resp, err = semantic_server_request("GET", f"/v1/models/{encoded}/metrics")
-    if err is not None or resp is None:
-        assert err is not None
-        return err.model_dump()
-
-    metrics = resp.get("metrics") or []
-    return ToolResponse(
-        data={
-            "model": resp.get("model") or model,
-            "metrics": metrics,
-            "total": len(metrics),
-        }
-    ).model_dump()
+    return _list_discovery_collection(model, "metrics")
 
 
 def list_semantic_dimensions(model: str) -> dict[str, Any]:
@@ -287,27 +338,10 @@ def list_semantic_dimensions(model: str) -> dict[str, Any]:
         model: Published semantic model name.
 
     Returns:
-        dict: Response containing ``model`` and ``dimensions`` (``dataset.field``, types,
-        time-dimension flags, synonyms, and usage instructions).
+        dict: Response containing ``model``, bounded ``dimensions`` (``dataset.field``,
+        types, time-dimension flags, synonyms, usage instructions), ``total``, and ``truncated``.
     """
-    model_err = validate_model_name(model)
-    if model_err is not None:
-        return model_err.model_dump()
-
-    encoded = quote(model, safe="")
-    resp, err = semantic_server_request("GET", f"/v1/models/{encoded}/dimensions")
-    if err is not None or resp is None:
-        assert err is not None
-        return err.model_dump()
-
-    dimensions = resp.get("dimensions") or []
-    return ToolResponse(
-        data={
-            "model": resp.get("model") or model,
-            "dimensions": dimensions,
-            "total": len(dimensions),
-        }
-    ).model_dump()
+    return _list_discovery_collection(model, "dimensions")
 
 
 def preview_semantic_sql(
@@ -364,18 +398,35 @@ def preview_semantic_sql(
         assert err is not None
         return err.model_dump()
 
-    plan = resp.get("plan") if isinstance(resp.get("plan"), dict) else resp
-    return ToolResponse(
+    plan = resp.get("plan")
+    if (
+        not isinstance(plan, dict)
+        or not isinstance(plan.get("sql"), str)
+        or not plan["sql"].strip()
+    ):
+        return ToolError(
+            error="Semantic Server returned malformed SQL plan payload (missing 'plan.sql')",
+            error_code=ErrorCode.SDK_ERROR,
+        ).model_dump()
+
+    response = ToolResponse(
         data={
             "model": plan.get("model") or model,
             "model_version": plan.get("modelVersion"),
-            "sql": plan.get("sql"),
+            "sql": plan["sql"],
             "request_hash": plan.get("requestHash"),
             "role": plan.get("role"),
             "authorization_fingerprint": plan.get("authorizationFingerprint"),
             "cached_plan": bool(resp.get("cachedPlan", False)),
         }
     ).model_dump()
+    if _serialized_size(response) > MAX_QUERY_CHARS:
+        return ToolError(
+            error=(f"Compiled SQL preview exceeds the {MAX_QUERY_CHARS}-character response budget"),
+            error_code=ErrorCode.VALIDATION_ERROR,
+            hint="Simplify the query (fewer metrics, dimensions, or filters) and retry",
+        ).model_dump()
+    return response
 
 
 def query_semantic_metric(
@@ -431,23 +482,45 @@ def query_semantic_metric(
         assert err is not None
         return err.model_dump()
 
-    raw_rows = resp.get("rows") if isinstance(resp.get("rows"), list) else []
-    rows, rows_truncated = _bound_rows(raw_rows)
-    return ToolResponse(
-        data={
-            "model": resp.get("model") or model,
-            "model_version": resp.get("modelVersion"),
-            "columns": resp.get("columns") or [],
-            "rows": rows,
-            "row_count": len(rows),
-            "total_rows_returned": resp.get("rowCount", len(raw_rows)),
-            "rows_truncated": rows_truncated,
-            "sql": resp.get("sql"),
-            "request_hash": resp.get("requestHash"),
-            "role": resp.get("role"),
-            "authorization_fingerprint": resp.get("authorizationFingerprint"),
-            "cached_plan": bool(resp.get("cachedPlan", False)),
-            "cached_result": bool(resp.get("cachedResult", False)),
-            "elapsed_ms": resp.get("elapsedMs"),
-        }
-    ).model_dump()
+    raw_rows = resp.get("rows")
+    columns = resp.get("columns")
+    sql = resp.get("sql")
+    if (
+        not isinstance(raw_rows, list)
+        or not isinstance(columns, list)
+        or not isinstance(sql, str)
+        or not sql.strip()
+    ):
+        return ToolError(
+            error=(
+                "Semantic Server returned malformed query result payload "
+                "(expected 'columns' list, 'rows' list, and non-empty 'sql')"
+            ),
+            error_code=ErrorCode.SDK_ERROR,
+        ).model_dump()
+
+    base_data: dict[str, Any] = {
+        "model": resp.get("model") or model,
+        "model_version": resp.get("modelVersion"),
+        "columns": columns,
+        "total_rows_returned": resp.get("rowCount", len(raw_rows)),
+        "sql": sql,
+        "request_hash": resp.get("requestHash"),
+        "role": resp.get("role"),
+        "authorization_fingerprint": resp.get("authorizationFingerprint"),
+        "cached_plan": bool(resp.get("cachedPlan", False)),
+        "cached_result": bool(resp.get("cachedResult", False)),
+        "elapsed_ms": resp.get("elapsedMs"),
+    }
+    data, size_err = _fit_list_to_response_budget(
+        base_data,
+        "rows",
+        raw_rows,
+        max_items=MAX_QUERY_ROWS,
+        truncated_key="rows_truncated",
+        count_key="row_count",
+    )
+    if size_err is not None or data is None:
+        assert size_err is not None
+        return size_err.model_dump()
+    return ToolResponse(data=data).model_dump()

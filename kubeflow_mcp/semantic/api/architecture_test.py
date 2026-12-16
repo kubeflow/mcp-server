@@ -17,6 +17,8 @@
 import inspect
 from pathlib import Path
 
+import pytest
+
 from kubeflow_mcp.common.constants import SDK_COMPATIBILITY, TOOL_NEXT_HINTS, TOOL_TO_PHASE
 from kubeflow_mcp.core.policy import DESTRUCTIVE_TOOLS, get_allowed_tools
 from kubeflow_mcp.core.server import CLIENT_MODULES, _build_server_instructions
@@ -117,6 +119,11 @@ class TestModuleContract:
 
 
 class TestPersonas:
+    @pytest.fixture(autouse=True)
+    def _isolated_empty_policy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Keep built-in persona assertions isolated from any developer ~/.kf-mcp-policy.yaml."""
+        monkeypatch.setattr("kubeflow_mcp.core.policy._load_policy_file", lambda: {})
+
     def test_readonly_gets_only_read_tools(self) -> None:
         allowed = get_allowed_tools("readonly")
         assert allowed is not None
@@ -139,6 +146,10 @@ class TestPersonas:
 
 
 class TestInstructions:
+    @pytest.fixture(autouse=True)
+    def _isolated_empty_policy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("kubeflow_mcp.core.policy._load_policy_file", lambda: {})
+
     def test_instruction_sections_surface_for_personas(self) -> None:
         import kubeflow_mcp.semantic as semantic_mod
 

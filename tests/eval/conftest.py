@@ -96,6 +96,7 @@ SEMANTIC_MODEL: dict[str, Any] = {
     "metadata": {
         "name": "retail",
         "namespace": "default",
+        "uid": "uid-retail",
         "resourceVersion": "1",
         "labels": {"kubeflow-mcp/managed-by": "mcp"},
     },

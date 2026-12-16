@@ -130,22 +130,22 @@ def get_semantic_model(name: str, namespace: str | None = None) -> dict[str, Any
         ossie_name = data.get("ossie_name") or name
         if health == "drifted":
             data["next_steps"] = [
-                f"check_semantic_drift(name='{name}') to inspect drifted dataset bindings",
-                f"get_semantic_model_events(name='{name}') to review operator warnings",
+                f"check_semantic_drift(name={name!r}, namespace={ns!r}) to inspect drifted dataset bindings",
+                f"get_semantic_model_events(name={name!r}, namespace={ns!r}) to review operator warnings",
             ]
         elif health == "invalid":
             data["next_steps"] = [
-                f"get_semantic_model_events(name='{name}') to inspect validation or compile errors",
-                f"update_semantic_model(name='{name}', ...) to preview a fix",
+                f"get_semantic_model_events(name={name!r}, namespace={ns!r}) to inspect validation or compile errors",
+                f"update_semantic_model(name={name!r}, namespace={ns!r}, ...) to preview a fix",
             ]
         elif health == "ready":
             data["next_steps"] = [
-                f"list_semantic_metrics(model='{ossie_name}') to discover certified metrics",
-                f"list_semantic_dimensions(model='{ossie_name}') to inspect group-by dimensions",
+                f"list_semantic_metrics(model={ossie_name!r}) to discover certified metrics",
+                f"list_semantic_dimensions(model={ossie_name!r}) to inspect group-by dimensions",
             ]
         else:
             data["next_steps"] = [
-                f"get_semantic_model(name='{name}') again to follow reconciliation"
+                f"get_semantic_model(name={name!r}, namespace={ns!r}) again to follow reconciliation"
             ]
         return ToolResponse(data=data).model_dump()
     except Exception as e:

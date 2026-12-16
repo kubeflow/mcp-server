@@ -137,7 +137,7 @@ class TestCreateSemanticModel:
 
 
 class TestUpdateSemanticModel:
-    def test_preview_does_not_patch(
+    def test_preview_does_not_replace(
         self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
@@ -154,31 +154,54 @@ class TestUpdateSemanticModel:
 
         assert res["status"] == "preview"
         assert res["config"]["changed_fields"] == ["views"]
-        semantic_apis.custom.patch_namespaced_custom_object.assert_not_called()
+        semantic_apis.custom.replace_namespaced_custom_object.assert_not_called()
 
-    def test_confirmed_patches_with_resource_version(
+    def test_confirmed_replaces_supplied_blocks_and_removes_omitted_keys(
         self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
             "kubeflow_mcp.semantic.api._common.get_effective_persona", lambda: "ml-engineer"
         )
-        cr = make_semantic_model("retail", managed=True, resource_version="99")
-        semantic_apis.custom.get_namespaced_custom_object.return_value = cr
-        semantic_apis.custom.patch_namespaced_custom_object.return_value = cr
+        stored = make_semantic_model("retail", managed=True, resource_version="99")
+        semantic_apis.custom.get_namespaced_custom_object.return_value = stored
 
+        def fake_replace(**kwargs: object) -> dict[str, object]:
+            nonlocal stored
+            stored = kwargs["body"]  # type: ignore[assignment]
+            return stored
+
+        semantic_apis.custom.replace_namespaced_custom_object.side_effect = fake_replace
+
+        # Replace connection (omitting viewDatabase), ossie (omitting metrics), and governance ({}).
         res = update_semantic_model(
             name="retail",
-            connection=sample_connection(),
+            connection={"catalog": "trino", "database": "sales_db"},
+            ossie={"name": "retail", "datasets": [{"name": "orders", "source": "orders"}]},
+            governance={},
             confirmed=True,
         )
 
         assert res["success"] is True
         assert res["data"]["updated"] is True
-        call = semantic_apis.custom.patch_namespaced_custom_object.call_args.kwargs
-        assert call["body"]["metadata"] == {"resourceVersion": "99"}
-        assert call["body"]["spec"] == {"connection": sample_connection()}
+        # Single GET authorizes and supplies resourceVersion (no second-GET TOCTOU window).
+        assert semantic_apis.custom.get_namespaced_custom_object.call_count == 1
+        assert stored["metadata"]["resourceVersion"] == "99"
+        # Omitted nested fields were removed rather than merge-retained.
+        assert "viewDatabase" not in stored["spec"]["connection"]
+        assert "metrics" not in stored["spec"]["ossie"]
+        assert stored["spec"]["governance"] == {}
+        # Untouched top-level spec blocks are preserved.
+        assert stored["spec"]["views"] == [
+            {
+                "name": "v_revenue_monthly",
+                "metrics": ["total_revenue"],
+                "dimensions": ["orders.order_date"],
+                "timeGrain": "month",
+                "role": "analyst",
+            }
+        ]
 
-    def test_blocks_non_admin_on_unmanaged_model(
+    def test_blocks_non_admin_on_unmanaged_model_and_concurrent_conflict(
         self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
@@ -192,7 +215,19 @@ class TestUpdateSemanticModel:
 
         assert res["error_code"] == "VALIDATION_ERROR"
         assert "not created by kubeflow-mcp" in res["error"]
-        semantic_apis.custom.patch_namespaced_custom_object.assert_not_called()
+        semantic_apis.custom.replace_namespaced_custom_object.assert_not_called()
+
+        # Concurrent relabeling after GET triggers a 409 resourceVersion conflict on replace.
+        semantic_apis.custom.get_namespaced_custom_object.return_value = make_semantic_model(
+            "retail", managed=True, resource_version="10"
+        )
+        semantic_apis.custom.replace_namespaced_custom_object.side_effect = ApiException(
+            status=409, reason="Conflict"
+        )
+        conflict = update_semantic_model(
+            name="retail", connection=sample_connection(), confirmed=True
+        )
+        assert conflict["error_code"] == "VALIDATION_ERROR"
 
     def test_platform_admin_can_update_unmanaged_model(
         self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
@@ -202,7 +237,7 @@ class TestUpdateSemanticModel:
         )
         cr = make_semantic_model("retail", managed=False)
         semantic_apis.custom.get_namespaced_custom_object.return_value = cr
-        semantic_apis.custom.patch_namespaced_custom_object.return_value = cr
+        semantic_apis.custom.replace_namespaced_custom_object.return_value = cr
 
         res = update_semantic_model(name="retail", connection=sample_connection(), confirmed=True)
 
@@ -237,21 +272,43 @@ class TestDeleteSemanticModel:
         assert res["config"]["destructive"] is True
         semantic_apis.custom.delete_namespaced_custom_object.assert_not_called()
 
-    def test_confirmed_deletes_mcp_managed_model(
+    def test_confirmed_deletes_with_uid_and_resource_version_preconditions(
         self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
             "kubeflow_mcp.semantic.api._common.get_effective_persona", lambda: "data-scientist"
         )
         semantic_apis.custom.get_namespaced_custom_object.return_value = make_semantic_model(
-            "retail", managed=True
+            "retail", managed=True, uid="uid-abc", resource_version="77"
         )
 
         res = delete_semantic_model(name="retail", confirmed=True)
 
         assert res["success"] is True
         assert res["data"] == {"deleted": True, "name": "retail", "namespace": "analytics"}
-        semantic_apis.custom.delete_namespaced_custom_object.assert_called_once()
+        call = semantic_apis.custom.delete_namespaced_custom_object.call_args.kwargs
+        assert call["body"] == {
+            "apiVersion": "v1",
+            "kind": "DeleteOptions",
+            "preconditions": {"uid": "uid-abc", "resourceVersion": "77"},
+        }
+
+    def test_delete_rejects_replacement_or_relabeling_conflict(
+        self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "kubeflow_mcp.semantic.api._common.get_effective_persona", lambda: "data-scientist"
+        )
+        semantic_apis.custom.get_namespaced_custom_object.return_value = make_semantic_model(
+            "retail", managed=True, uid="uid-orig", resource_version="12"
+        )
+        semantic_apis.custom.delete_namespaced_custom_object.side_effect = ApiException(
+            status=409, reason="Conflict: precondition failed"
+        )
+
+        res = delete_semantic_model(name="retail", confirmed=True)
+
+        assert res["error_code"] == "VALIDATION_ERROR"
 
     def test_blocks_non_admin_delete_of_unmanaged_model(
         self, semantic_apis: SimpleNamespace, monkeypatch: pytest.MonkeyPatch

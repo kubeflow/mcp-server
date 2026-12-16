@@ -154,6 +154,8 @@ def semantic_model_to_dict(cr: dict[str, Any]) -> dict[str, Any]:
             for f in fields
             if isinstance(f, dict) and f.get("dimension") is not None and f.get("name")
         ]
+        if len(dim_names) > MAX_ITEMS_PER_SECTION:
+            truncated = True
         datasets.append(
             {
                 "name": ds.get("name"),
@@ -303,17 +305,24 @@ def drift_report_for_model(cr: dict[str, Any]) -> dict[str, Any]:
 def event_to_dict(event: Any) -> dict[str, Any]:
     """Convert a Kubernetes CoreV1Event object into a JSON-safe dict."""
     source = getattr(event, "source", None)
+    series = getattr(event, "series", None)
+    count = getattr(event, "count", None)
+    if count is None:
+        count = getattr(series, "count", None)
+    last_ts = (
+        getattr(series, "last_observed_time", None)
+        or getattr(event, "last_timestamp", None)
+        or getattr(event, "event_time", None)
+    )
     return {
         "type": getattr(event, "type", None),
         "reason": getattr(event, "reason", None),
         "message": getattr(event, "message", None),
-        "count": getattr(event, "count", None),
+        "count": count,
         "first_timestamp": _iso(
             getattr(event, "first_timestamp", None) or getattr(event, "event_time", None)
         ),
-        "last_timestamp": _iso(
-            getattr(event, "last_timestamp", None) or getattr(event, "event_time", None)
-        ),
+        "last_timestamp": _iso(last_ts),
         "source": getattr(source, "component", None),
     }
 

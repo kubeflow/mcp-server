@@ -77,6 +77,48 @@ def test_semantic_model_details_bound_large_sections() -> None:
     assert details["truncated"] is True
 
 
+def test_semantic_model_details_mark_truncated_dimensions() -> None:
+    cr = make_semantic_model()
+    cr["spec"]["ossie"]["datasets"][0]["fields"] = [
+        {
+            "name": f"dim_{i}",
+            "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": f"c_{i}"}]},
+            "dimension": {"is_time": False},
+        }
+        for i in range(MAX_ITEMS_PER_SECTION + 1)
+    ]
+
+    details = semantic_model_to_dict(cr)
+
+    assert len(details["datasets"][0]["dimensions"]) == MAX_ITEMS_PER_SECTION
+    assert details["truncated"] is True
+
+
+def test_event_to_dict_prefers_series_last_observed_time_and_count() -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    first = datetime(2026, 11, 15, 10, 0, tzinfo=timezone.utc)
+    latest = datetime(2026, 11, 15, 10, 20, tzinfo=timezone.utc)
+    ev = SimpleNamespace(
+        type="Warning",
+        reason="SchemaDrift",
+        message="Repeated drift",
+        count=None,
+        first_timestamp=None,
+        last_timestamp=None,
+        event_time=first,
+        series=SimpleNamespace(count=4, last_observed_time=latest),
+        source=SimpleNamespace(component="semantic-operator"),
+    )
+
+    data = event_to_dict(ev)
+
+    assert data["count"] == 4
+    assert data["first_timestamp"] == first.isoformat()
+    assert data["last_timestamp"] == latest.isoformat()
+
+
 def test_drift_report_surfaces_drifted_bindings_and_failing_conditions() -> None:
     cr = make_semantic_model("sales", drift_detected="True", views_ready="False")
 
