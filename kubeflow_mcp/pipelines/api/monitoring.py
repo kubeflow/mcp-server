@@ -34,7 +34,7 @@ from kubeflow_mcp.pipelines.api._common import (
     validate_limit,
     validate_run_id,
 )
-from kubeflow_mcp.pipelines.types import run_node_ids, run_to_dict
+from kubeflow_mcp.pipelines.types import is_failed, run_node_ids, run_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -384,6 +384,16 @@ def get_pipeline_logs(
         seen.add(entry[1])
         deduped.append(entry)
     pods = deduped
+    if len(pods) > MAX_LOG_PODS:
+        # Only when the cap would cut the list: pods of failed tasks go first so the
+        # failed step's log is always read. The sort is stable, so the existing order
+        # (workload pods before internal ones) still holds within each part.
+        failed = {
+            _strip_index(name)
+            for detail in getattr(getattr(run, "run_details", None), "task_details", None) or []
+            if is_failed(detail) and (name := getattr(detail, "display_name", None))
+        }
+        pods.sort(key=lambda entry: not (entry[0] and _strip_index(entry[0]) in failed))
     if task is not None and not pods:
         return ToolError(
             error=f"No pods recorded for task '{task}' in run '{run_id}'",

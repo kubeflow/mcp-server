@@ -80,6 +80,27 @@ def test_run_details_cap_the_task_list():
     assert data["tasks_truncated"] is True
 
 
+def test_run_details_keep_a_failed_task_past_the_cap():
+    # The failed task is recorded after the 50th; the cap must not hide it.
+    tasks = [make_task(f"t{i}") for i in range(MAX_TASKS + 10)]
+    tasks[MAX_TASKS + 5] = make_task("broken", "FAILED")
+
+    data = run_to_dict(make_run("FAILED", tasks=tasks), include_details=True)
+
+    assert data["tasks"][0]["name"] == "broken"
+    assert data["tasks"][0]["state"] == "failed"
+    assert [t["name"] for t in data["tasks"][1:]] == [f"t{i}" for i in range(MAX_TASKS - 1)]
+    assert data["tasks_truncated"] is True
+
+
+def test_run_details_keep_recorded_order_without_failures():
+    tasks = [make_task(f"t{i}") for i in range(5)]
+
+    data = run_to_dict(make_run(tasks=tasks), include_details=True)
+
+    assert [t["name"] for t in data["tasks"]] == ["t0", "t1", "t2", "t3", "t4"]
+
+
 def test_run_details_bound_child_pods_and_parameters():
     children = [f"child-{i}" for i in range(MAX_CHILD_PODS + 5)]
     params = {f"p{i}": i for i in range(MAX_PARAMETERS + 5)}

@@ -332,6 +332,51 @@ class TestGetPipelineLogs:
         total = sum(len(p["logs"]) for p in data["pods"])
         assert total <= monitoring.MAX_LOG_CHARS + 100 * monitoring.MAX_LOG_PODS
 
+    def test_failed_step_past_the_pod_cap_is_read(self, kfp_client, core_api):
+        # A 12-step run whose last step failed: its log must be among those read.
+        steps = monitoring.MAX_LOG_PODS + 2
+        tasks = [make_task(f"step-{i}", pod=f"node-{i}") for i in range(steps - 1)]
+        tasks.append(make_task("step-last", "FAILED", pod="node-last"))
+        kfp_client.get_run.return_value = make_run("FAILED", tasks=tasks)
+        pods = [make_pod(f"pod-{i}", node=f"node-{i}", role="launcher") for i in range(steps - 1)]
+        pods.append(make_pod("pod-last", node="node-last", role="launcher"))
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(items=pods)
+        core_api.read_namespaced_pod_log.side_effect = lambda name, **kw: f"log of {name}"
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0] == {
+            "task": "step-last",
+            "pod": "pod-last",
+            "logs": "log of pod-last",
+        }
+        assert [p["pod"] for p in data["pods"][1:]] == [
+            f"pod-{i}" for i in range(monitoring.MAX_LOG_PODS - 1)
+        ]
+        assert len(data["pods"]) == monitoring.MAX_LOG_PODS
+        assert data["pods_truncated"] is True
+
+    def test_failed_step_pod_comes_before_a_failed_driver_pod(self, kfp_client, core_api):
+        # KFP marks the enclosing DAG (root) failed too; its driver pod is internal, so
+        # the failed step's own launcher pod must still be read first.
+        tasks = [make_task("root", "FAILED", pod="root-node")]
+        tasks += [make_task(f"ok-{i}", pod=f"ok-node-{i}") for i in range(monitoring.MAX_LOG_PODS)]
+        tasks.append(make_task("broken", "FAILED", pod="broken-node"))
+        kfp_client.get_run.return_value = make_run("FAILED", tasks=tasks)
+        pods = [make_pod("root-driver-pod", node="root-node")]
+        pods += [
+            make_pod(f"ok-pod-{i}", node=f"ok-node-{i}", role="launcher")
+            for i in range(monitoring.MAX_LOG_PODS)
+        ]
+        pods.append(make_pod("broken-pod", node="broken-node", role="launcher"))
+        core_api.list_namespaced_pod.return_value = SimpleNamespace(items=pods)
+        core_api.read_namespaced_pod_log.return_value = "log"
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert [p["pod"] for p in data["pods"][:3]] == ["broken-pod", "root-driver-pod", "ok-pod-0"]
+        assert data["pods_truncated"] is True
+
     def test_skips_pod_names_that_are_not_valid(self, kfp_client, core_api):
         kfp_client.get_run.return_value = make_run(tasks=[make_task("t", pod="../../etc")])
 
