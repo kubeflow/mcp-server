@@ -42,6 +42,11 @@ class ErrorCode:
     TIMEOUT = "TIMEOUT"
     CIRCUIT_OPEN = "CIRCUIT_OPEN"
     RATE_LIMITED = "RATE_LIMITED"
+    # Human confirmation (core/confirmation.py): the call did not run.
+    CONFIRMATION_DECLINED = "CONFIRMATION_DECLINED"
+    CONFIRMATION_UNAVAILABLE = "CONFIRMATION_UNAVAILABLE"
+    CONFIRMATION_FAILED = "CONFIRMATION_FAILED"
+    CONFIRMATION_MISMATCH = "CONFIRMATION_MISMATCH"
 
 
 def is_infrastructure_error(result: Any) -> bool:

@@ -89,6 +89,9 @@ class ServerConfig(BaseModel):
     transport: Literal["stdio", "http", "sse"] = Field(default="stdio")
     instruction_tier: Literal["full", "compact", "minimal"] = Field(default="full")
     mode: Literal["full", "progressive", "semantic"] = Field(default="full")
+    # Ask the user through MCP elicitation before a confirmed mutating call runs
+    # (core/confirmation.py): off | elicit (when the client can) | require.
+    confirmation: Literal["off", "elicit", "require"] = Field(default="off")
 
 
 class TrainerConfig(BaseModel):
@@ -278,6 +281,10 @@ def load_config(config_path: Path | None = None) -> Config:
         mode=os.getenv(
             "KUBEFLOW_MCP_MODE",
             server_file.get("mode", "full"),
+        ),
+        confirmation=os.getenv(
+            "KUBEFLOW_MCP_CONFIRMATION",
+            server_file.get("confirmation", "off"),
         ),
     )
 

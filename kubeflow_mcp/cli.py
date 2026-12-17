@@ -71,6 +71,14 @@ def cli() -> None:
     "Falls back to KUBEFLOW_MCP_MODE env var, config file, then 'full'.",
 )
 @click.option(
+    "--confirmation",
+    default=None,
+    type=click.Choice(["off", "elicit", "require"]),
+    help="Ask the user through MCP elicitation before a confirmed mutating call runs: "
+    "off, elicit (when the client supports it), require (refuse when it does not). "
+    "Falls back to KUBEFLOW_MCP_CONFIRMATION env var, config file, then 'off'.",
+)
+@click.option(
     "--log-format",
     default=None,
     type=click.Choice(["json", "console"]),
@@ -107,6 +115,7 @@ def serve(
     persona: str | None,
     transport: str | None,
     mode: str | None,
+    confirmation: str | None,
     log_level: str | None,
     log_format: str | None,
     instruction_tier: str | None,
@@ -147,6 +156,7 @@ def serve(
         raise click.BadParameter(str(e), param_hint="persona") from e
     transport = transport or cfg.server.transport
     mode = mode or cfg.server.mode
+    confirmation = confirmation or cfg.server.confirmation
     instruction_tier = instruction_tier or cfg.server.instruction_tier
     log_level = log_level or cfg.logging.level
     log_format = log_format or cfg.logging.format
@@ -168,6 +178,7 @@ def serve(
             "persona": persona,
             "transport": transport,
             "mode": mode,
+            "confirmation": confirmation,
             "instruction_tier": instruction_tier,
             "tracing_enabled": tracing_enabled,
         },
@@ -227,6 +238,7 @@ def serve(
         mode=mode,
         instruction_tier=instruction_tier,
         auth_provider=auth_provider,
+        confirmation=confirmation,
     )
 
     show_banner = not no_banner

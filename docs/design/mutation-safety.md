@@ -68,7 +68,11 @@ block; see [Best-effort checks](#best-effort-checks).
    changes nothing. Only `confirmed=True` executes. Steps 1 to 4 run before the preview,
    so a preview means those checks passed when it was generated. The confirmed call can
    still be refused later, for example by RBAC or an admission policy (see below), or
-   because the resource changed in between.
+   because the resource changed in between. With human confirmation on
+   (`server.confirmation: elicit` or `require`), a `confirmed=True` call is first shown to
+   the user through MCP elicitation, built from the tool's own preview, and runs only if
+   they approve it (`core/confirmation.py`). If the client cannot ask its user, `elicit`
+   runs the call as before and `require` refuses it.
 6. **Execution and audit.** Every call is wrapped by `_audit_wrap`: rate limit, circuit
    breaker, an audit log entry with masked parameters, and a trace span. Kubernetes errors
    are returned as `ToolError` with a stable `error_code`, never as a traceback.
@@ -91,6 +95,8 @@ call that passed all of the above, and that denial should be reported as
 
 - Accept `confirmed: bool = False` and return a `PreviewResponse` when it is false. The
   preview should say exactly what will change and, for deletes, what depends on it.
+  With human confirmation on, the preview's message and config are what the user is
+  asked to approve, so write them for a person as well as for the agent.
 - Run validation, namespace and ownership checks before building the preview.
 - Set `readOnlyHint: False`. Set `destructiveHint: True`, add `[DESTRUCTIVE]` to the
   description and add the tool to `DESTRUCTIVE_TOOLS` if it deletes or overwrites data
@@ -112,6 +118,10 @@ call that passed all of the above, and that denial should be reported as
    confirmed call must send back, or native MCP elicitation (ROADMAP Phase 4). A token
    changes tool schemas, so it needs maintainer agreement first. Tracked in #433, which
    needs a decision and an owner before this gap counts as resolved for v0.2.
+   The opt-in `server.confirmation` setting covers the elicitation side: with `require`,
+   a person approves every confirmed call, whatever the agent sent first. It is `off` by
+   default, and in `elicit` mode a client that cannot ask keeps today's behaviour, so the
+   gap stays open for those setups.
 2. **`patch_runtime` is not marked destructive.** A bad patch can break every job that
    uses the runtime, and without a `metadata.resourceVersion` it silently overwrites
    concurrent changes. #422 adds conflict detection; the annotation question remains.

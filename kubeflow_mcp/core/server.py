@@ -25,6 +25,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 from fastmcp import FastMCP
@@ -38,6 +39,13 @@ from kubeflow_mcp.common.constants import (
     TOOL_TO_PHASE,
     ErrorCode,
     record_tool_result,
+)
+from kubeflow_mcp.core.confirmation import (
+    ConfirmationMode,
+    confirm_call,
+    is_gated,
+    is_input_required,
+    validate_mode,
 )
 from kubeflow_mcp.core.dynamic_tools import get_mode_tools, init_dynamic_tools
 from kubeflow_mcp.core.health import (
@@ -154,9 +162,27 @@ def _inject_meta(result: Any, tool_name: str) -> Any:
     return result
 
 
-def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
-    """Wrap a tool function with rate limiting, circuit breaking, audit logging, and response metadata."""
+def _ask_then_call(tool_func: Callable[..., Any], mode: ConfirmationMode, /, **kwargs: Any) -> Any:
+    """Call a gated tool through ``confirm_call``, which asks the user before a confirmed call."""
+    return confirm_call(tool_func.__name__, kwargs, lambda args: tool_func(**args), mode)
+
+
+def _audit_wrap(
+    tool_func: Callable[..., Any],
+    *,
+    is_dynamic_execute_tool: bool = False,
+    confirmation: ConfirmationMode = "off",
+) -> Callable[..., Any]:
+    """Wrap a tool function with rate limiting, circuit breaking, audit logging, and response metadata.
+
+    ``confirmation`` is the human-confirmation mode (``core/confirmation.py``). It
+    applies to gated tools here; ``execute_tool`` applies it to the tool it proxies.
+    """
     tracer = get_tracer("kubeflow_mcp.tools")
+    # Chosen once per tool: with confirmation off, or for a tool without the gate, the
+    # tool is called directly, as before.
+    ask_user = confirmation != "off" and not is_dynamic_execute_tool and is_gated(tool_func)
+    call = functools.partial(_ask_then_call, tool_func, confirmation) if ask_user else tool_func
 
     @functools.wraps(tool_func)
     def wrapper(**kwargs):
@@ -224,8 +250,25 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                 }
 
             try:
-                result = tool_func(**kwargs)
+                result = call(**kwargs)
                 duration_ms = int((time.monotonic() - start) * 1000)
+                if is_input_required(result):
+                    # The user has not answered yet and nothing ran, so the call says
+                    # nothing about backend health. The client retries it with the answer.
+                    if breaker is not None:
+                        breaker.release(generation)
+                    span.set_attribute("tool.duration_ms", duration_ms)
+                    logger.info(
+                        "tool_call_needs_confirmation",
+                        extra={
+                            "audit": True,
+                            "correlation_id": cid,
+                            "tool": tool_name,
+                            "parameters": masked,
+                            "duration_ms": duration_ms,
+                        },
+                    )
+                    return result
                 is_success = (
                     record_tool_result(breaker, result, generation)
                     if breaker is not None
@@ -449,6 +492,8 @@ def create_server(  # noqa: C901
     mode: str = "full",
     instruction_tier: str = "full",
     auth_provider: Any = None,
+    *,
+    confirmation: str = "off",
 ) -> FastMCP:
     """Create MCP server with dynamic client loading.
 
@@ -462,12 +507,17 @@ def create_server(  # noqa: C901
               - "semantic": 2 meta-tools (find_tools, execute_tool)
         instruction_tier: Instruction verbosity — "full", "compact", or "minimal"
         auth_provider: Optional FastMCP auth provider for HTTP transport.
+        confirmation: Human confirmation for mutating tools (``core/confirmation.py``):
+              - "off": the agent's ``confirmed=True`` is enough (default)
+              - "elicit": ask the user through MCP elicitation when the client can
+              - "require": ask the user; refuse when the client cannot ask
 
     Returns:
         Configured FastMCP server instance
     """
     if clients is None:
         clients = ["trainer"]
+    confirmation_mode = validate_mode(confirmation)
 
     from kubeflow_mcp.core.policy import set_effective_persona
 
@@ -559,7 +609,7 @@ def create_server(  # noqa: C901
         raise ValueError(f"Invalid mode '{mode}'. Must be one of: {', '.join(valid_modes)}")
 
     if mode in ("progressive", "semantic"):
-        init_dynamic_tools(allowed_funcs, all_descriptions)
+        init_dynamic_tools(allowed_funcs, all_descriptions, confirmation=confirmation_mode)
         meta_tools = get_mode_tools(mode)
 
         for meta_func in meta_tools:
@@ -579,7 +629,7 @@ def create_server(  # noqa: C901
             tool_name = tool_func.__name__
             annotations = all_annotations.get(tool_name)
             description = all_descriptions.get(tool_name)
-            audited = _audit_wrap(tool_func)
+            audited = _audit_wrap(tool_func, confirmation=confirmation_mode)
 
             tool_kwargs: dict[str, Any] = {}
             if description:
