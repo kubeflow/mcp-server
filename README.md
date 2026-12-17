@@ -155,6 +155,9 @@ codex plugin add "<plugin-name>@kubeflow-mcp"
 | **Platform** | `inspect_crd`, `inspect_controller`, `create_runtime`, `patch_runtime`, `delete_runtime` | Cluster inspection and runtime administration |
 | **Health** | `health_check`, `get_server_logs` | Server diagnostics |
 
+When requesting NVIDIA GPUs in `resources_per_node`, use one key per request.
+Choose `gpu` or `nvidia.com/gpu` for whole GPUs, or a single MIG profile such as `mig-1g.5gb`.
+
 ### Pipelines (`--clients pipelines` — 14 tools)
 
 Requires `pip install "kubeflow-mcp[pipelines]"` and Kubeflow Pipelines on the cluster.

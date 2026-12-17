@@ -34,6 +34,8 @@ from kubeflow.trainer.constants.constants import (
     DATASET_PATH,
     DEFAULT_PIP_INDEX_URLS,
     DEFAULT_TRAINING_RUNTIME,
+    GPU_LABEL,
+    GPU_MIG_PREFIX,
 )
 from kubernetes import client as k8s_client
 
@@ -580,6 +582,26 @@ def _validate_resources_per_node(resources: dict[str, Any] | None) -> ToolError 
                 "(use values like '8', '500m', '10G' or '1.5Gi')",
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
+
+    # The SDK folds short aliases before checking GPU/MIG compatibility. Duplicate
+    # aliases can silently overwrite a request, so check the original keys first.
+    gpu_keys = [
+        key
+        for key in resources
+        if isinstance(key, str)
+        and (
+            key.lower() == "gpu"
+            or key == GPU_LABEL
+            or key.lower().startswith("mig-")
+            or key.startswith(GPU_MIG_PREFIX)
+        )
+    ]
+    if len(gpu_keys) > 1:
+        return ToolError(
+            error=f"Conflicting GPU keys in resources_per_node: {', '.join(sorted(gpu_keys))}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+            hint="Use a single NVIDIA GPU key or a single MIG profile.",
+        )
 
     gpu = resources.get("gpu")
     if gpu is not None and not isinstance(gpu, int):
