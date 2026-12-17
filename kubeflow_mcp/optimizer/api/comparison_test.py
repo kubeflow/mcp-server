@@ -15,12 +15,19 @@
 """Ranking and comparison against the fake Katib API."""
 
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from kubernetes.client.exceptions import ApiException
 
-from kubeflow_mcp.optimizer.api import compare_trials, get_successful_trials, rank_trials
-from kubeflow_mcp.optimizer.conftest import FakeKatib, experiment_cr, metric, trial_cr
+from kubeflow_mcp.common.constants import TOOL_NEXT_HINTS
+from kubeflow_mcp.optimizer.api import (
+    compare_trials,
+    get_best_trial,
+    get_successful_trials,
+    rank_trials,
+)
+from kubeflow_mcp.optimizer.conftest import NAMESPACE, FakeKatib, experiment_cr, metric, trial_cr
 
 
 def test_rank_before_limiting_even_beyond_the_list_cap(katib: FakeKatib) -> None:
@@ -154,6 +161,69 @@ def test_compare_only_selected_trials_and_show_differences(katib: FakeKatib) -> 
         ("get", "team-a"),
         ("list", "team-a"),
     ]
+
+
+@pytest.mark.parametrize("namespace", [None, "team-a"])
+def test_results_preserve_namespace_through_follow_up_calls(
+    katib: FakeKatib, namespace: str | None
+) -> None:
+    katib.add_experiment(experiment_cr())
+    katib.add_trials(
+        trial_cr("a", "Complete", metrics=[metric()]),
+        trial_cr("b", "Complete", metrics=[metric()]),
+    )
+    expected = namespace or NAMESPACE
+    ranked = rank_trials("exp-1", namespace=namespace)["data"]
+    assert ranked["namespace"] == expected
+    compared = compare_trials(
+        ranked["experiment"],
+        [trial["name"] for trial in ranked["trials"]],
+        namespace=ranked["namespace"],
+    )["data"]
+    assert compared["namespace"] == expected
+    assert get_best_trial(compared["experiment"], namespace=compared["namespace"])["success"]
+    assert [kw["namespace"] for _, kw in katib.custom.calls] == [expected] * 5
+    assert (
+        "compare_trials(name, trial_names, namespace=data.namespace)"
+        in TOOL_NEXT_HINTS["rank_trials"]
+    )
+    assert "get_best_trial(name, namespace=data.namespace)" in TOOL_NEXT_HINTS["compare_trials"]
+
+
+def test_policy_and_reads_use_one_default_namespace(katib: FakeKatib) -> None:
+    katib.add_experiment(experiment_cr())
+    with (
+        patch("kubeflow_mcp.core.policy.get_allowed_namespaces", return_value=["team-a"]),
+        patch(
+            "kubeflow_mcp.common.utils.get_optimizer_effective_namespace",
+            side_effect=["team-a", "team-b"],
+        ) as resolve,
+    ):
+        result = rank_trials("exp-1")
+    resolve.assert_called_once()
+    assert result["data"]["namespace"] == "team-a"
+    assert [kw["namespace"] for _, kw in katib.custom.calls] == ["team-a", "team-a"]
+
+
+@pytest.mark.parametrize("case", ["recreated", "orphan", "missing_uid", "non_controller"])
+def test_refuse_unverified_trial_ownership(katib: FakeKatib, case: str) -> None:
+    experiment = katib.add_experiment(experiment_cr())
+    trial = trial_cr("b", "Complete", metrics=[metric(latest="1")])
+    if case == "recreated":
+        # The label and name still match, but a replacement owns this trial.
+        trial["metadata"]["ownerReferences"][0]["uid"] = "uid-replacement"
+    elif case == "non_controller":
+        trial["metadata"]["ownerReferences"][0]["controller"] = False
+    elif case == "orphan":
+        del trial["metadata"]["ownerReferences"]
+    else:
+        del experiment["metadata"]["uid"]
+    katib.add_trials(trial_cr("a", "Complete", metrics=[metric()]), trial)
+    for result in [rank_trials("exp-1"), compare_trials("exp-1", ["a", "b"])]:
+        assert result["success"] is False
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "ownership" in result["error"]
+        assert "retry" in result["hint"].lower()
 
 
 def test_trials_cannot_be_read_across_experiments(katib: FakeKatib) -> None:

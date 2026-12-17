@@ -89,24 +89,48 @@ def _scoring(
     return _Scoring(metric, direction or goal, strategy)
 
 
+def _owned_by_experiment(trial: dict[str, Any], uid: str) -> bool:
+    """A name label can survive deletion and recreation of the experiment."""
+    owners = trial.get("metadata", {}).get("ownerReferences") or []
+    return any(
+        owner.get("controller") is True
+        and owner.get("kind") == "Experiment"
+        and owner.get("uid") == uid
+        for owner in owners
+    )
+
+
 def _load_trials(
     name: str, namespace: str | None, metric: str | None = None, direction: str | None = None
-) -> tuple[_Scoring, list[dict[str, Any]]] | ToolError:
+) -> tuple[str, _Scoring, list[dict[str, Any]]] | ToolError:
     """Resolve the scoring rule before fetching all trials for this experiment."""
     try:
-        ns = mcp_utils.get_optimizer_effective_namespace(namespace)
-        scoring = _scoring(_katib.read_experiment(name, ns), metric, direction)
+        # Check and use the same namespace even if the kubeconfig default changes.
+        ns = namespace if namespace is not None else mcp_utils.get_optimizer_effective_namespace()
+        if err := check_optimizer_namespace(ns):
+            return err
+        experiment = _katib.read_experiment(name, ns)
+        scoring = _scoring(experiment, metric, direction)
     except Exception as exc:
         return experiment_error(exc, name)
     if isinstance(scoring, ToolError):
         return scoring
     try:
-        return scoring, _katib.list_trials(name, ns)
+        trials = _katib.list_trials(name, ns)
     except Exception as exc:
         # A missing Trial API does not mean the Experiment lookup failed.
         if is_request_timeout(exc):
             return experiment_error(exc, name)
         return collection_error(exc)
+
+    uid = experiment.get("metadata", {}).get("uid")
+    if not uid or not all(_owned_by_experiment(trial, uid) for trial in trials):
+        return ToolError(
+            error=f"Cannot verify trial ownership for experiment '{name}' in namespace '{ns}'",
+            error_code=ErrorCode.VALIDATION_ERROR,
+            hint="Check whether the experiment was recreated and retry with its current trials.",
+        )
+    return ns, scoring, trials
 
 
 def rank_trials(
@@ -127,10 +151,10 @@ def rank_trials(
         top_k: Maximum results to return, capped at 500.
 
     Returns:
-        Ranked trials, scoring rules, eligible total and counts excluded by reason.
+        Resolved namespace, ranked trials, scoring rules, eligible total and exclusion counts.
         Ties retain creation order, then trial name.
     """
-    err = validate_k8s_name(name) or check_optimizer_namespace(namespace)
+    err = validate_k8s_name(name)
     if err:
         return err.model_dump()
     if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
@@ -141,7 +165,7 @@ def rank_trials(
     loaded = _load_trials(name, namespace, metric, direction)
     if isinstance(loaded, ToolError):
         return loaded.model_dump()
-    scoring, trials = loaded
+    ns, scoring, trials = loaded
 
     ranked = []
     excluded = {"not_successful": 0, "missing_or_invalid_metric": 0}
@@ -162,6 +186,7 @@ def rank_trials(
     return ToolResponse(
         data={
             "experiment": name,
+            "namespace": ns,
             **asdict(scoring),
             "trials": [{"rank": i, **row} for i, row in enumerate(ranked[:limit], 1)],
             "total": len(ranked),
@@ -183,10 +208,10 @@ def compare_trials(
         namespace: Kubernetes namespace. Defaults to the optimizer namespace.
 
     Returns:
-        Parameters, metrics, status and objective gap to the best selected
+        Resolved namespace, parameters, metrics, status and gap to the best selected
         successful trial. Unscored trials remain visible with a null score and gap.
     """
-    err = validate_k8s_name(name) or check_optimizer_namespace(namespace)
+    err = validate_k8s_name(name)
     if err:
         return err.model_dump()
     if not isinstance(trial_names, list) or not 2 <= len(trial_names) <= _MAX_COMPARISON:
@@ -203,7 +228,7 @@ def compare_trials(
     loaded = _load_trials(name, namespace)
     if isinstance(loaded, ToolError):
         return loaded.model_dump()
-    scoring, trials = loaded
+    ns, scoring, trials = loaded
 
     selected = {}
     for raw in trials:
@@ -215,7 +240,7 @@ def compare_trials(
         return ToolError(
             error=f"Trials not found in experiment '{name}': {', '.join(sorted(missing))}",
             error_code=ErrorCode.RESOURCE_NOT_FOUND,
-            hint=f"Use get_hpo_experiment_trials('{name}') to list trials",
+            hint=f"Use get_hpo_experiment_trials('{name}', namespace='{ns}') to list trials",
         ).model_dump()
 
     rows = []
@@ -243,6 +268,7 @@ def compare_trials(
     return ToolResponse(
         data={
             "experiment": name,
+            "namespace": ns,
             **asdict(scoring),
             "best_trials": [r["name"] for r in rows if best is not None and r["score"] == best],
             "varying_parameters": varying,

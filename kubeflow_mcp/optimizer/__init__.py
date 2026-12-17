@@ -356,8 +356,8 @@ OPTIMIZER DISCOVERY (before creating experiments):
 - list_hpo_experiments() → find existing experiments in namespace
 - get_hpo_experiment(name) → inspect spec, status, trials, best trial
 - get_hpo_experiment_status(name) → lightweight status poll
-- rank_trials(name, top_k=5) → rank all successful trials by objective before limiting results
-- compare_trials(name, trial_names) → compare 2-20 trials and their gaps to the best in the group
+- rank_trials(name, namespace=namespace, top_k=5) → rank successful trials before limiting
+- compare_trials(name, trial_names, namespace=data.namespace) → compare 2-20 trials and gaps
 - get_successful_trials(name) → list successful trials oldest first. Returns up to
   limit (default 50, at most 500); if total is larger, the list is not complete""",
     },
@@ -366,7 +366,7 @@ OPTIMIZER DISCOVERY (before creating experiments):
 OPTIMIZER MONITORING:
 - get_hpo_experiment_trials(name) → trials with status and parameters, up to limit
   (default 50, at most 500); if total is larger, the list is not complete
-- get_best_trial(name) → optimal hyperparameters and metrics from best trial
+- get_best_trial(name, namespace=namespace) → optimal hyperparameters and metrics
 - get_hpo_experiment_trial_logs(name) → pod logs with failure pattern detection
 - get_hpo_experiment_events(name) → K8s events for debugging scheduling/image issues
 - get_suggestion(name) → algorithm status and request/reply counts""",

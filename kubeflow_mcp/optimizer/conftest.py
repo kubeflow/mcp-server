@@ -118,6 +118,15 @@ def trial_cr(
             "namespace": NAMESPACE,
             "creationTimestamp": created,
             "labels": {"katib.kubeflow.org/experiment": experiment},
+            "ownerReferences": [
+                {
+                    "apiVersion": "kubeflow.org/v1beta1",
+                    "kind": "Experiment",
+                    "name": experiment,
+                    "uid": f"uid-{experiment}",
+                    "controller": True,
+                }
+            ],
         },
         "spec": {
             "primaryContainerName": "node" if kind == "TrainJob" else "train",
