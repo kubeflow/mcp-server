@@ -22,6 +22,7 @@ See also: kubeflow_mcp/trainer/api/architecture_test.py for full metadata consis
 
 import contextlib
 import hashlib
+import logging
 from typing import Any
 from unittest import mock
 
@@ -368,6 +369,126 @@ def test_audit_wrap_preserves_dynamic_tool_meta(monkeypatch):
     res = audited_exec(tool_name="meta_worker")
     assert res["status"] == "ok"
     assert res.get("_meta") == {"phase": "evaluation", "next": "View metrics"}
+
+
+def _audit_records(caplog: pytest.LogCaptureFixture) -> list[tuple[str, dict[str, Any]]]:
+    """The (tool, parameters) of each audit record, in order."""
+    return [(r.tool, r.parameters) for r in caplog.records if getattr(r, "audit", False)]
+
+
+def test_audit_wrap_audits_the_tool_execute_tool_runs(caplog: pytest.LogCaptureFixture) -> None:
+    from kubeflow_mcp.core.dynamic_tools import execute_tool, init_dynamic_tools
+    from kubeflow_mcp.core.server import _audit_wrap
+
+    def delete_job(name: str, api_token: str = "") -> dict[str, Any]:
+        return {"deleted": name}
+
+    init_dynamic_tools([delete_job], {})
+    caplog.set_level(logging.INFO, logger="kubeflow_mcp.core.server")
+    audited_exec = _audit_wrap(execute_tool, is_dynamic_execute_tool=True)
+
+    result = audited_exec(
+        tool_name="delete_job", arguments={"name": "llama-ft-1", "api_token": "s3cret"}
+    )
+
+    assert result["deleted"] == "llama-ft-1"
+    # The record a full-mode call to delete_job would leave: its name, its arguments.
+    assert _audit_records(caplog) == [("delete_job", {"name": "llama-ft-1", "api_token": "***"})]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"tool_name": "no_such_tool", "arguments": {"name": "job-1"}},
+        {"tool_name": ["delete_job"]},
+        {},
+    ],
+    ids=["unknown tool", "name is not a string", "no name"],
+)
+def test_audit_wrap_keeps_execute_tool_when_no_registered_tool_is_named(
+    caplog: pytest.LogCaptureFixture, kwargs: dict[str, Any]
+) -> None:
+    from kubeflow_mcp.core.dynamic_tools import init_dynamic_tools
+    from kubeflow_mcp.core.server import _audit_wrap
+
+    def delete_job(name: str) -> dict[str, Any]:
+        return {"deleted": name}
+
+    def execute_tool(**_kwargs: Any) -> dict[str, Any]:
+        return {"error": "not found"}
+
+    init_dynamic_tools([delete_job], {})
+    caplog.set_level(logging.INFO, logger="kubeflow_mcp.core.server")
+
+    _audit_wrap(execute_tool, is_dynamic_execute_tool=True)(**kwargs)
+
+    # The name comes from the client, so one that is not a registered tool is never
+    # written as the audited tool.
+    assert _audit_records(caplog) == [("execute_tool", kwargs)]
+
+
+def test_audit_wrap_audits_an_ordinary_tool_under_its_own_name(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from kubeflow_mcp.core.dynamic_tools import init_dynamic_tools
+    from kubeflow_mcp.core.server import _audit_wrap
+
+    def delete_job(name: str) -> dict[str, Any]:
+        return {"deleted": name}
+
+    def describe(tool_name: str) -> dict[str, Any]:
+        return {"tool": tool_name}
+
+    init_dynamic_tools([delete_job], {})
+    caplog.set_level(logging.INFO, logger="kubeflow_mcp.core.server")
+
+    # A tool_name argument only redirects the record for the dynamic execute_tool.
+    _audit_wrap(describe)(tool_name="delete_job")
+
+    assert _audit_records(caplog) == [("describe", {"tool_name": "delete_job"})]
+
+
+def test_audit_wrap_names_the_dispatched_tool_when_rate_limited(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from kubeflow_mcp.common.constants import ErrorCode
+    from kubeflow_mcp.core import server
+    from kubeflow_mcp.core.dynamic_tools import execute_tool, init_dynamic_tools
+
+    def delete_job(name: str) -> dict[str, Any]:
+        return {"deleted": name}
+
+    class _Exhausted:
+        def acquire(self) -> bool:
+            return False
+
+    init_dynamic_tools([delete_job], {})
+    monkeypatch.setattr(server, "_rate_limiter", _Exhausted())
+    caplog.set_level(logging.WARNING, logger="kubeflow_mcp.core.server")
+
+    result = server._audit_wrap(execute_tool, is_dynamic_execute_tool=True)(
+        tool_name="delete_job", arguments={"name": "llama-ft-1"}
+    )
+
+    assert result["error_code"] == ErrorCode.RATE_LIMITED
+    assert [r.tool for r in caplog.records if r.message == "rate_limited"] == ["delete_job"]
+
+
+@pytest.mark.parametrize("mode", ["progressive", "semantic"])
+async def test_dynamic_mode_audits_the_tool_that_ran(
+    mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="kubeflow_mcp.core.server")
+    previous = get_effective_persona()
+    try:
+        async with Client(create_server(mode=mode)) as client:
+            await client.call_tool(
+                "execute_tool", {"tool_name": "get_server_logs", "arguments": {"limit": 1}}
+            )
+    finally:
+        set_effective_persona(previous)
+
+    assert _audit_records(caplog) == [("get_server_logs", {"limit": 1})]
 
 
 async def test_progressive_mode_e2e_meta_and_breaker():

@@ -361,6 +361,35 @@ def test_audit_wrap_sets_span_attributes_on_success(monkeypatch: pytest.MonkeyPa
         assert tracer.last_span_kwargs.get("kind") == _SpanKind.INTERNAL
 
 
+def test_audit_wrap_names_the_span_after_the_tool_execute_tool_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import kubeflow_mcp.core.server as server_mod
+    from kubeflow_mcp.core.dynamic_tools import execute_tool, init_dynamic_tools
+
+    def delete_job(name: str, api_token: str = "") -> dict[str, str]:
+        return {"deleted": name}
+
+    init_dynamic_tools([delete_job], {})
+    span = _FakeSpan()
+    tracer = _FakeTracer(span)
+    monkeypatch.setattr(server_mod, "_rate_limiter", None)
+    monkeypatch.setattr(server_mod, "get_tracer", lambda _name: tracer)
+
+    wrapped = _audit_wrap(execute_tool, is_dynamic_execute_tool=True)
+    wrapped(tool_name="delete_job", arguments={"name": "llama-ft-1", "api_token": "s3cret"})
+
+    # Progressive and semantic mode route every call through execute_tool. The span
+    # still describes the tool that ran, as it does in full mode.
+    assert tracer.last_span_name == "execute_tool delete_job"
+    assert span.attributes["gen_ai.tool.name"] == "delete_job"
+    assert json.loads(span.attributes["tool.args_preview"]) == {
+        "name": "llama-ft-1",
+        "api_token": "***",
+    }
+    assert span.attributes["tool.success"] is True
+
+
 def test_audit_wrap_sets_mcp_context_attributes(monkeypatch: pytest.MonkeyPatch) -> None:
     """ContextVars populated by middleware are reflected as span attributes."""
     import kubeflow_mcp.core.middleware as mw_mod
