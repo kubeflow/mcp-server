@@ -34,7 +34,7 @@ from kubeflow_mcp.pipelines.api._common import (
     validate_limit,
     validate_run_id,
 )
-from kubeflow_mcp.pipelines.types import run_node_ids, run_to_dict
+from kubeflow_mcp.pipelines.types import _failed_first, _state, run_node_ids, run_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -390,6 +390,19 @@ def get_pipeline_logs(
             error_code=ErrorCode.RESOURCE_NOT_FOUND,
             details={"tasks": task_names},
         ).model_dump()
+
+    # The read budget is small, so a pod whose task failed has to come first:
+    # reading the first N in recorded order can spend the budget on steps that
+    # succeeded and never reach the one that failed.
+    task_states = {
+        getattr(task, "display_name", None): _state(getattr(task, "state", None))
+        for task in (getattr(getattr(run, "run_details", None), "task_details", None) or [])
+    }
+    pods = _failed_first(
+        pods,
+        lambda entry: task_states.get(entry[0]) if entry[0] else None,
+        MAX_LOG_PODS,
+    )
 
     return ToolResponse(
         data={

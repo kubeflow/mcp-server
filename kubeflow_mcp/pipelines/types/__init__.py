@@ -149,9 +149,24 @@ def run_to_dict(run: Any, *, include_details: bool = False) -> dict[str, Any]:
             getattr(runtime_config, "parameters", None)
         )
         tasks = getattr(getattr(run, "run_details", None), "task_details", None) or []
-        data["tasks"] = [_task_to_dict(task) for task in tasks[:MAX_TASKS]]
+        ordered = _failed_first(tasks, lambda task: _state(getattr(task, "state", None)), MAX_TASKS)
+        data["tasks"] = [_task_to_dict(task) for task in ordered[:MAX_TASKS]]
         data["tasks_truncated"] = len(tasks) > MAX_TASKS
     return data
+
+
+def _failed_first(entries: list[Any], state_of: Any, limit: int) -> list[Any]:
+    """Move entries whose state is ``failed`` to the front, but only when the list is
+    longer than ``limit`` and the caller is about to drop entries.
+
+    Taking the first ``limit`` entries in recorded order can hide the one that failed
+    behind entries that succeeded. When nothing is dropped the recorded order is
+    returned untouched; when something is, a failure is promoted and everything else
+    keeps its order, so nothing that is merely running or unknown is reordered.
+    """
+    if len(entries) <= limit:
+        return entries
+    return sorted(entries, key=lambda entry: 0 if state_of(entry) == "failed" else 1)
 
 
 def _task_owners_by_child_id(task_details: list[Any]) -> dict[str, set[str]]:

@@ -80,6 +80,32 @@ def test_run_details_cap_the_task_list():
     assert data["tasks_truncated"] is True
 
 
+def test_a_failed_task_survives_the_cap():
+    """A failed task beyond MAX_TASKS has to stay in the returned list.
+
+    Taking the first MAX_TASKS in recorded order hid the failure behind tasks that
+    succeeded, so the run said failed while every task shown was a success.
+    """
+    tasks = [make_task(f"t{i}") for i in range(MAX_TASKS)]
+    tasks.append(make_task("boom", state="FAILED", pod="pod-boom"))
+
+    data = run_to_dict(make_run("FAILED", tasks=tasks), include_details=True)
+
+    assert data["tasks_truncated"] is True
+    assert len(data["tasks"]) == MAX_TASKS
+    assert data["tasks"][0]["name"] == "boom"
+    assert data["tasks"][0]["state"] == "failed"
+
+
+def test_a_run_under_the_cap_keeps_its_recorded_order():
+    tasks = [make_task("prep"), make_task("train", state="FAILED")]
+
+    data = run_to_dict(make_run("FAILED", tasks=tasks), include_details=True)
+
+    assert [task["name"] for task in data["tasks"]] == ["prep", "train"]
+    assert data["tasks_truncated"] is False
+
+
 def test_run_details_bound_child_pods_and_parameters():
     children = [f"child-{i}" for i in range(MAX_CHILD_PODS + 5)]
     params = {f"p{i}": i for i in range(MAX_PARAMETERS + 5)}

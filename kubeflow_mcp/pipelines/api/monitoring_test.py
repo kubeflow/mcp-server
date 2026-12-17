@@ -332,6 +332,20 @@ class TestGetPipelineLogs:
         total = sum(len(p["logs"]) for p in data["pods"])
         assert total <= monitoring.MAX_LOG_CHARS + 100 * monitoring.MAX_LOG_PODS
 
+    def test_logs_prefer_the_pod_of_a_failed_task(self, kfp_client, core_api):
+        """The read budget is small, so the failed task's pod must not be the one dropped."""
+        tasks = [make_task(f"t{i}", pod=f"pod-{i}") for i in range(monitoring.MAX_LOG_PODS)]
+        tasks.append(make_task("boom", state="FAILED", pod="pod-boom"))
+        kfp_client.get_run.return_value = make_run("FAILED", tasks=tasks)
+        core_api.read_namespaced_pod_log.return_value = "log"
+
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods_truncated"] is True
+        assert len(data["pods"]) == monitoring.MAX_LOG_PODS
+        assert data["pods"][0]["task"] == "boom"
+        assert data["pods"][0]["pod"] == "pod-boom"
+
     def test_skips_pod_names_that_are_not_valid(self, kfp_client, core_api):
         kfp_client.get_run.return_value = make_run(tasks=[make_task("t", pod="../../etc")])
 
