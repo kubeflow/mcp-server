@@ -161,8 +161,17 @@ def _get_run_api(client: Any) -> Any | None:
     return None
 
 
-def check_run_namespace(client: Any, run: Any, namespace: str) -> ToolError | None:
+def check_run_namespace(
+    client: Any,
+    run: Any,
+    namespace: str,
+    *,
+    experiment_namespaces: dict[str, str | None] | None = None,
+) -> ToolError | None:
     """Verify that a run belongs to the expected namespace via its experiment.
+
+    A run listing can share experiment namespaces within one page. Cache only
+    successful reads, so a failed lookup is retried for the next run.
 
     Fails closed: if the experiment cannot be fetched or has no experiment_id, the
     request is refused (PERMISSION_DENIED). Single-user standalone KFP with no
@@ -182,19 +191,27 @@ def check_run_namespace(client: Any, run: Any, namespace: str) -> ToolError | No
         )
 
     try:
-        exp_api = _get_experiment_api(client)
-        if exp_api is None:
-            logger.warning("No experiment API available; refusing (fail-closed)")
-            return ToolError(
-                error="Cannot verify run namespace: experiment API unavailable",
-                error_code=ErrorCode.PERMISSION_DENIED,
-            )
-        # Use the backend experiment API directly to avoid kfp.Client host-discovery
-        # issues in non-kubeflow namespaces.
-        if hasattr(exp_api, "experiment_service_get_experiment"):
-            exp = exp_api.experiment_service_get_experiment(experiment_id=exp_id)
+        if experiment_namespaces is not None and exp_id in experiment_namespaces:
+            exp_ns = experiment_namespaces[exp_id]
         else:
-            exp = exp_api.get_experiment(experiment_id=exp_id)
+            exp_api = _get_experiment_api(client)
+            if exp_api is None:
+                logger.warning("No experiment API available; refusing (fail-closed)")
+                return ToolError(
+                    error="Cannot verify run namespace: experiment API unavailable",
+                    error_code=ErrorCode.PERMISSION_DENIED,
+                )
+            # Use the backend experiment API directly to avoid kfp.Client host-discovery
+            # issues in non-kubeflow namespaces.
+            if hasattr(exp_api, "experiment_service_get_experiment"):
+                exp = exp_api.experiment_service_get_experiment(experiment_id=exp_id)
+            else:
+                exp = exp_api.get_experiment(experiment_id=exp_id)
+            exp_ns = getattr(exp, "namespace", None)
+            if exp_ns is None and isinstance(exp, dict):
+                exp_ns = exp.get("namespace")
+            if experiment_namespaces is not None and exp is not None:
+                experiment_namespaces[exp_id] = exp_ns
     except Exception as e:
         logger.warning("Failed to verify experiment %s namespace: %s (fail-closed)", exp_id, e)
         return ToolError(
@@ -202,10 +219,6 @@ def check_run_namespace(client: Any, run: Any, namespace: str) -> ToolError | No
             error_code=ErrorCode.PERMISSION_DENIED,
             details=exception_details(e),
         )
-
-    exp_ns = getattr(exp, "namespace", None)
-    if exp_ns is None and isinstance(exp, dict):
-        exp_ns = exp.get("namespace")
 
     # When the experiment namespace is empty (standalone single-user KFP), allow the
     # call only if no namespace allowlist is configured.
