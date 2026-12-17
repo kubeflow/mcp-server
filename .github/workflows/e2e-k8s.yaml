@@ -194,10 +194,19 @@ jobs:
 
             kubectl -n "$MCP_NAMESPACE" port-forward svc/kubeflow-mcp 8000:8000 &
             pf_pid=$!
+            ready=false
             for _ in $(seq 1 30); do
-              curl -sf http://localhost:8000/health >/dev/null && break
+              if curl -sf http://localhost:8000/health >/dev/null; then
+                ready=true
+                break
+              fi
               sleep 1
             done
+            if [ "$ready" != "true" ]; then
+              echo "::error::MCP server for persona ${persona} not healthy on port 8000 after 30s"
+              kill "$pf_pid" || true
+              exit 1
+            fi
             status=0
             KUBEFLOW_MCP_E2E_TOKEN="$E2E_TOKEN" KUBEFLOW_MCP_E2E_PERSONA="${persona}" \
               uv run pytest tests/e2e/test_http_auth_persona_e2e.py -v || status=$?

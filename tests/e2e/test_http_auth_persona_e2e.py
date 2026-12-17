@@ -25,6 +25,7 @@ Requires ``KUBEFLOW_MCP_E2E=true``, ``KUBEFLOW_MCP_E2E_URL`` and
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import uuid
@@ -33,10 +34,16 @@ from typing import Any
 
 import httpx
 import pytest
+from kubernetes.client.rest import ApiException
 from mcp import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 from mcp.shared.exceptions import MCPError
 
+from kubeflow_mcp.common.utils import (
+    MCP_MANAGED_LABEL,
+    MCP_MANAGED_VALUE,
+    get_custom_objects_api,
+)
 from tests.e2e.test_kubernetes_e2e import (
     NOOP_TRAIN_SCRIPT,
     _call_tool,
@@ -59,6 +66,8 @@ pytestmark = [
 ]
 
 NAMESPACE = "default"
+TRAINJOB = {"group": "trainer.kubeflow.org", "version": "v1alpha1", "plural": "trainjobs"}
+DELETE_TIMEOUT_S = 60
 
 
 @pytest.fixture
@@ -169,18 +178,88 @@ def persona() -> str:
 
 
 async def _denied(session: ClientSession, tool: str, args: dict[str, Any]) -> None:
-    """Assert the server refuses ``tool``, whether as a protocol error or an error result."""
+    """Assert the server refuses ``tool`` because the persona does not offer it.
+
+    Tools outside the persona are never registered, so the server answers with
+    ``Unknown tool: '<name>'``. Any other error, such as a validation or cluster
+    failure, is not a persona denial and fails the test.
+    """
+    expected = f"Unknown tool: '{tool}'"
     try:
         resp = await session.call_tool(tool, arguments=args)
-    except MCPError:
+    except MCPError as exc:
+        assert expected in str(exc), f"{tool} failed, but not with a persona denial: {exc}"
         return
-    assert resp.is_error, f"{tool} was not denied: {resp.content}"
+    text = " ".join(getattr(c, "text", "") for c in resp.content)
+    assert resp.is_error, f"{tool} was not denied: {text}"
+    assert expected in text, f"{tool} failed, but not with a persona denial: {text}"
+
+
+async def _runtime(session: ClientSession) -> str:
+    """Torch runtime for the mutation tests; its absence is a failure here, not a skip.
+
+    The shared helper skips so that test_kubernetes_e2e can run on clusters without a
+    torch runtime. In this module a skip would let a persona check pass unexercised.
+    """
+    try:
+        return await _get_custom_runtime_name(session)
+    except pytest.skip.Exception as exc:
+        pytest.fail(f"persona mutation tests need a torch- runtime: {exc}")
 
 
 async def _job_names(session: ClientSession) -> list[str]:
     data = await _call_tool(session, "list_training_jobs", {"namespace": NAMESPACE})
     assert data["success"] is True, data
     return [j["name"] for j in data["data"]["jobs"]]
+
+
+async def _delete_job(session: ClientSession, name: str) -> None:
+    """Delete a job the test created and wait until it is gone from the listing."""
+    data = await _call_tool(
+        session,
+        "delete_training_job",
+        {"name": name, "namespace": NAMESPACE, "confirmed": True},
+    )
+    assert data["success"] is True, json.dumps(data)
+    for _ in range(DELETE_TIMEOUT_S):
+        if name not in await _job_names(session):
+            return
+        await asyncio.sleep(1)
+    pytest.fail(f"TrainJob {name} still listed {DELETE_TIMEOUT_S}s after deletion")
+
+
+def _create_trainjob(name: str, runtime: str) -> dict[str, Any]:
+    """Create a suspended, MCP-labelled TrainJob directly, bypassing the server.
+
+    Personas that may not create jobs still need an existing job to aim a denied
+    update or delete at. The MCP label rules out an ownership refusal, so only the
+    persona can be what stops the call. Suspended, so no pods are scheduled.
+    """
+    body = {
+        "apiVersion": f"{TRAINJOB['group']}/{TRAINJOB['version']}",
+        "kind": "TrainJob",
+        "metadata": {"name": name, "labels": {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE}},
+        "spec": {"runtimeRef": {"name": runtime}, "suspend": True},
+    }
+    return get_custom_objects_api().create_namespaced_custom_object(
+        namespace=NAMESPACE, body=body, **TRAINJOB
+    )
+
+
+def _get_trainjob(name: str) -> dict[str, Any]:
+    return get_custom_objects_api().get_namespaced_custom_object(
+        namespace=NAMESPACE, name=name, **TRAINJOB
+    )
+
+
+def _delete_trainjob(name: str) -> None:
+    try:
+        get_custom_objects_api().delete_namespaced_custom_object(
+            namespace=NAMESPACE, name=name, **TRAINJOB
+        )
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
 
 
 @pytest.mark.asyncio
@@ -199,7 +278,7 @@ async def test_persona_denied_mutation_changes_nothing(
     denied = sorted(DENIED[persona] & {"run_custom_training", "run_container_training"})
     if not denied:
         pytest.skip(f"{persona} is allowed every mutating training tool")
-    runtime = await _get_custom_runtime_name(mcp_session)
+    runtime = await _runtime(mcp_session)
     before = await _job_names(mcp_session)
 
     for tool in denied:
@@ -216,6 +295,32 @@ async def test_persona_denied_mutation_changes_nothing(
 
 
 @pytest.mark.asyncio
+async def test_persona_denied_lifecycle_leaves_job_unchanged(
+    mcp_session: ClientSession,
+    persona: str,
+) -> None:
+    """A denied update or delete, even with confirmed=True, must leave an existing job as is."""
+    denied = sorted(DENIED[persona] & {"update_training_job", "delete_training_job"})
+    if not denied:
+        pytest.skip(f"{persona} is allowed to update and delete training jobs")
+    runtime = await _runtime(mcp_session)
+    name = f"e2e-keep-{uuid.uuid4().hex[:6]}"
+    _create_trainjob(name, runtime)
+    try:
+        before = _get_trainjob(name)["spec"]
+        for tool in denied:
+            args: dict[str, Any] = {"name": name, "namespace": NAMESPACE, "confirmed": True}
+            if tool == "update_training_job":
+                args["action"] = "resume"
+            await _denied(mcp_session, tool, args)
+            after = _get_trainjob(name)
+            assert "deletionTimestamp" not in after["metadata"], f"{tool} deleted {name}"
+            assert after["spec"] == before, f"{tool} changed {name}"
+    finally:
+        _delete_trainjob(name)
+
+
+@pytest.mark.asyncio
 async def test_persona_allowed_mutation_executes(
     mcp_session: ClientSession,
     persona: str,
@@ -223,7 +328,7 @@ async def test_persona_allowed_mutation_executes(
     """Counterpart to the denial test: a permitted persona really creates the job."""
     if "run_custom_training" not in ALLOWED[persona] or persona == "readonly":
         pytest.skip(f"{persona} may not run training")
-    runtime = await _get_custom_runtime_name(mcp_session)
+    runtime = await _runtime(mcp_session)
     name = f"e2e-allowed-{uuid.uuid4().hex[:6]}"
     try:
         data = await _call_tool(
@@ -240,8 +345,13 @@ async def test_persona_allowed_mutation_executes(
         )
         assert data["success"] is True, json.dumps(data)
         assert name in await _job_names(mcp_session)
-    finally:
-        await mcp_session.call_tool(
-            "delete_training_job",
-            arguments={"name": name, "namespace": NAMESPACE, "confirmed": True},
-        )
+    except BaseException:
+        # Best effort only: the job may never have been created, and a cleanup
+        # error must not hide the failure that got us here.
+        with contextlib.suppress(Exception):
+            await mcp_session.call_tool(
+                "delete_training_job",
+                arguments={"name": name, "namespace": NAMESPACE, "confirmed": True},
+            )
+        raise
+    await _delete_job(mcp_session, name)
