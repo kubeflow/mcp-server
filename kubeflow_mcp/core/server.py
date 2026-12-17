@@ -39,7 +39,7 @@ from kubeflow_mcp.common.constants import (
     ErrorCode,
     record_tool_result,
 )
-from kubeflow_mcp.core.dynamic_tools import get_mode_tools, init_dynamic_tools
+from kubeflow_mcp.core.dynamic_tools import TOOL_REGISTRY, get_mode_tools, init_dynamic_tools
 from kubeflow_mcp.core.health import (
     HEALTH_TOOL_ANNOTATIONS,
     HEALTH_TOOL_DESCRIPTIONS,
@@ -154,6 +154,19 @@ def _inject_meta(result: Any, tool_name: str) -> Any:
     return result
 
 
+def _dispatched_call(kwargs: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """The tool an ``execute_tool`` call runs and the arguments it passes, if the tool exists.
+
+    Only a registered name is returned. The name comes from the client, and it ends up
+    as the audit record's tool and in the span name.
+    """
+    target = kwargs.get("tool_name")
+    if not isinstance(target, str) or target not in TOOL_REGISTRY:
+        return None
+    arguments = kwargs.get("arguments")
+    return target, arguments if isinstance(arguments, dict) else {}
+
+
 def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
     """Wrap a tool function with rate limiting, circuit breaking, audit logging, and response metadata."""
     tracer = get_tracer("kubeflow_mcp.tools")
@@ -161,6 +174,14 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
     @functools.wraps(tool_func)
     def wrapper(**kwargs):
         tool_name = tool_func.__name__
+        call_args = kwargs
+        if is_dynamic_execute_tool:
+            # In progressive and semantic mode every call arrives as execute_tool. Audit
+            # and trace the tool it runs, as full mode does, so the same log query and
+            # the same per-tool trace work in every mode.
+            dispatched = _dispatched_call(kwargs)
+            if dispatched is not None:
+                tool_name, call_args = dispatched
         cid = with_correlation_id()
         persona = get_effective_persona()
         start = time.monotonic()
@@ -192,7 +213,7 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
             # Custom Kubeflow enrichment
             span.set_attribute("kubeflow.persona", persona)
             span.set_attribute("correlation_id", cid)
-            masked = mask_sensitive_data(kwargs) if kwargs else {}
+            masked = mask_sensitive_data(call_args) if call_args else {}
             span.set_attribute(
                 "tool.args_preview",
                 json.dumps(masked, default=str)[:300],
