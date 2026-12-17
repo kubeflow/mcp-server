@@ -305,8 +305,17 @@ async def test_persona_denied_lifecycle_leaves_job_unchanged(
         pytest.skip(f"{persona} is allowed to update and delete training jobs")
     runtime = await _runtime(mcp_session)
     name = f"e2e-keep-{uuid.uuid4().hex[:6]}"
-    _create_trainjob(name, runtime)
     try:
+        # Inside the try: a create that commits but times out client-side is still
+        # cleaned up (a 404 on delete is ignored).
+        _create_trainjob(name, runtime)
+        # The job is created through the runner's kubeconfig. Requiring the server to
+        # list it proves both point at the same cluster, so the denial below was
+        # issued against a job the server could otherwise have changed.
+        assert name in await _job_names(mcp_session), (
+            f"MCP server does not see {name}: KUBEFLOW_MCP_E2E_URL and the kubeconfig "
+            "must target the same cluster"
+        )
         before = _get_trainjob(name)["spec"]
         for tool in denied:
             args: dict[str, Any] = {"name": name, "namespace": NAMESPACE, "confirmed": True}
