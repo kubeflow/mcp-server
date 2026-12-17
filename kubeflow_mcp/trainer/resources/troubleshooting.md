@@ -194,6 +194,9 @@ update_training_job(name, action="resume", confirmed=True)   # Resume (preview f
 ## Parameter Rules (Non-Inferable)
 
 - `resources_per_node` overrides `gpu_per_node` when both provided
+- Use a single NVIDIA resource key in `resources_per_node`. For example, request two GPUs
+  with `{"gpu": 2}` or two MIG slices with `{"nvidia.com/mig-1g.5gb": 2}`. Combining aliases,
+  mixing GPUs with MIG slices, or requesting multiple MIG profiles returns `VALIDATION_ERROR`.
 - `packages` requires writable `/.local` — add emptyDir on read-only FS
 - `pip_index_urls` only used when `packages` is non-empty
 - `command`/`args` in `run_container_training` are separate parameters
