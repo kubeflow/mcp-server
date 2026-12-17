@@ -72,8 +72,25 @@ the user explicitly wants to wait.
 
 ```
 get_best_trial(name)             # optimal hyperparameters + metrics
-get_successful_trials(name)      # successful trials, for comparison
+get_successful_trials(name)      # successful trials, oldest first
+rank_trials(name, top_k=5)       # best successful trials across the whole experiment
+compare_trials(name, trial_names=["trial-a", "trial-b"])
 ```
+
+`rank_trials` scores every successful trial before returning the first `top_k` results
+(default 5, maximum 500). It uses the experiment's objective and metric strategy
+(`min`, `max` or `latest`). Ties keep creation order, then trial name. `total` counts
+eligible trials. Check `excluded` for unsuccessful trials and missing or invalid scores.
+
+To rank by a configured additional metric, supply its sorting direction explicitly,
+for example `rank_trials(name, metric="loss", direction="minimize")`. Sorting does
+not change how Katib aggregates observations for the metric.
+
+`compare_trials` takes 2 to 20 distinct names from one experiment and preserves
+their order. It shows parameters, metrics, and which parameters vary. The
+`gap_to_best` is the absolute difference from the best objective score **among
+the selected trials**. All tied winners appear in `best_trials`. Trials that
+haven't succeeded or lack a usable score have a null score and gap.
 
 ## `trial_template` — the part that usually goes wrong
 

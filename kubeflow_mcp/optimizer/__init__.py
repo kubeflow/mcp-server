@@ -22,6 +22,7 @@ Structure mirrors kubeflow/optimizer/ and the trainer client module:
 """
 
 from kubeflow_mcp.common.constants import KUBEFLOW_SDK_VERSION_SPEC
+from kubeflow_mcp.optimizer.api.comparison import compare_trials, rank_trials
 from kubeflow_mcp.optimizer.api.discovery import (
     get_hpo_experiment,
     get_hpo_experiment_status,
@@ -56,7 +57,7 @@ MODULE_INFO = {
     "sdk_client": "kubeflow.optimizer.OptimizerClient",
     "sdk_version": KUBEFLOW_SDK_VERSION_SPEC,
     "status": "implemented",
-    "planned_tools": 17,
+    "planned_tools": 19,
 }
 
 TOOLS = [
@@ -68,6 +69,8 @@ TOOLS = [
     get_hpo_experiment_status,
     get_trial,
     get_successful_trials,
+    rank_trials,
+    compare_trials,
     list_suggestions,
     # Monitoring
     get_hpo_experiment_trials,
@@ -106,6 +109,14 @@ CLIENT_TOOL_DESCRIPTIONS: dict[str, str] = {
     "get_successful_trials": (
         "Successful trials with hyperparameters and metrics for comparison. "
         "Returns up to `limit` (default 50); `total` reports the full count."
+    ),
+    "rank_trials": (
+        "Rank all successful Katib trials before returning the top_k (default 5, max 500). "
+        "Uses the experiment objective. Specify metric and direction for an additional metric."
+    ),
+    "compare_trials": (
+        "Compare 2-20 named Katib trials from one experiment. Show parameter differences, "
+        "metrics and the objective gap to the best selected successful trial."
     ),
     "list_suggestions": "List suggestion resources for algorithm debugging.",
     "get_hpo_experiment_trials": (
@@ -191,6 +202,22 @@ CLIENT_TOOL_ANNOTATIONS: dict[str, dict] = {
         "idempotentHint": True,
         "openWorldHint": True,
         "tags": ["discovery", "trials", "results"],
+    },
+    "rank_trials": {
+        "title": "Rank Katib Trials",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+        "tags": ["discovery", "trials", "ranking"],
+    },
+    "compare_trials": {
+        "title": "Compare Katib Trials",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+        "tags": ["discovery", "trials", "comparison"],
     },
     "list_suggestions": {
         "title": "List Suggestions",
@@ -329,7 +356,9 @@ OPTIMIZER DISCOVERY (before creating experiments):
 - list_hpo_experiments() → find existing experiments in namespace
 - get_hpo_experiment(name) → inspect spec, status, trials, best trial
 - get_hpo_experiment_status(name) → lightweight status poll
-- get_successful_trials(name) → compare successful trials' hyperparameters. Returns up to
+- rank_trials(name, top_k=5) → rank all successful trials by objective before limiting results
+- compare_trials(name, trial_names) → compare 2-20 trials and their gaps to the best in the group
+- get_successful_trials(name) → list successful trials oldest first. Returns up to
   limit (default 50, at most 500); if total is larger, the list is not complete""",
     },
     "optimizer_monitoring": {

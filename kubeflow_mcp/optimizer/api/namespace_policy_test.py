@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from kubeflow_mcp.core.security import check_namespace_allowed
-from kubeflow_mcp.optimizer.api import discovery, lifecycle, monitoring, optimization
+from kubeflow_mcp.optimizer.api import comparison, discovery, lifecycle, monitoring, optimization
 from kubeflow_mcp.optimizer.api._common import check_optimizer_namespace
 
 _POLICY = "kubeflow_mcp.core.policy.get_allowed_namespaces"
@@ -151,6 +151,8 @@ _TOOL_KWARGS: dict[str, dict] = {
     "get_hpo_experiment_status": {"name": "exp"},
     "get_trial": {"name": "exp", "trial": "t1"},
     "get_successful_trials": {"name": "exp"},
+    "rank_trials": {"name": "exp"},
+    "compare_trials": {"name": "exp", "trial_names": ["t1", "t2"]},
     "list_suggestions": {},
     "get_hpo_experiment_trials": {"name": "exp"},
     "get_best_trial": {"name": "exp"},
@@ -218,7 +220,7 @@ def test_every_tool_is_covered_by_the_sweep():
     ("tool", "kwargs"),
     [
         pytest.param(tool, _TOOL_KWARGS[tool.__name__], id=tool.__name__)
-        for module in (discovery, monitoring, lifecycle, optimization)
+        for module in (comparison, discovery, monitoring, lifecycle, optimization)
         for tool in vars(module).values()
         if callable(tool) and getattr(tool, "__name__", None) in _TOOL_KWARGS
     ],
@@ -248,7 +250,7 @@ def test_every_tool_enforces_the_allowlist(katib, tool, kwargs):
     ("tool", "kwargs"),
     [
         pytest.param(tool, _TOOL_KWARGS[tool.__name__], id=tool.__name__)
-        for module in (discovery, monitoring, lifecycle, optimization)
+        for module in (comparison, discovery, monitoring, lifecycle, optimization)
         for tool in vars(module).values()
         if callable(tool) and getattr(tool, "__name__", None) in _TOOL_KWARGS
     ],

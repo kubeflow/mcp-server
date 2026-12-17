@@ -14,6 +14,7 @@
 
 """Optimizer API tools."""
 
+from kubeflow_mcp.optimizer.api.comparison import compare_trials, rank_trials
 from kubeflow_mcp.optimizer.api.discovery import (
     get_hpo_experiment,
     get_hpo_experiment_status,
@@ -49,6 +50,8 @@ __all__ = [
     "get_hpo_experiment_status",
     "get_trial",
     "get_successful_trials",
+    "rank_trials",
+    "compare_trials",
     "list_suggestions",
     "get_hpo_experiment_trials",
     "get_best_trial",
