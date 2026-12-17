@@ -49,6 +49,7 @@ from kubeflow_mcp.core.security import (
     validate_k8s_name,
     validate_runtime_name,
 )
+from kubeflow_mcp.trainer.api.job_reads import RuntimeReference, for_job_reads
 from kubeflow_mcp.trainer.api.pod_diagnostics import get_training_pod_diagnostics
 
 logger = logging.getLogger(__name__)
@@ -213,9 +214,9 @@ def list_training_jobs(
                         details=exception_details(e),
                     ).model_dump()
                 raise
-            jobs = client.list_jobs(runtime=rt_obj)
+            jobs = for_job_reads(client).list_jobs(runtime=rt_obj)
         else:
-            jobs = client.list_jobs()
+            jobs = for_job_reads(client).list_jobs()
 
         job_list = []
         for job in jobs:
@@ -290,7 +291,7 @@ def get_training_job(name: str, namespace: str | None = None) -> dict[str, Any]:
 
     try:
         client = get_trainer_client_for_namespace(namespace)
-        job = client.get_job(name=name)
+        job = for_job_reads(client, job_name=name).get_job(name=name)
 
         jr = job.runtime if hasattr(job, "runtime") else None
         status = get_training_job_status(job, namespace)
@@ -321,6 +322,11 @@ def get_training_job(name: str, namespace: str | None = None) -> dict[str, Any]:
         ):
             next_steps.append(
                 f"get_training_events(name='{name}') — pods pending, check scheduling"
+            )
+
+        if isinstance(jr, RuntimeReference):
+            next_steps.append(
+                f"Runtime '{jr.name}' no longer exists. Use list_runtimes before resubmitting."
             )
 
         data: dict[str, Any] = {

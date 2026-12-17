@@ -15,6 +15,19 @@ Empty logs do not establish a failure cause. If pods were deleted, use retained 
 events may also have expired. `get_training_logs` reports when no matching pods remain or
 log availability cannot be verified. An existing pod can legitimately have empty output.
 
+If a runtime has been deleted, omit the `runtime` filter from `list_training_jobs`.
+Use `get_training_job` to inspect the retained job and its original runtime name.
+The node count is available only if the job specifies it. For MPI jobs, a retained
+launcher pod identifies `node-0`. If the active log is empty, the previous-container
+lookup uses the same pod selected for that step, even when MPI shifts the worker
+indices. If that pod has been deleted, check retained cluster logs.
+
+If both the runtime and launcher are absent, the
+server cannot tell whether workers have shifted down one index. It rejects positive
+`since_line` offsets for numbered nodes with `VALIDATION_ERROR`, even for jobs that
+may never have had a launcher. Check the current pod names with `get_training_job`,
+discard the old offset and use `since_line=0` for a fresh page or omit it for tail logs.
+
 For SDK 0.5, discovery and wait tools reconcile `Created` with active workers after resume.
 This requires reading the TrainJob to rule out suspension and terminal conditions; if that
 read fails, the SDK status is preserved. A wait response with `reached=false` is not completion.
