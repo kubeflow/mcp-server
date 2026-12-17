@@ -212,10 +212,7 @@ def test_mpi_launcher_and_worker_keep_distinct_indices(
         assert read.call_args.kwargs["name"] == pod
 
 
-@pytest.mark.parametrize("step", ["node-0", "node-1"])
-def test_cursor_cannot_move_to_another_pod_after_launcher_cleanup(
-    backend: KubernetesBackend, step: str
-) -> None:
+def _add_mpi_workers(backend: KubernetesBackend) -> None:
     _add_launcher(backend)
     pods = backend.core_api.list_namespaced_pod.return_value
     items = pods.get.return_value.to_dict.return_value["items"]
@@ -223,6 +220,93 @@ def test_cursor_cannot_move_to_another_pod_after_launcher_cleanup(
     worker["metadata"]["name"] = "history-node-1-xyz"
     worker["metadata"]["labels"][constants.JOB_INDEX_LABEL] = "1"
     items.append(worker)
+
+
+@pytest.mark.parametrize(
+    ("step", "expected_pod"),
+    [
+        ("node-0", "history-launcher-0-xyz"),
+        ("node-1", "history-node-0-xyz"),
+        ("node-2", "history-node-1-xyz"),
+    ],
+)
+@pytest.mark.parametrize("cursor", [None, 0])
+def test_mpi_previous_logs_use_the_active_pod(
+    backend: KubernetesBackend, step: str, expected_pod: str, cursor: int | None
+) -> None:
+    _add_mpi_workers(backend)
+    pods = backend.core_api.list_namespaced_pod.return_value
+    items = pods.get.return_value.to_dict.return_value["items"]
+
+    def list_pods(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("async_req") or kwargs.get("limit"):
+            return pods
+        return SimpleNamespace(
+            items=[SimpleNamespace(metadata=SimpleNamespace(**pod["metadata"])) for pod in items]
+        )
+
+    def logs(*, name: str, previous: bool = False, **kwargs: Any) -> Any:
+        text = f"crash on {name}" if previous else ""
+        if kwargs.get("_preload_content") is False:
+            return MagicMock(read=MagicMock(side_effect=[text.encode(), b""]))
+        return text
+
+    backend.core_api.list_namespaced_pod.side_effect = list_pods
+    read = backend.core_api.read_namespaced_pod_log
+    read.side_effect = logs
+    result = monitoring.get_training_logs(
+        "history", step=step, namespace="team-a", since_line=cursor
+    )
+    assert [(c.kwargs["name"], c.kwargs.get("previous", False)) for c in read.call_args_list] == [
+        (expected_pod, False),
+        (expected_pod, True),
+    ]
+    if cursor is None:
+        assert result["data"]["logs"] == f"crash on {expected_pod}"
+    else:
+        assert result["error_code"] == "VALIDATION_ERROR"
+    assert backend.custom_api.get_cluster_custom_object.call_count == 1
+
+
+def test_missing_mpi_worker_does_not_redirect_logs(backend: KubernetesBackend) -> None:
+    _add_mpi_workers(backend)
+    pods = backend.core_api.list_namespaced_pod.return_value
+    del pods.get.return_value.to_dict.return_value["items"][0]
+
+    result = monitoring.get_training_logs("history", step="node-1", namespace="team-a")
+    assert "node-2" in result["data"]["next_steps"][0]
+    backend.core_api.read_namespaced_pod_log.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [403, 404, 500])
+def test_unavailable_mpi_pod_does_not_redirect_previous_logs(
+    backend: KubernetesBackend, status: int
+) -> None:
+    _add_mpi_workers(backend)
+    read = backend.core_api.read_namespaced_pod_log
+    read.side_effect = ["", ApiException(status=status), "another worker's logs"]
+    result = monitoring.get_training_logs("history", step="node-1", namespace="team-a")
+    data = result["data"]
+    assert data["logs"] == ""
+    assert "history-node-0-xyz" in data["next_steps"][0]
+    assert [c.kwargs["name"] for c in read.call_args_list] == ["history-node-0-xyz"] * 2
+
+    # The next request must hydrate the steps again on the cached namespace client.
+    pods = backend.core_api.list_namespaced_pod.return_value
+    pods.get.return_value.to_dict.return_value["items"][0]["metadata"]["name"] = "replacement"
+    read.side_effect = ["new output"]
+    fresh = monitoring.get_training_logs("history", step="node-1", namespace="team-a")
+    assert fresh["data"]["logs"] == "new output"
+    assert read.call_args.kwargs["name"] == "replacement"
+
+
+@pytest.mark.parametrize("step", ["node-0", "node-1"])
+def test_cursor_cannot_move_to_another_pod_after_launcher_cleanup(
+    backend: KubernetesBackend, step: str
+) -> None:
+    _add_mpi_workers(backend)
+    pods = backend.core_api.list_namespaced_pod.return_value
+    items = pods.get.return_value.to_dict.return_value["items"]
     read = backend.core_api.read_namespaced_pod_log
 
     def page(offset: int) -> dict[str, Any]:

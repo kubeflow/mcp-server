@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from kubeflow.trainer import TrainerClient
 from kubeflow.trainer.backends.kubernetes.backend import KubernetesBackend
 from kubeflow.trainer.constants import constants
-from kubeflow.trainer.types.types import Runtime
+from kubeflow.trainer.types.types import Runtime, TrainJob
 
 from kubeflow_mcp.common.types import is_k8s_not_found
 from kubeflow_mcp.common.utils import K8S_TIMEOUT
@@ -87,3 +87,22 @@ def for_job_reads(client: TrainerClient, *, job_name: str | None = None) -> Trai
     reader.backend = copy(backend)
     reader.backend.get_runtime = resolve_runtime
     return reader
+
+
+def for_log_reads(client: TrainerClient, name: str) -> tuple[TrainerClient, TrainJob | None]:
+    """Share one Kubernetes step mapping between active and previous log reads."""
+    reader = for_job_reads(client, job_name=name)
+    if reader is client:
+        return reader, None
+
+    # The SDK's tail iterator calls backend.get_job internally and yields only
+    # lines. Pin that lookup on the per-call copy so cleanup cannot change the
+    # selected pod between the active read and the previous-container fallback.
+    get_job = reader.backend.get_job
+    job = get_job(name=name)
+
+    def pinned_job(name: str) -> TrainJob:
+        return job if name == job.name else get_job(name=name)
+
+    reader.backend.get_job = pinned_job
+    return reader, job

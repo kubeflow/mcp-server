@@ -29,6 +29,7 @@ from kubeflow_mcp.common.types import (
     ToolError,
     ToolResponse,
     exception_details,
+    has_k8s_status,
     is_k8s_forbidden,
     is_k8s_not_found,
 )
@@ -45,7 +46,7 @@ from kubeflow_mcp.core.security import (
     truncate_log_output,
     validate_k8s_name,
 )
-from kubeflow_mcp.trainer.api.job_reads import RuntimeReference, for_job_reads
+from kubeflow_mcp.trainer.api.job_reads import RuntimeReference, for_job_reads, for_log_reads
 from kubeflow_mcp.trainer.api.pod_diagnostics import get_training_pod_diagnostics
 
 logger = logging.getLogger(__name__)
@@ -141,14 +142,15 @@ def _collect_log_lines(
     name: str,
     step: str,
     namespace: str | None,
-    cursor_job: Any | None,
+    job: Any | None,
+    cursor_mode: bool,
 ) -> tuple[list[str], bool, bool, str | None]:
     """Fetch log lines and attempt the previous-container fallback if empty.
 
     Returns (log_lines, fallback_was_used, truncated_by_guardrail, availability_hint).
     """
-    if cursor_job is not None:
-        log_lines, truncated = _collect_cursor_log_lines(cursor_job, step, namespace)
+    if cursor_mode:
+        log_lines, truncated = _collect_cursor_log_lines(job, step, namespace)
         if log_lines or truncated:
             return log_lines, False, truncated, None
     else:
@@ -164,15 +166,22 @@ def _collect_log_lines(
     try:
         eff_ns = get_trainer_effective_namespace(namespace)
         v1 = get_core_v1_api()
-        pods = v1.list_namespaced_pod(
-            namespace=eff_ns,
-            label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name=name),
-        )
-        # Same container the SDK reads for the step: "node-1" -> "node".
-        container = re.sub(r"-\d+$", "", step)
-        matching_pods = [pod for pod in pods.items if _is_pod_for_step(pod, step)]
-        if not matching_pods and pods.items:
+        # Raw JobSet indices do not account for an MPI launcher at node-0.
+        # A missing retained step must never redirect the read to a worker.
+        retained = isinstance(getattr(job, "runtime", None), RuntimeReference)
+        if retained:
+            matching = next((s for s in job.steps if s.name == step), None)
+            pod_names = [matching.pod_name] if matching and matching.pod_name else []
+            steps = {s.name for s in job.steps}
+        else:
+            pods = v1.list_namespaced_pod(
+                namespace=eff_ns,
+                label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name=name),
+            )
+            pod_names = [pod.metadata.name for pod in pods.items if _is_pod_for_step(pod, step)]
             steps = {get_training_pod_step(pod) for pod in pods.items}
+        container = re.sub(r"-\d+$", "", step)
+        if not pod_names and steps:
             available_steps = sorted(s for s in steps if s)
             availability_hint = f"Step '{step}' has no matching pods in this job. "
             availability_hint += (
@@ -180,18 +189,18 @@ def _collect_log_lines(
                 if available_steps
                 else "Use get_training_job to inspect the current steps."
             )
-        elif not matching_pods:
+        elif not pod_names:
             availability_hint = (
                 "No pods remain for the requested step; they may not have been created yet "
                 "or may have been deleted. Empty logs do not prove the job produced no output. "
                 "Check get_training_job and get_training_events; use retained cluster logs "
                 "for deleted pods."
             )
-        for pod in matching_pods:
+        for pod_name in pod_names:
             try:
-                if cursor_job is not None:
+                if cursor_mode:
                     response = v1.read_namespaced_pod_log(
-                        name=pod.metadata.name,
+                        name=pod_name,
                         namespace=eff_ns,
                         container=container,
                         previous=True,
@@ -204,7 +213,7 @@ def _collect_log_lines(
                         return log_lines, True, truncated, None
                     continue
                 raw = v1.read_namespaced_pod_log(
-                    name=pod.metadata.name,
+                    name=pod_name,
                     namespace=eff_ns,
                     container=container,
                     previous=True,
@@ -213,10 +222,16 @@ def _collect_log_lines(
                 if raw:
                     log_lines.extend(raw.splitlines())
             except Exception as e:
+                # A 400 is expected when the pod has no previous container.
+                if retained and not has_k8s_status(e, 400):
+                    availability_hint = (
+                        f"Previous logs for pod '{pod_name}' are unavailable. "
+                        "Check get_training_job, log permissions and retained cluster logs."
+                    )
                 logger.debug(
                     "Failed to read previous pod logs for pod %s/%s: %s",
                     eff_ns,
-                    pod.metadata.name,
+                    pod_name,
                     e,
                 )
     except Exception as e:
@@ -395,9 +410,10 @@ def get_training_logs(
                 }
             ).model_dump()
 
-        client = for_job_reads(get_trainer_client_for_namespace(namespace), job_name=name)
-        cursor_job = client.get_job(name=name) if since_line is not None else None
-        runtime = getattr(cursor_job, "runtime", None)
+        client, job = for_log_reads(get_trainer_client_for_namespace(namespace), name)
+        if since_line is not None and job is None:
+            job = client.get_job(name=name)
+        runtime = getattr(job, "runtime", None)
         # Once the launcher disappears every worker can shift down one index.
         # A bare line offset cannot identify the pod that issued it.
         if (
@@ -420,7 +436,7 @@ def get_training_logs(
             ).model_dump()
 
         log_lines, _fallback_was_used, truncated, availability_hint = _collect_log_lines(
-            client, name, step, namespace, cursor_job
+            client, name, step, namespace, job, cursor_mode=since_line is not None
         )
 
         if since_line is not None and _fallback_was_used and (log_lines or truncated):
