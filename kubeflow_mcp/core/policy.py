@@ -99,13 +99,15 @@ PERSONAS: dict[str, dict[str, Any]] = {
             "get_pipeline_logs",
             "list_experiments",
             "get_experiment",
-            # Optimizer (12 read-only tools: planning, discovery and monitoring)
+            # Optimizer (14 read-only tools: planning, discovery and monitoring)
             "katib_pre_flight",
             "list_hpo_experiments",
             "get_hpo_experiment",
             "get_hpo_experiment_status",
             "get_trial",
             "get_successful_trials",
+            "rank_trials",
+            "compare_trials",
             "list_suggestions",
             "get_hpo_experiment_trials",
             "get_best_trial",
