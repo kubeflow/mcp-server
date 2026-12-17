@@ -45,6 +45,7 @@ from kubeflow_mcp.core.security import (
     truncate_log_output,
     validate_k8s_name,
 )
+from kubeflow_mcp.trainer.api.job_reads import for_job_reads
 from kubeflow_mcp.trainer.api.pod_diagnostics import get_training_pod_diagnostics
 
 logger = logging.getLogger(__name__)
@@ -396,7 +397,7 @@ def get_training_logs(
                 }
             ).model_dump()
 
-        client = get_trainer_client_for_namespace(namespace)
+        client = for_job_reads(get_trainer_client_for_namespace(namespace), job_name=name)
         log_lines, _fallback_was_used, truncated, availability_hint = _collect_log_lines(
             client, name, step, namespace, cursor_mode=since_line is not None
         )
@@ -500,7 +501,7 @@ def get_training_events(
                 error_code=ErrorCode.VALIDATION_ERROR,
             ).model_dump()
         limit = min(limit, MAX_EVENT_LIMIT)
-        client = get_trainer_client_for_namespace(namespace)
+        client = for_job_reads(get_trainer_client_for_namespace(namespace), job_name=name)
         events = client.get_job_events(name=name)
 
         event_list = []
@@ -675,7 +676,7 @@ def wait_for_training(
                 error=f"polling_interval must be strictly less than timeout_seconds, got polling_interval={polling_interval}, timeout_seconds={timeout_seconds}",
                 error_code=ErrorCode.VALIDATION_ERROR,
             ).model_dump()
-        client = get_trainer_client_for_namespace(namespace)
+        client = for_job_reads(get_trainer_client_for_namespace(namespace), job_name=name)
 
         job = client.wait_for_job_status(
             name=name,
