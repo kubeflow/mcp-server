@@ -174,10 +174,7 @@ def test_missing_job_still_returns_not_found(backend: KubernetesBackend) -> None
     backend.custom_api.get_cluster_custom_object.assert_not_called()
 
 
-@pytest.mark.parametrize("cursor", [None, 0])
-def test_mpi_launcher_and_worker_keep_distinct_indices(
-    backend: KubernetesBackend, cursor: int | None
-) -> None:
+def _add_launcher(backend: KubernetesBackend) -> None:
     pods = backend.core_api.list_namespaced_pod.return_value
     items = pods.get.return_value.to_dict.return_value["items"]
     launcher = deepcopy(items[0])
@@ -185,6 +182,13 @@ def test_mpi_launcher_and_worker_keep_distinct_indices(
     launcher["metadata"]["labels"][constants.JOBSET_RJOB_NAME_LABEL] = constants.LAUNCHER
     items.append(launcher)
     pods.items = [launcher]
+
+
+@pytest.mark.parametrize("cursor", [None, 0])
+def test_mpi_launcher_and_worker_keep_distinct_indices(
+    backend: KubernetesBackend, cursor: int | None
+) -> None:
+    _add_launcher(backend)
     steps = discovery.get_training_job("history", namespace="team-a")["data"]["steps"]
     assert [step["name"] for step in steps] == ["node-0", "node-1"]
     assert backend.core_api.list_namespaced_pod.call_args_list[0] == call(
@@ -206,3 +210,57 @@ def test_mpi_launcher_and_worker_keep_distinct_indices(
         )
         assert result["data"]["logs"] == "done"
         assert read.call_args.kwargs["name"] == pod
+
+
+@pytest.mark.parametrize("step", ["node-0", "node-1"])
+def test_cursor_cannot_move_to_another_pod_after_launcher_cleanup(
+    backend: KubernetesBackend, step: str
+) -> None:
+    _add_launcher(backend)
+    pods = backend.core_api.list_namespaced_pod.return_value
+    items = pods.get.return_value.to_dict.return_value["items"]
+    worker = deepcopy(items[0])
+    worker["metadata"]["name"] = "history-node-1-xyz"
+    worker["metadata"]["labels"][constants.JOB_INDEX_LABEL] = "1"
+    items.append(worker)
+    read = backend.core_api.read_namespaced_pod_log
+
+    def page(offset: int) -> dict[str, Any]:
+        read.return_value.read.side_effect = [b"first\nsecond\nthird\n", b""]
+        return monitoring.get_training_logs(
+            "history", namespace="team-a", step=step, since_line=offset, max_lines=1
+        )
+
+    first = page(0)["data"]
+    source = read.call_args.kwargs["name"]
+    second = page(first["next_offset"])["data"]
+    assert second["logs"] == "second"
+    assert read.call_args.kwargs["name"] == source
+
+    # Both workers still have enough lines to silently accept the old offset.
+    items.remove(pods.items[0])
+    pods.items = []
+    read.reset_mock()
+    result = page(second["next_offset"])
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert "launcher" in result["error"]
+    assert "get_training_job" in result["hint"]
+    read.assert_not_called()
+
+    assert page(0)["data"]["logs"] == "first"
+    assert read.call_args.kwargs["name"] != source
+
+
+def test_initializer_cursor_does_not_depend_on_node_numbering(backend: KubernetesBackend) -> None:
+    pods = backend.core_api.list_namespaced_pod.return_value
+    pod = pods.get.return_value.to_dict.return_value["items"][0]
+    step = constants.MODEL_INITIALIZER
+    pod["metadata"]["name"] = "history-model-initializer-xyz"
+    pod["metadata"]["labels"][constants.JOBSET_RJOB_NAME_LABEL] = step
+    pod["spec"]["containers"][0]["name"] = step
+    read = backend.core_api.read_namespaced_pod_log
+    read.return_value.read.side_effect = [b"first\nsecond\n", b""]
+
+    result = monitoring.get_training_logs("history", step=step, namespace="team-a", since_line=1)
+    assert result["data"]["logs"] == "second"
+    assert read.call_args.kwargs["name"] == pod["metadata"]["name"]

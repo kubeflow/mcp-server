@@ -162,15 +162,14 @@ def test_cursor_uses_non_preloaded_pod_response_not_sdk_logs(step, container):
 
 @pytest.mark.parametrize("status", ["Pending", "Running"])
 def test_pending_or_missing_step_does_not_read_logs(status):
-    client = MagicMock()
-    client.get_job.return_value = SimpleNamespace(
+    job = SimpleNamespace(
         steps=[
             SimpleNamespace(name="node-0", pod_name="pod", status=status),
         ]
     )
     with patch.object(monitoring, "get_core_v1_api") as core:
         step = "node-0" if status == "Pending" else "node-1"
-        assert monitoring._collect_cursor_log_lines(client, "job", step, "ns") == ([], False)
+        assert monitoring._collect_cursor_log_lines(job, step, "ns") == ([], False)
     core.assert_not_called()
 
 

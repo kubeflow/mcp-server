@@ -45,7 +45,7 @@ from kubeflow_mcp.core.security import (
     truncate_log_output,
     validate_k8s_name,
 )
-from kubeflow_mcp.trainer.api.job_reads import for_job_reads
+from kubeflow_mcp.trainer.api.job_reads import RuntimeReference, for_job_reads
 from kubeflow_mcp.trainer.api.pod_diagnostics import get_training_pod_diagnostics
 
 logger = logging.getLogger(__name__)
@@ -120,11 +120,9 @@ def _read_bounded_log_lines(response: Any) -> tuple[list[str], bool]:
             response.release_conn()
 
 
-def _collect_cursor_log_lines(
-    client: Any, name: str, step: str, namespace: str | None
-) -> tuple[list[str], bool]:
+def _collect_cursor_log_lines(job: Any, step: str, namespace: str | None) -> tuple[list[str], bool]:
     """Resolve the same step as the SDK, but stream its pod logs directly."""
-    for job_step in client.get_job(name=name).steps:
+    for job_step in job.steps:
         if job_step.name == step and job_step.status != trainer_constants.POD_PENDING:
             response = get_core_v1_api().read_namespaced_pod_log(
                 name=job_step.pod_name,
@@ -143,14 +141,14 @@ def _collect_log_lines(
     name: str,
     step: str,
     namespace: str | None,
-    cursor_mode: bool,
+    cursor_job: Any | None,
 ) -> tuple[list[str], bool, bool, str | None]:
     """Fetch log lines and attempt the previous-container fallback if empty.
 
     Returns (log_lines, fallback_was_used, truncated_by_guardrail, availability_hint).
     """
-    if cursor_mode:
-        log_lines, truncated = _collect_cursor_log_lines(client, name, step, namespace)
+    if cursor_job is not None:
+        log_lines, truncated = _collect_cursor_log_lines(cursor_job, step, namespace)
         if log_lines or truncated:
             return log_lines, False, truncated, None
     else:
@@ -191,7 +189,7 @@ def _collect_log_lines(
             )
         for pod in matching_pods:
             try:
-                if cursor_mode:
+                if cursor_job is not None:
                     response = v1.read_namespaced_pod_log(
                         name=pod.metadata.name,
                         namespace=eff_ns,
@@ -364,7 +362,7 @@ def get_training_logs(
 
     Raises:
         ToolError: If job not found (``RESOURCE_NOT_FOUND``) or cursor used with crash
-            logs (``VALIDATION_ERROR``).
+            logs or unverified node numbering (``VALIDATION_ERROR``).
     """
     name_err = validate_k8s_name(name)
     if name_err is not None:
@@ -398,8 +396,31 @@ def get_training_logs(
             ).model_dump()
 
         client = for_job_reads(get_trainer_client_for_namespace(namespace), job_name=name)
+        cursor_job = client.get_job(name=name) if since_line is not None else None
+        runtime = getattr(cursor_job, "runtime", None)
+        # Once the launcher disappears every worker can shift down one index.
+        # A bare line offset cannot identify the pod that issued it.
+        if (
+            since_line is not None
+            and since_line > 0
+            and isinstance(runtime, RuntimeReference)
+            and not runtime.has_launcher
+            and re.fullmatch(r"node-\d+", step)
+        ):
+            return ToolError(
+                error=(
+                    f"Cannot resume '{step}': the runtime and launcher are missing, "
+                    "so this step may refer to a different pod."
+                ),
+                error_code=ErrorCode.VALIDATION_ERROR,
+                hint=(
+                    "Check the current pods with get_training_job. Discard the old offset "
+                    "and use since_line=0 for a fresh page or omit since_line for tail logs."
+                ),
+            ).model_dump()
+
         log_lines, _fallback_was_used, truncated, availability_hint = _collect_log_lines(
-            client, name, step, namespace, cursor_mode=since_line is not None
+            client, name, step, namespace, cursor_job
         )
 
         if since_line is not None and _fallback_was_used and (log_lines or truncated):

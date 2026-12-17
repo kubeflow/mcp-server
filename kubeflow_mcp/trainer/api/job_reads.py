@@ -41,6 +41,11 @@ class RuntimeReference:
     name: str
     trainer: _UnknownTrainer = _UnknownTrainer()
 
+    @property
+    def has_launcher(self) -> bool:
+        """Whether retained pods confirm the SDK's MPI node numbering."""
+        return self.trainer.command[0] == "mpirun"
+
 
 def for_job_reads(client: TrainerClient, *, job_name: str | None = None) -> TrainerClient:
     """Tolerate a missing runtime only during SDK job hydration.
