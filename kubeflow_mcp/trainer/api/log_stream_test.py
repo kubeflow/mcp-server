@@ -84,6 +84,28 @@ def test_utf8_and_unicode_line_endings(chunk_size, monkeypatch):
     assert monitoring._read_bounded_log_lines(response) == (text.splitlines(), False)
 
 
+def test_long_line_across_many_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(monitoring, "LOG_READ_CHUNK_BYTES", 64)
+    line = "x" * (64 * 1024 - 1)
+    response, _, _ = response_for((line + "\r\n" + line).encode())
+    assert monitoring._read_bounded_log_lines(response) == ([line, line], False)
+
+
+@pytest.mark.parametrize("chunk_size", [8, 9])
+@pytest.mark.parametrize(
+    "suffix, expected",
+    [(b"x", ["1234567"]), (b"\n", []), (b"", ["1234567"])],
+)
+def test_cr_at_byte_cap(
+    chunk_size: int, suffix: bytes, expected: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitoring, "MAX_LOG_BUFFER_BYTES", 8)
+    monkeypatch.setattr(monitoring, "LOG_READ_CHUNK_BYTES", chunk_size)
+    response, body, _ = response_for(b"1234567\r" + suffix)
+    assert monitoring._read_bounded_log_lines(response) == (expected, bool(suffix))
+    assert body.bytes_read <= 9
+
+
 @pytest.mark.parametrize(
     "data, expected, truncated",
     [
@@ -199,9 +221,12 @@ def test_cursor_transport_errors_use_existing_tool_errors(error, code):
     assert result["error_code"] == code
 
 
-def test_line_cap_counts_incomplete_utf8_as_more_data(monkeypatch):
+@pytest.mark.parametrize("suffix", [b"\xe2", b"\r"], ids=["incomplete_utf8", "pending_cr"])
+def test_line_cap_counts_buffered_bytes_as_more_data(
+    suffix: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(monitoring, "MAX_LOG_BUFFER_LINES", 1)
-    response, _, _ = response_for(b"first\n\xe2")
+    response, _, _ = response_for(b"first\n" + suffix)
     assert monitoring._read_bounded_log_lines(response) == (["first"], True)
 
 
