@@ -82,36 +82,44 @@ def _read_bounded_log_lines(response: Any) -> tuple[list[str], bool]:
     """
     lines: list[str] = []
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    pending = ""
+    fragments: list[str] = []
+    pending_cr = b""
     consumed = 0
     try:
         while True:
             remaining = MAX_LOG_BUFFER_BYTES - consumed
             chunk = response.read(amt=min(LOG_READ_CHUNK_BYTES, remaining + 1))
             eof = not chunk
-            byte_limit_reached = len(chunk) > remaining
+            probe = chunk[remaining:]
             consumed += min(len(chunk), remaining)
-            parts = (pending + decoder.decode(chunk[:remaining], final=eof)).splitlines(
-                keepends=True
-            )
-            pending = ""
-            for index, part in enumerate(parts):
-                # A CR at a chunk boundary may be the first half of CRLF.
-                incomplete = not part.endswith(_LINE_ENDINGS) or (
-                    part.endswith("\r") and index == len(parts) - 1
-                )
-                if incomplete and not eof:
-                    pending = part
-                    break
+
+            # Only CR can join the next chunk's first byte to form a line ending.
+            # At the byte cap the probe distinguishes a complete CR from a split CRLF.
+            data = pending_cr + chunk[:remaining]
+            pending_cr = b""
+            if data.endswith(b"\r") and not eof and probe in (b"", b"\n"):
+                data = data[:-1]
+                pending_cr = b"\r"
+
+            # Split only new data so a long unfinished line is scanned just once.
+            text = decoder.decode(data, final=eof)
+            for part in text.splitlines(keepends=True):
                 if len(lines) == MAX_LOG_BUFFER_LINES:
                     return lines, True
-                lines.append(part.splitlines()[0])
-            if byte_limit_reached:
+                if not part.endswith(_LINE_ENDINGS):
+                    fragments.append(part)
+                    continue
+                fragments.append(part.splitlines()[0])
+                lines.append("".join(fragments))
+                fragments.clear()
+            if probe:
                 return lines, True
             if eof:
+                if fragments:
+                    lines.append("".join(fragments))
                 return lines, False
             if len(lines) == MAX_LOG_BUFFER_LINES:
-                return lines, bool(pending or decoder.getstate()[0] or response.read(amt=1))
+                return lines, bool(pending_cr or decoder.getstate()[0] or response.read(amt=1))
     finally:
         try:
             response.close()
