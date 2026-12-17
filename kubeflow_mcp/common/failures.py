@@ -23,7 +23,7 @@ import re
 
 FAILURE_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
     (
-        re.compile(r"CUDA out of memory", re.IGNORECASE),
+        re.compile(r"CUDA (?:driver )?(?:error: )?out of memory", re.IGNORECASE),
         "OOM",
         "Reduce batch_size, enable quantization (int8/int4), or request a larger GPU.",
     ),

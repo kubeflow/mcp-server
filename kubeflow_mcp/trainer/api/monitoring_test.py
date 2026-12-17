@@ -150,6 +150,20 @@ def test_extract_failure_hint_generic_permission_error():
             },
         ),
         TestCase(
+            name="CUDA error out of memory detected as OOM",
+            config={
+                "log_line": "RuntimeError: CUDA error: out of memory",
+                "expected_category": "OOM",
+            },
+        ),
+        TestCase(
+            name="CUDA driver error out of memory detected as OOM",
+            config={
+                "log_line": "RuntimeError: CUDA driver error: out of memory",
+                "expected_category": "OOM",
+            },
+        ),
+        TestCase(
             name="CUDA runtime error detected",
             config={
                 "log_line": "RuntimeError: CUDA error: device-side assert triggered",
