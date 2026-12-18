@@ -375,6 +375,7 @@ SDK_COMPATIBILITY: dict[str, object] = {
                 "_backend.run_api.run_service_terminate_run",
                 "_backend.run_api.run_service_retry_run",
                 "_backend.experiment_api.experiment_service_get_experiment",
+                "_backend.pipelines_api.pipeline_service_list_pipeline_versions",
             ],
             "uncovered_methods": [
                 "upload_pipeline(callable)",  # would compile in-process; see create_pipeline
