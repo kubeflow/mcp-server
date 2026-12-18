@@ -100,6 +100,8 @@ def init_dynamic_tools(
     TOOL_REGISTRY.clear()
     TOOL_HIERARCHY.clear()
 
+    # Seed phases in canonical order so active categories keep their workflow
+    # ordering, then prune empty ones from disabled clients or restricted personas.
     for phase in TOOL_PHASES:
         TOOL_HIERARCHY[phase] = []
 
@@ -118,6 +120,9 @@ def init_dynamic_tools(
             "args_model": _build_args_model(func),
         }
         TOOL_HIERARCHY.setdefault(category, []).append(name)
+
+    for phase in [p for p, tools in TOOL_HIERARCHY.items() if not tools]:
+        del TOOL_HIERARCHY[phase]
 
     logger.info(
         f"Dynamic tool registry initialized: {len(TOOL_REGISTRY)} tools, "
@@ -145,13 +150,14 @@ def list_tools(prefix: str = "") -> dict[str, Any]:
         Categories and matching tools.
     """
     if not prefix:
+        active = {cat: tools for cat, tools in TOOL_HIERARCHY.items() if tools}
         return {
-            "categories": list(TOOL_HIERARCHY.keys()),
-            "category_tools": {cat: len(tools) for cat, tools in TOOL_HIERARCHY.items()},
+            "categories": list(active.keys()),
+            "category_tools": {cat: len(tools) for cat, tools in active.items()},
             "hint": "Use list_tools('category_name') to see tools in a category",
         }
 
-    if prefix in TOOL_HIERARCHY:
+    if prefix in TOOL_HIERARCHY and TOOL_HIERARCHY[prefix]:
         tools = TOOL_HIERARCHY[prefix]
         return {
             "category": prefix,

@@ -536,3 +536,69 @@ def test_find_tools_listing_all_points_to_parameter_lookup():
 
     assert all("parameters" not in t for t in result["tools"])
     assert "parameters" in result["hint"]
+
+
+def test_list_tools_omits_empty_categories_and_preserves_phase_order() -> None:
+    from kubeflow_mcp.core.health import health_check
+    from kubeflow_mcp.pipelines.api.discovery import get_pipeline
+    from kubeflow_mcp.pipelines.api.monitoring import list_pipeline_runs
+
+    # Pass tools out of canonical order to ensure TOOL_PHASES ordering is preserved.
+    dynamic_tools.init_dynamic_tools([list_pipeline_runs, health_check, get_pipeline], {})
+
+    result = dynamic_tools.list_tools()
+
+    assert result["categories"] == ["health", "pipelines_discovery", "pipelines_monitoring"]
+    assert result["category_tools"] == {
+        "health": 1,
+        "pipelines_discovery": 1,
+        "pipelines_monitoring": 1,
+    }
+
+
+def test_list_tools_progressive_server_omits_disabled_and_restricted_categories() -> None:
+    from kubeflow_mcp.core.server import create_server
+
+    create_server(clients=["pipelines"], persona="readonly", mode="progressive")
+
+    result = dynamic_tools.list_tools()
+
+    assert result["categories"] == ["health", "pipelines_discovery", "pipelines_monitoring"]
+    assert all(count > 0 for count in result["category_tools"].values())
+    assert "training" not in result["category_tools"]
+    assert "pipelines_authoring" not in result["category_tools"]
+    assert "optimizer_planning" not in result["category_tools"]
+    assert "spark_discovery" not in result["category_tools"]
+
+
+def test_list_tools_disabled_category_prefix_uses_tool_matching() -> None:
+    from kubeflow_mcp.trainer.api.discovery import list_training_jobs
+
+    dynamic_tools.init_dynamic_tools([list_training_jobs], {})
+
+    result = dynamic_tools.list_tools("training")
+
+    assert "category" not in result
+    assert result["prefix"] == "training"
+    assert [t["name"] for t in result["matching_tools"]] == ["list_training_jobs"]
+
+
+def test_list_tools_defensively_skips_empty_hierarchy_entries() -> None:
+    dynamic_tools.TOOL_HIERARCHY["stale_empty"] = []
+
+    top_level = dynamic_tools.list_tools()
+    by_prefix = dynamic_tools.list_tools("stale_empty")
+
+    assert "stale_empty" not in top_level["categories"]
+    assert "stale_empty" not in top_level["category_tools"]
+    assert by_prefix["prefix"] == "stale_empty"
+    assert by_prefix["matching_tools"] == []
+
+
+def test_list_tools_when_no_tools_registered() -> None:
+    dynamic_tools.init_dynamic_tools([], {})
+
+    result = dynamic_tools.list_tools()
+
+    assert result["categories"] == []
+    assert result["category_tools"] == {}
