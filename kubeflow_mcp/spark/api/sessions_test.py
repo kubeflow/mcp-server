@@ -449,6 +449,22 @@ class TestResourceKeys:
             == "preview"
         )
 
+    @pytest.mark.parametrize("field", ["driver_resources", "executor_resources"])
+    @pytest.mark.parametrize("memory", ["256Mi", "449Mi", "100m", "0.4Gi", "460000Ki", "449"])
+    @pytest.mark.parametrize("confirmed", [False, True])
+    def test_memory_below_spark_minimum_rejected_before_namespace(self, field, memory, confirmed):
+        with patch.object(sessions, "check_namespace_allowed") as check:
+            out = sessions.create_spark_session(**{field: {"memory": memory}}, confirmed=confirmed)
+        assert out["error_code"] == "VALIDATION_ERROR"
+        assert f"{field}.memory" in out["error"]
+        assert "450Mi" in out["error"]
+        check.assert_not_called()
+
+    @pytest.mark.parametrize("memory", ["450Mi", "450", "0.5Gi", "460800Ki"])
+    def test_memory_at_spark_minimum_still_previews(self, memory):
+        out = sessions.create_spark_session(executor_resources={"memory": memory})
+        assert out["status"] == "preview"
+
     def test_empty_name_is_not_silently_replaced(self):
         with patch.object(sessions, "check_namespace_allowed") as check:
             out = sessions.create_spark_session(name="")
