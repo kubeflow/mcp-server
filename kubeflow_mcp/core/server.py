@@ -46,7 +46,7 @@ from kubeflow_mcp.core.health import (
     HEALTH_TOOLS,
 )
 from kubeflow_mcp.core.http_edge import register_probe_routes
-from kubeflow_mcp.core.logging import with_correlation_id
+from kubeflow_mcp.core.logging import _redact_dict, with_correlation_id
 from kubeflow_mcp.core.middleware import get_mcp_request_id, get_user_id
 from kubeflow_mcp.core.policy import (
     apply_policy_filters,
@@ -56,7 +56,6 @@ from kubeflow_mcp.core.policy import (
 )
 from kubeflow_mcp.core.resilience import RateLimiter, get_breaker
 from kubeflow_mcp.core.resources import register_resources
-from kubeflow_mcp.core.security import mask_sensitive_data
 from kubeflow_mcp.core.telemetry import get_tracer
 
 try:
@@ -192,7 +191,9 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
             # Custom Kubeflow enrichment
             span.set_attribute("kubeflow.persona", persona)
             span.set_attribute("correlation_id", cid)
-            masked = mask_sensitive_data(kwargs) if kwargs else {}
+            # Redact both sensitive keys and credentials embedded in string
+            # values so span attributes match the audit log's redaction rules.
+            masked = _redact_dict(kwargs) if kwargs else {}
             span.set_attribute(
                 "tool.args_preview",
                 json.dumps(masked, default=str)[:300],
