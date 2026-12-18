@@ -16,6 +16,7 @@
 
 import ast
 import json
+import keyword
 import logging
 import os
 import posixpath
@@ -23,6 +24,7 @@ import re
 import tempfile
 import textwrap
 import threading
+import unicodedata
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -210,6 +212,52 @@ def _get_script_dir() -> str:
     return _TRAINING_SCRIPT_DIR
 
 
+def _is_parameter_name(key: Any) -> bool:
+    """True when *key* can name a keyword parameter of the generated ``train``.
+
+    Python NFKC-normalizes identifiers in source, so the check runs on the
+    normalized form: a fullwidth spelling such as ``__ｄｅｂｕｇ__`` normalizes to
+    ``__debug__``. ``__debug__`` is an identifier and not a keyword, but Python
+    forbids assigning to it, so ``def train(__debug__=None)`` fails to compile;
+    reject it (and its normalized spellings) here too.
+    """
+    if not isinstance(key, str):
+        return False
+    normalized = unicodedata.normalize("NFKC", key)
+    return (
+        normalized.isidentifier()
+        and not keyword.iskeyword(normalized)
+        and normalized != "__debug__"
+    )
+
+
+def _validate_func_args(func_args: Any) -> ToolError | None:
+    """Reject ``func_args`` whose keys are not plain Python parameter names.
+
+    The keys become parameters of the generated ``def train(...)`` wrapper, whose
+    source the server then ``compile()``\\ s and ``exec()``\\ s in its own process
+    (see :func:`_make_train_func`). A key that is not a bare identifier would be
+    spliced into that source and change what the server runs — and the script
+    safety check (:func:`is_safe_python_code`) only inspects ``script``, never the
+    keys. Accept only identifiers so a key can never alter the wrapper's shape.
+    """
+    if func_args is None:
+        return None
+    if not isinstance(func_args, dict):
+        return ToolError(
+            error="func_args must be an object mapping parameter names to values",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    invalid = [key for key in func_args if not _is_parameter_name(key)]
+    if invalid:
+        return ToolError(
+            error="func_args keys must be Python parameter names (identifiers); "
+            "rejected: " + ", ".join(repr(key) for key in invalid),
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    return None
+
+
 def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Callable:
     """Convert a script string into a function whose source is inspectable.
 
@@ -228,6 +276,14 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
         lines = ["pass"]
 
     if func_args:
+        # Defense in depth: callers validate func_args up front, but the wrapper
+        # builder must never splice a non-identifier key into source it exec()s.
+        bad_keys = [key for key in func_args if not _is_parameter_name(key)]
+        if bad_keys:
+            raise ValueError(
+                "func_args keys must be Python parameter names; got "
+                + ", ".join(repr(key) for key in bad_keys)
+            )
         params = ", ".join(f"{k}=None" for k in func_args)
         wrapped = f"def {func_name}({params}):\n"
     else:
@@ -1511,12 +1567,16 @@ def run_custom_training(
 
         # Input checks run before the namespace check: with an allowlist and no
         # namespace, that check resolves the default through the Trainer SDK.
-        bounds_err = validate_training_bounds(
-            num_nodes=num_nodes,
-            gpu_per_node=gpu_per_node,
-            script=script,
-            packages=packages,
-        ) or validate_image_reference(image or None)  # "" means unset: the SDK skips it too
+        bounds_err = (
+            validate_training_bounds(
+                num_nodes=num_nodes,
+                gpu_per_node=gpu_per_node,
+                script=script,
+                packages=packages,
+            )
+            or validate_image_reference(image or None)  # "" means unset: the SDK skips it too
+            or _validate_func_args(func_args)
+        )
         if bounds_err:
             return bounds_err.model_dump()
 
