@@ -24,6 +24,7 @@ import re
 import tempfile
 import textwrap
 import threading
+import unicodedata
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -214,14 +215,19 @@ def _get_script_dir() -> str:
 def _is_parameter_name(key: Any) -> bool:
     """True when *key* can name a keyword parameter of the generated ``train``.
 
-    ``__debug__`` is an identifier and not a keyword, but Python forbids assigning
-    to it, so ``def train(__debug__=None)`` fails to compile; reject it here too.
+    Python NFKC-normalizes identifiers in source, so the check runs on the
+    normalized form: a fullwidth spelling such as ``__ｄｅｂｕｇ__`` normalizes to
+    ``__debug__``. ``__debug__`` is an identifier and not a keyword, but Python
+    forbids assigning to it, so ``def train(__debug__=None)`` fails to compile;
+    reject it (and its normalized spellings) here too.
     """
+    if not isinstance(key, str):
+        return False
+    normalized = unicodedata.normalize("NFKC", key)
     return (
-        isinstance(key, str)
-        and key.isidentifier()
-        and not keyword.iskeyword(key)
-        and key != "__debug__"
+        normalized.isidentifier()
+        and not keyword.iskeyword(normalized)
+        and normalized != "__debug__"
     )
 
 
