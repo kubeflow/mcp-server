@@ -68,8 +68,9 @@ pytestmark = [
 NAMESPACE = "default"
 TRAINJOB = {"group": "trainer.kubeflow.org", "version": "v1alpha1", "plural": "trainjobs"}
 DELETE_TIMEOUT_S = 60
-# Marks a TrainJob created by one run of this module, so cleanup never deletes an
-# object it did not create, such as another workload that already had the name.
+# Marks a TrainJob created by one run of this module, directly or through the server,
+# so cleanup never deletes an object it did not create, such as another workload
+# that already had the name.
 RUN_ANNOTATION = "kubeflow-mcp-e2e/run-id"
 
 
@@ -316,13 +317,24 @@ async def test_persona_denied_mutation_changes_nothing(
 
     for tool in denied:
         name = f"e2e-denied-{uuid.uuid4().hex[:6]}"
-        args: dict[str, Any] = {"name": name, "namespace": NAMESPACE, "confirmed": True}
+        run_id = uuid.uuid4().hex
+        # The run_id annotation lets cleanup remove the job if the server wrongly
+        # accepts the call, without touching an unrelated job that has the name.
+        args: dict[str, Any] = {
+            "name": name,
+            "namespace": NAMESPACE,
+            "confirmed": True,
+            "annotations": {RUN_ANNOTATION: run_id},
+        }
         if tool == "run_custom_training":
             args |= {"script": NOOP_TRAIN_SCRIPT, "runtime": runtime, "gpu_per_node": 0}
         else:
             args |= {"image": "busybox:1.36", "runtime": runtime, "gpu_per_node": 0}
-        await _denied(mcp_session, tool, args)
-        assert not await _job_exists(mcp_session, name), f"denied {tool} created {name}"
+        try:
+            await _denied(mcp_session, tool, args)
+            assert not await _job_exists(mcp_session, name), f"denied {tool} created {name}"
+        finally:
+            _delete_own_trainjob(name, run_id)
 
 
 @pytest.mark.asyncio
@@ -371,7 +383,7 @@ async def test_persona_allowed_mutation_executes(
         pytest.skip(f"{persona} may not run training")
     runtime = await _runtime(mcp_session)
     name = f"e2e-allowed-{uuid.uuid4().hex[:6]}"
-    submitted = False
+    run_id = uuid.uuid4().hex
     try:
         data = await _call_tool(
             mcp_session,
@@ -383,20 +395,17 @@ async def test_persona_allowed_mutation_executes(
                 "namespace": NAMESPACE,
                 "gpu_per_node": 0,
                 "confirmed": True,
+                "annotations": {RUN_ANNOTATION: run_id},
             },
         )
-        submitted = data.get("success") is True
-        assert submitted, json.dumps(data)
+        assert data["success"] is True, json.dumps(data)
         assert await _job_exists(mcp_session, name)
     except BaseException:
-        # Clean up only a job the server confirmed it created: after a failed submit
-        # the name may belong to another workload. Best effort, so a cleanup error
+        # The server may have created the job even if its response was lost, and
+        # after a failed submit the name may belong to another workload. Delete only
+        # the object carrying this run's run_id. Best effort, so a cleanup error
         # cannot hide the failure that got us here.
-        if submitted:
-            with contextlib.suppress(Exception):
-                await mcp_session.call_tool(
-                    "delete_training_job",
-                    arguments={"name": name, "namespace": NAMESPACE, "confirmed": True},
-                )
+        with contextlib.suppress(Exception):
+            _delete_own_trainjob(name, run_id)
         raise
     await _delete_job(mcp_session, name)
