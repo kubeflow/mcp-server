@@ -108,7 +108,8 @@ class TestListPipelines:
 class TestGetPipeline:
     def test_returns_pipeline_with_versions(self, kfp_client):
         kfp_client.get_pipeline.return_value = make_pipeline()
-        kfp_client.list_pipeline_versions.return_value = make_page(
+        versions_api = kfp_client._backend.pipelines_api
+        versions_api.pipeline_service_list_pipeline_versions.return_value = make_page(
             "pipeline_versions", [make_version("v2", "pv-2"), make_version()], token="t"
         )
 
@@ -120,7 +121,36 @@ class TestGetPipeline:
         assert data["versions_has_more"] is True
         assert "pipeline_spec" not in data["versions"][0]
         assert any("create_pipeline_run" in step for step in data["next_steps"])
-        kfp_client.list_pipeline_versions.assert_called_once_with("churn-prediction", page_size=20)
+
+    def test_asks_the_backend_for_the_newest_versions_first(self, kfp_client):
+        # The backend lists versions oldest first unless told otherwise, so without a
+        # sort a pipeline with more than 20 versions would hide its newest ones.
+        kfp_client.get_pipeline.return_value = make_pipeline()
+        versions_api = kfp_client._backend.pipelines_api
+        versions_api.pipeline_service_list_pipeline_versions.return_value = make_page(
+            "pipeline_versions", [make_version()]
+        )
+
+        get_pipeline("churn-prediction")
+
+        versions_api.pipeline_service_list_pipeline_versions.assert_called_once_with(
+            pipeline_id="p-1", page_size=20, sort_by="created_at desc"
+        )
+        kfp_client.list_pipeline_versions.assert_not_called()
+
+    @pytest.mark.parametrize("missing", ["backend", "pipelines_api"])
+    def test_without_the_backend_api_fails_loudly(self, kfp_client, missing):
+        # The SDK call would return the oldest versions, so there is no silent fallback.
+        kfp_client.get_pipeline.return_value = make_pipeline()
+        if missing == "backend":
+            kfp_client._backend = None
+        else:
+            kfp_client._backend.pipelines_api = None
+
+        result = get_pipeline("churn-prediction")
+
+        assert result["error_code"] == "SDK_ERROR"
+        kfp_client.list_pipeline_versions.assert_not_called()
 
     def test_without_versions_skips_the_lookup(self, kfp_client):
         kfp_client.get_pipeline.return_value = make_pipeline()
@@ -129,6 +159,7 @@ class TestGetPipeline:
 
         assert "versions" not in data
         kfp_client.list_pipeline_versions.assert_not_called()
+        kfp_client._backend.pipelines_api.pipeline_service_list_pipeline_versions.assert_not_called()
 
     def test_missing_pipeline_is_not_found(self, kfp_client):
         kfp_client.get_pipeline.side_effect = ValueError(

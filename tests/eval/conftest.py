@@ -168,7 +168,9 @@ def _get_experiment(name: str, *args: Any, **kwargs: Any) -> SimpleNamespace:
 
 
 def _is_kfp_read(method: str) -> bool:
-    return method.startswith(("get_", "list_")) or "_service_get_" in method
+    return method.startswith(("get_", "list_")) or any(
+        marker in method for marker in ("_service_get_", "_service_list_")
+    )
 
 
 @pytest.fixture(autouse=True)
