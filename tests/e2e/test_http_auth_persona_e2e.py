@@ -68,6 +68,9 @@ pytestmark = [
 NAMESPACE = "default"
 TRAINJOB = {"group": "trainer.kubeflow.org", "version": "v1alpha1", "plural": "trainjobs"}
 DELETE_TIMEOUT_S = 60
+# Marks a TrainJob created by one run of this module, so cleanup never deletes an
+# object it did not create, such as another workload that already had the name.
+RUN_ANNOTATION = "kubeflow-mcp-e2e/run-id"
 
 
 @pytest.fixture
@@ -207,14 +210,21 @@ async def _runtime(session: ClientSession) -> str:
         pytest.fail(f"persona mutation tests need a torch- runtime: {exc}")
 
 
-async def _job_names(session: ClientSession) -> list[str]:
-    data = await _call_tool(session, "list_training_jobs", {"namespace": NAMESPACE})
-    assert data["success"] is True, data
-    return [j["name"] for j in data["data"]["jobs"]]
+async def _job_exists(session: ClientSession, name: str) -> bool:
+    """Look the job up by name through the server.
+
+    A name lookup, not ``list_training_jobs``: the listing is capped (50 by default),
+    so a job missing from it may still exist.
+    """
+    data = await _call_tool(session, "get_training_job", {"name": name, "namespace": NAMESPACE})
+    if data.get("success") is True:
+        return True
+    assert data.get("error_code") == "RESOURCE_NOT_FOUND", json.dumps(data)
+    return False
 
 
 async def _delete_job(session: ClientSession, name: str) -> None:
-    """Delete a job the test created and wait until it is gone from the listing."""
+    """Delete a job the test created and wait until the server no longer finds it."""
     data = await _call_tool(
         session,
         "delete_training_job",
@@ -222,23 +232,29 @@ async def _delete_job(session: ClientSession, name: str) -> None:
     )
     assert data["success"] is True, json.dumps(data)
     for _ in range(DELETE_TIMEOUT_S):
-        if name not in await _job_names(session):
+        if not await _job_exists(session, name):
             return
         await asyncio.sleep(1)
-    pytest.fail(f"TrainJob {name} still listed {DELETE_TIMEOUT_S}s after deletion")
+    pytest.fail(f"TrainJob {name} still exists {DELETE_TIMEOUT_S}s after deletion")
 
 
-def _create_trainjob(name: str, runtime: str) -> dict[str, Any]:
+def _create_trainjob(name: str, runtime: str, run_id: str) -> dict[str, Any]:
     """Create a suspended, MCP-labelled TrainJob directly, bypassing the server.
 
     Personas that may not create jobs still need an existing job to aim a denied
     update or delete at. The MCP label rules out an ownership refusal, so only the
     persona can be what stops the call. Suspended, so no pods are scheduled.
+    ``run_id`` is stored in an annotation so cleanup can tell this object apart from
+    one it did not create.
     """
     body = {
         "apiVersion": f"{TRAINJOB['group']}/{TRAINJOB['version']}",
         "kind": "TrainJob",
-        "metadata": {"name": name, "labels": {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE}},
+        "metadata": {
+            "name": name,
+            "labels": {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE},
+            "annotations": {RUN_ANNOTATION: run_id},
+        },
         "spec": {"runtimeRef": {"name": runtime}, "suspend": True},
     }
     return get_custom_objects_api().create_namespaced_custom_object(
@@ -252,13 +268,31 @@ def _get_trainjob(name: str) -> dict[str, Any]:
     )
 
 
-def _delete_trainjob(name: str) -> None:
+def _delete_own_trainjob(name: str, run_id: str) -> None:
+    """Delete ``name`` only if it is the object this run created.
+
+    Covers a create that committed but timed out on the client, without deleting a
+    job that already had the name (create returned 409) or that replaced ours. The
+    UID precondition makes the delete fail rather than hit a different object.
+    """
+    try:
+        obj = _get_trainjob(name)
+    except ApiException as exc:
+        if exc.status == 404:
+            return
+        raise
+    meta = obj.get("metadata", {})
+    if (meta.get("annotations") or {}).get(RUN_ANNOTATION) != run_id:
+        return
     try:
         get_custom_objects_api().delete_namespaced_custom_object(
-            namespace=NAMESPACE, name=name, **TRAINJOB
+            namespace=NAMESPACE,
+            name=name,
+            body={"preconditions": {"uid": meta["uid"]}},
+            **TRAINJOB,
         )
     except ApiException as exc:
-        if exc.status != 404:
+        if exc.status not in (404, 409):
             raise
 
 
@@ -279,7 +313,6 @@ async def test_persona_denied_mutation_changes_nothing(
     if not denied:
         pytest.skip(f"{persona} is allowed every mutating training tool")
     runtime = await _runtime(mcp_session)
-    before = await _job_names(mcp_session)
 
     for tool in denied:
         name = f"e2e-denied-{uuid.uuid4().hex[:6]}"
@@ -289,9 +322,7 @@ async def test_persona_denied_mutation_changes_nothing(
         else:
             args |= {"image": "busybox:1.36", "runtime": runtime, "gpu_per_node": 0}
         await _denied(mcp_session, tool, args)
-        assert name not in await _job_names(mcp_session)
-
-    assert sorted(await _job_names(mcp_session)) == sorted(before)
+        assert not await _job_exists(mcp_session, name), f"denied {tool} created {name}"
 
 
 @pytest.mark.asyncio
@@ -305,14 +336,15 @@ async def test_persona_denied_lifecycle_leaves_job_unchanged(
         pytest.skip(f"{persona} is allowed to update and delete training jobs")
     runtime = await _runtime(mcp_session)
     name = f"e2e-keep-{uuid.uuid4().hex[:6]}"
+    run_id = uuid.uuid4().hex
     try:
         # Inside the try: a create that commits but times out client-side is still
-        # cleaned up (a 404 on delete is ignored).
-        _create_trainjob(name, runtime)
+        # cleaned up. Cleanup only removes the object carrying this run's run_id.
+        _create_trainjob(name, runtime, run_id)
         # The job is created through the runner's kubeconfig. Requiring the server to
-        # list it proves both point at the same cluster, so the denial below was
+        # find it proves both point at the same cluster, so the denial below was
         # issued against a job the server could otherwise have changed.
-        assert name in await _job_names(mcp_session), (
+        assert await _job_exists(mcp_session, name), (
             f"MCP server does not see {name}: KUBEFLOW_MCP_E2E_URL and the kubeconfig "
             "must target the same cluster"
         )
@@ -326,7 +358,7 @@ async def test_persona_denied_lifecycle_leaves_job_unchanged(
             assert "deletionTimestamp" not in after["metadata"], f"{tool} deleted {name}"
             assert after["spec"] == before, f"{tool} changed {name}"
     finally:
-        _delete_trainjob(name)
+        _delete_own_trainjob(name, run_id)
 
 
 @pytest.mark.asyncio
@@ -339,6 +371,7 @@ async def test_persona_allowed_mutation_executes(
         pytest.skip(f"{persona} may not run training")
     runtime = await _runtime(mcp_session)
     name = f"e2e-allowed-{uuid.uuid4().hex[:6]}"
+    submitted = False
     try:
         data = await _call_tool(
             mcp_session,
@@ -352,15 +385,18 @@ async def test_persona_allowed_mutation_executes(
                 "confirmed": True,
             },
         )
-        assert data["success"] is True, json.dumps(data)
-        assert name in await _job_names(mcp_session)
+        submitted = data.get("success") is True
+        assert submitted, json.dumps(data)
+        assert await _job_exists(mcp_session, name)
     except BaseException:
-        # Best effort only: the job may never have been created, and a cleanup
-        # error must not hide the failure that got us here.
-        with contextlib.suppress(Exception):
-            await mcp_session.call_tool(
-                "delete_training_job",
-                arguments={"name": name, "namespace": NAMESPACE, "confirmed": True},
-            )
+        # Clean up only a job the server confirmed it created: after a failed submit
+        # the name may belong to another workload. Best effort, so a cleanup error
+        # cannot hide the failure that got us here.
+        if submitted:
+            with contextlib.suppress(Exception):
+                await mcp_session.call_tool(
+                    "delete_training_job",
+                    arguments={"name": name, "namespace": NAMESPACE, "confirmed": True},
+                )
         raise
     await _delete_job(mcp_session, name)
