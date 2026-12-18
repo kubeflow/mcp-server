@@ -29,7 +29,7 @@ import contextlib
 import json
 import os
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from typing import Any
 
 import httpx
@@ -297,6 +297,23 @@ def _delete_own_trainjob(name: str, run_id: str) -> None:
             raise
 
 
+@contextlib.contextmanager
+def _cleanup_own_trainjob(name: str, run_id: str) -> Iterator[None]:
+    """Run ``_delete_own_trainjob`` when the block exits, without masking a failure.
+
+    If the block already failed, a cleanup error (a 503, say) is suppressed so the
+    test reports the original failure. After a passing block, cleanup errors still
+    fail the test.
+    """
+    try:
+        yield
+    except BaseException:
+        with contextlib.suppress(Exception):
+            _delete_own_trainjob(name, run_id)
+        raise
+    _delete_own_trainjob(name, run_id)
+
+
 @pytest.mark.asyncio
 async def test_persona_tool_list(mcp_session: ClientSession, persona: str) -> None:
     offered = {t.name for t in (await mcp_session.list_tools()).tools}
@@ -330,11 +347,9 @@ async def test_persona_denied_mutation_changes_nothing(
             args |= {"script": NOOP_TRAIN_SCRIPT, "runtime": runtime, "gpu_per_node": 0}
         else:
             args |= {"image": "busybox:1.36", "runtime": runtime, "gpu_per_node": 0}
-        try:
+        with _cleanup_own_trainjob(name, run_id):
             await _denied(mcp_session, tool, args)
             assert not await _job_exists(mcp_session, name), f"denied {tool} created {name}"
-        finally:
-            _delete_own_trainjob(name, run_id)
 
 
 @pytest.mark.asyncio
@@ -349,8 +364,8 @@ async def test_persona_denied_lifecycle_leaves_job_unchanged(
     runtime = await _runtime(mcp_session)
     name = f"e2e-keep-{uuid.uuid4().hex[:6]}"
     run_id = uuid.uuid4().hex
-    try:
-        # Inside the try: a create that commits but times out client-side is still
+    with _cleanup_own_trainjob(name, run_id):
+        # Inside the block: a create that commits but times out client-side is still
         # cleaned up. Cleanup only removes the object carrying this run's run_id.
         _create_trainjob(name, runtime, run_id)
         # The job is created through the runner's kubeconfig. Requiring the server to
@@ -369,8 +384,6 @@ async def test_persona_denied_lifecycle_leaves_job_unchanged(
             after = _get_trainjob(name)
             assert "deletionTimestamp" not in after["metadata"], f"{tool} deleted {name}"
             assert after["spec"] == before, f"{tool} changed {name}"
-    finally:
-        _delete_own_trainjob(name, run_id)
 
 
 @pytest.mark.asyncio
