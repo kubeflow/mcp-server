@@ -241,3 +241,120 @@ def test_previous_logs_are_bounded_and_cannot_be_used_as_cursor(monkeypatch):
         _preload_content=False,
         _request_timeout=monitoring.K8S_TIMEOUT,
     )
+
+
+@pytest.mark.parametrize(
+    ("step", "container"),
+    [("node-1", "node"), ("launcher-0", "launcher"), ("model-initializer", "model-initializer")],
+)
+def test_tail_uses_bounded_pod_response_not_sdk_logs(step: str, container: str) -> None:
+    client = MagicMock()
+    client.get_job_logs.side_effect = AssertionError("must not eagerly load SDK logs")
+    client.get_job.return_value = SimpleNamespace(
+        steps=[SimpleNamespace(name=step, pod_name="target-pod", status="Running")]
+    )
+    response, body, pool = response_for(b"line1\nline2\n")
+    with (
+        patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client),
+        patch.object(monitoring, "get_core_v1_api") as core,
+        patch.object(monitoring, "get_trainer_effective_namespace", return_value="training"),
+        patch.object(monitoring, "check_namespace_allowed", return_value=None),
+    ):
+        core.return_value.read_namespaced_pod_log.return_value = response
+        result = monitoring.get_training_logs("job", step=step, namespace="training", max_lines=50)
+    assert result["success"] is True
+    assert result["data"]["logs"] == "line1\nline2"
+    client.get_job.assert_called_once_with(name="job")
+    client.get_job_logs.assert_not_called()
+    core.return_value.read_namespaced_pod_log.assert_called_once_with(
+        name="target-pod",
+        namespace="training",
+        container=container,
+        follow=False,
+        tail_lines=50,
+        limit_bytes=monitoring.MAX_TAIL_LOG_BYTES,
+        _preload_content=False,
+        _request_timeout=monitoring.K8S_TIMEOUT,
+    )
+    assert body.closed
+    pool._put_conn.assert_called_once()
+
+
+def test_tail_shrinks_window_on_byte_cap_so_newest_error_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(monitoring, "MAX_TAIL_LOG_BYTES", 100)
+    client = MagicMock()
+    client.get_job.return_value = SimpleNamespace(
+        steps=[SimpleNamespace(name="node-0", pod_name="target-pod", status="Running")]
+    )
+    # First call (tail_lines=100) hits the 100-byte cap before reaching the error at the tail.
+    calls: list[int] = []
+
+    def fake_read(**kwargs: object) -> HTTPResponse:
+        lines_arg = int(kwargs["tail_lines"])
+        calls.append(lines_arg)
+        if lines_arg > 25:
+            payload = (b"x" * 90) + b"\n" + (b"y" * 40)
+        else:
+            payload = b"OutOfMemoryError: tail survived\n"
+        response, _, _ = response_for(payload)
+        return response
+
+    with (
+        patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client),
+        patch.object(monitoring, "get_core_v1_api") as core,
+        patch.object(monitoring, "get_trainer_effective_namespace", return_value="training"),
+        patch.object(monitoring, "check_namespace_allowed", return_value=None),
+    ):
+        core.return_value.read_namespaced_pod_log.side_effect = fake_read
+        result = monitoring.get_training_logs("job", namespace="training", max_lines=100)
+
+    assert calls == [100, 25]
+    assert result["success"] is True
+    assert "OutOfMemoryError: tail survived" in result["data"]["logs"]
+    assert "incomplete" not in result["data"]
+
+
+def test_tail_marks_single_oversized_record_as_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(monitoring, "MAX_TAIL_LOG_BYTES", 32)
+    client = MagicMock()
+    client.get_job.return_value = SimpleNamespace(
+        steps=[SimpleNamespace(name="node-0", pod_name="target-pod", status="Running")]
+    )
+    calls: list[int] = []
+
+    def fake_read(**kwargs: object) -> HTTPResponse:
+        calls.append(int(kwargs["tail_lines"]))
+        response, _, _ = response_for(b"a" * 64)
+        return response
+
+    with (
+        patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client),
+        patch.object(monitoring, "get_core_v1_api") as core,
+        patch.object(monitoring, "get_trainer_effective_namespace", return_value="training"),
+        patch.object(monitoring, "check_namespace_allowed", return_value=None),
+    ):
+        core.return_value.read_namespaced_pod_log.side_effect = fake_read
+        result = monitoring.get_training_logs("job", namespace="training", max_lines=16)
+
+    assert calls == [16, 4, 1]
+    assert result["success"] is True
+    assert result["data"]["incomplete"] is True
+    assert "may have been omitted" in result["data"]["warning"]
+    assert len(result["data"]["logs"]) == 32
+
+
+@pytest.mark.parametrize("error", [OSError("connection reset"), KeyboardInterrupt()])
+def test_tail_read_failure_closes_and_releases(error: BaseException) -> None:
+    response, body, pool = response_for(b"logs")
+    connection = response.connection
+    with patch.object(response, "read", side_effect=error):
+        with pytest.raises(type(error)):
+            monitoring._read_bounded_tail_bytes(response, 1024)
+    assert body.closed
+    connection.close.assert_called_once()
+    pool._put_conn.assert_called_once_with(connection)
+

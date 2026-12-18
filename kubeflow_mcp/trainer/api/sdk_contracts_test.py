@@ -1140,14 +1140,20 @@ class TestMCPToolSignatures:
         )
         assert hint5 is not None and hint5["category"] == "PERMISSION_ERROR"
 
-    def test_get_training_logs_fallback_to_previous_logs(self):
-        """Verify get_training_logs queries previous=True pod logs when active container logs are empty."""
+    def test_get_training_logs_fallback_to_previous_logs(self) -> None:
+        """Verify get_training_logs queries bounded previous=True pod logs when active container logs are empty."""
+        from io import BytesIO
         from unittest.mock import MagicMock, patch
 
-        from kubeflow_mcp.trainer.api.monitoring import get_training_logs
+        from urllib3.response import HTTPResponse
+
+        from kubeflow_mcp.common.utils import K8S_TIMEOUT
+        from kubeflow_mcp.trainer.api.monitoring import MAX_TAIL_LOG_BYTES, get_training_logs
 
         mock_client = MagicMock()
-        mock_client.get_job_logs.return_value = []
+        mock_client.get_job.return_value = SimpleNamespace(
+            steps=[SimpleNamespace(name="node-0", pod_name="crashed-node-0", status="Failed")]
+        )
 
         mock_pod = MagicMock()
         mock_pod.metadata.name = "crashed-node-0"
@@ -1159,7 +1165,10 @@ class TestMCPToolSignatures:
 
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = MagicMock(items=[mock_pod])
-        mock_v1.read_namespaced_pod_log.return_value = "CUDA out of memory\nCrash details"
+        mock_v1.read_namespaced_pod_log.side_effect = [
+            HTTPResponse(body=BytesIO(b""), preload_content=False),
+            HTTPResponse(body=BytesIO(b"CUDA out of memory\nCrash details"), preload_content=False),
+        ]
 
         with (
             patch(
@@ -1175,10 +1184,9 @@ class TestMCPToolSignatures:
         ):
             resp = get_training_logs(name="crashed-job")
 
-        # Explicitly verify the fallback trigger condition (empty logs)
-        mock_client.get_job_logs.assert_called_once_with(
-            name="crashed-job", step="node-0", follow=False
-        )
+        # Explicitly verify the fallback trigger condition (empty active logs) without SDK eager read
+        mock_client.get_job.assert_called_once_with(name="crashed-job")
+        mock_client.get_job_logs.assert_not_called()
         assert "CUDA out of memory" in resp["data"]["logs"]
         assert resp["data"]["failure_hint"]["category"] == "OOM"
         # Pods are found with the same selector the SDK uses to build TrainJob steps.
@@ -1186,22 +1194,29 @@ class TestMCPToolSignatures:
             namespace="test-ns",
             label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name="crashed-job"),
         )
-        mock_v1.read_namespaced_pod_log.assert_called_once_with(
-            name="crashed-node-0",
-            namespace="test-ns",
-            container=trainer_constants.NODE,
-            previous=True,
-            tail_lines=1000,
-        )
+        assert mock_v1.read_namespaced_pod_log.call_args_list[-1].kwargs == {
+            "name": "crashed-node-0",
+            "namespace": "test-ns",
+            "container": trainer_constants.NODE,
+            "previous": True,
+            "tail_lines": 1000,
+            "limit_bytes": MAX_TAIL_LOG_BYTES,
+            "_preload_content": False,
+            "_request_timeout": K8S_TIMEOUT,
+        }
 
-    def test_get_training_logs_fallback_scopes_to_requested_step(self):
+    def test_get_training_logs_fallback_scopes_to_requested_step(self) -> None:
         """Verify previous-log fallback does not mix logs from other TrainJob steps."""
+        from io import BytesIO
         from unittest.mock import MagicMock, call, patch
 
-        from kubeflow_mcp.trainer.api.monitoring import get_training_logs
+        from urllib3.response import HTTPResponse
+
+        from kubeflow_mcp.common.utils import K8S_TIMEOUT
+        from kubeflow_mcp.trainer.api.monitoring import MAX_TAIL_LOG_BYTES, get_training_logs
 
         mock_client = MagicMock()
-        mock_client.get_job_logs.return_value = []
+        mock_client.get_job.return_value = SimpleNamespace(steps=[])
 
         node_0 = MagicMock()
         node_0.metadata.name = "crashed-node-0"
@@ -1221,7 +1236,10 @@ class TestMCPToolSignatures:
 
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = MagicMock(items=[node_0, node_1])
-        mock_v1.read_namespaced_pod_log.side_effect = ["node-0 crash", "node-1 crash"]
+        mock_v1.read_namespaced_pod_log.side_effect = [
+            HTTPResponse(body=BytesIO(b"node-0 crash"), preload_content=False),
+            HTTPResponse(body=BytesIO(b"node-1 crash"), preload_content=False),
+        ]
 
         with (
             patch(
@@ -1246,22 +1264,33 @@ class TestMCPToolSignatures:
                     container=trainer_constants.NODE,
                     previous=True,
                     tail_lines=1000,
+                    limit_bytes=MAX_TAIL_LOG_BYTES,
+                    _preload_content=False,
+                    _request_timeout=K8S_TIMEOUT,
                 )
             ]
         )
         assert mock_v1.read_namespaced_pod_log.call_count == 1
 
-    def test_get_training_logs_no_fallback_when_logs_exist(self):
+    def test_get_training_logs_no_fallback_when_logs_exist(self) -> None:
         """Verify get_training_logs does not fallback to previous=True when active container logs exist."""
+        from io import BytesIO
         from unittest.mock import MagicMock, patch
 
-        from kubeflow_mcp.trainer.api.monitoring import get_training_logs
+        from urllib3.response import HTTPResponse
+
+        from kubeflow_mcp.common.utils import K8S_TIMEOUT
+        from kubeflow_mcp.trainer.api.monitoring import MAX_TAIL_LOG_BYTES, get_training_logs
 
         mock_client = MagicMock()
-        # Return non-empty active logs
-        mock_client.get_job_logs.return_value = ["Active log line 1", "Active log line 2"]
+        mock_client.get_job.return_value = SimpleNamespace(
+            steps=[SimpleNamespace(name="node-0", pod_name="active-node-0", status="Running")]
+        )
 
         mock_v1 = MagicMock()
+        mock_v1.read_namespaced_pod_log.return_value = HTTPResponse(
+            body=BytesIO(b"Active log line 1\nActive log line 2\n"), preload_content=False
+        )
 
         with (
             patch(
@@ -1277,9 +1306,19 @@ class TestMCPToolSignatures:
         ):
             resp = get_training_logs(name="active-job")
 
-        # Verify fallback logic was NOT triggered
+        # Verify fallback logic was NOT triggered and SDK eager path was bypassed
+        mock_client.get_job_logs.assert_not_called()
         mock_v1.list_namespaced_pod.assert_not_called()
-        mock_v1.read_namespaced_pod_log.assert_not_called()
+        mock_v1.read_namespaced_pod_log.assert_called_once_with(
+            name="active-node-0",
+            namespace="test-ns",
+            container=trainer_constants.NODE,
+            follow=False,
+            tail_lines=1000,
+            limit_bytes=MAX_TAIL_LOG_BYTES,
+            _preload_content=False,
+            _request_timeout=K8S_TIMEOUT,
+        )
 
         # Verify normal behavior
         assert "Active log line 1\nActive log line 2" in resp["data"]["logs"]
