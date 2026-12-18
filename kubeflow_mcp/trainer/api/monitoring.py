@@ -17,7 +17,6 @@
 import codecs
 import logging
 import re
-from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -54,6 +53,7 @@ MAX_LINE_CHARS = 2000
 MAX_CURSOR_CHARS = 9000  # Response size cap: max characters per cursor-mode page
 MAX_LOG_BUFFER_LINES = 10000
 MAX_LOG_BUFFER_BYTES = 8 * 1024 * 1024
+MAX_TAIL_LOG_BYTES = 1024 * 1024
 LOG_READ_CHUNK_BYTES = 8192
 _LINE_ENDINGS = ("\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 MAX_EVENT_LIMIT = 500
@@ -113,28 +113,108 @@ def _read_bounded_log_lines(response: Any) -> tuple[list[str], bool]:
             if len(lines) == MAX_LOG_BUFFER_LINES:
                 return lines, bool(pending or decoder.getstate()[0] or response.read(amt=1))
     finally:
-        try:
-            response.close()
-        finally:
-            response.release_conn()
+        _close_log_response(response)
+
+
+def _close_log_response(response: Any) -> None:
+    """Close and release a streamed log response so pooled connections stay clean."""
+    try:
+        response.close()
+    finally:
+        response.release_conn()
+
+
+def _resolve_active_step_target(client: Any, name: str, step: str) -> tuple[str, str] | None:
+    """Return ``(pod_name, container)`` for an active (non-Pending) TrainJob step."""
+    for job_step in client.get_job(name=name).steps:
+        if (
+            job_step.name == step
+            and job_step.status != trainer_constants.POD_PENDING
+            and job_step.pod_name
+        ):
+            return job_step.pod_name, re.sub(r"-\d+$", "", step)
+    return None
+
+
+def _read_bounded_tail_bytes(response: Any, limit_bytes: int) -> bytes:
+    """Read at most ``limit_bytes`` bytes in chunks, closing and releasing the response."""
+    chunks = bytearray()
+    try:
+        while len(chunks) < limit_bytes:
+            chunk = response.read(amt=min(LOG_READ_CHUNK_BYTES, limit_bytes - len(chunks)))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+    finally:
+        _close_log_response(response)
+    return bytes(chunks)
+
+
+def _read_bounded_tail_lines(
+    read_log: Callable[[int], Any],
+    tail_lines: int,
+    limit_bytes: int,
+) -> tuple[list[str], bool]:
+    """Read up to ``tail_lines`` trailing lines within ``limit_bytes`` per API call.
+
+    Kubernetes applies ``limit_bytes`` from the start of the ``tail_lines`` window, so an
+    oversized line early in the window can cut off the newest output. When a read fills
+    ``limit_bytes``, shrink ``tail_lines`` down to 1 so the tail survives; report
+    ``byte_capped=True`` when even a single-line read hits ``limit_bytes``.
+    """
+    lines = max(1, tail_lines)
+    while True:
+        body = _read_bounded_tail_bytes(read_log(lines), limit_bytes)
+        byte_capped = len(body) >= limit_bytes
+        if lines == 1 or not byte_capped:
+            text = body.decode("utf-8", errors="replace")
+            return (text.splitlines()[-tail_lines:] if text else []), byte_capped
+        lines = max(1, lines // 4)
 
 
 def _collect_cursor_log_lines(
     client: Any, name: str, step: str, namespace: str | None
 ) -> tuple[list[str], bool]:
     """Resolve the same step as the SDK, but stream its pod logs directly."""
-    for job_step in client.get_job(name=name).steps:
-        if job_step.name == step and job_step.status != trainer_constants.POD_PENDING:
-            response = get_core_v1_api().read_namespaced_pod_log(
-                name=job_step.pod_name,
-                namespace=get_trainer_effective_namespace(namespace),
-                container=re.sub(r"-\d+$", "", step),
-                follow=False,
-                _preload_content=False,
-                _request_timeout=K8S_TIMEOUT,
-            )
-            return _read_bounded_log_lines(response)
-    return [], False
+    target = _resolve_active_step_target(client, name, step)
+    if target is None:
+        return [], False
+    pod_name, container = target
+    response = get_core_v1_api().read_namespaced_pod_log(
+        name=pod_name,
+        namespace=get_trainer_effective_namespace(namespace),
+        container=container,
+        follow=False,
+        _preload_content=False,
+        _request_timeout=K8S_TIMEOUT,
+    )
+    return _read_bounded_log_lines(response)
+
+
+def _collect_tail_log_lines(
+    client: Any, name: str, step: str, namespace: str | None, tail_lines: int
+) -> tuple[list[str], bool]:
+    """Resolve the active step and read bounded trailing pod logs directly."""
+    target = _resolve_active_step_target(client, name, step)
+    if target is None:
+        return [], False
+    pod_name, container = target
+    core = get_core_v1_api()
+    eff_ns = get_trainer_effective_namespace(namespace)
+    return _read_bounded_tail_lines(
+        lambda lines: core.read_namespaced_pod_log(
+            name=pod_name,
+            namespace=eff_ns,
+            container=container,
+            follow=False,
+            tail_lines=lines,
+            limit_bytes=MAX_TAIL_LOG_BYTES,
+            _preload_content=False,
+            _request_timeout=K8S_TIMEOUT,
+        ),
+        tail_lines=tail_lines,
+        limit_bytes=MAX_TAIL_LOG_BYTES,
+    )
 
 
 def _collect_log_lines(
@@ -143,6 +223,7 @@ def _collect_log_lines(
     step: str,
     namespace: str | None,
     cursor_mode: bool,
+    tail_lines: int = MAX_LOG_LINES,
 ) -> tuple[list[str], bool, bool, str | None]:
     """Fetch log lines and attempt the previous-container fallback if empty.
 
@@ -150,15 +231,12 @@ def _collect_log_lines(
     """
     if cursor_mode:
         log_lines, truncated = _collect_cursor_log_lines(client, name, step, namespace)
-        if log_lines or truncated:
-            return log_lines, False, truncated, None
     else:
-        log_lines = list(
-            deque(client.get_job_logs(name=name, step=step, follow=False), maxlen=MAX_LOG_LINES)
+        log_lines, truncated = _collect_tail_log_lines(
+            client, name, step, namespace, tail_lines=tail_lines
         )
-
-    if log_lines:
-        return log_lines, False, False, None
+    if log_lines or truncated:
+        return log_lines, False, truncated, None
 
     # Primary path empty — try previous-container (crash) logs.
     availability_hint = None
@@ -204,15 +282,22 @@ def _collect_log_lines(
                     if log_lines or truncated:
                         return log_lines, True, truncated, None
                     continue
-                raw = v1.read_namespaced_pod_log(
-                    name=pod.metadata.name,
-                    namespace=eff_ns,
-                    container=container,
-                    previous=True,
-                    tail_lines=MAX_LOG_LINES,
+                tail_lines_read, byte_capped = _read_bounded_tail_lines(
+                    lambda lines, pod_name=pod.metadata.name: v1.read_namespaced_pod_log(
+                        name=pod_name,
+                        namespace=eff_ns,
+                        container=container,
+                        previous=True,
+                        tail_lines=lines,
+                        limit_bytes=MAX_TAIL_LOG_BYTES,
+                        _preload_content=False,
+                        _request_timeout=K8S_TIMEOUT,
+                    ),
+                    tail_lines=tail_lines,
+                    limit_bytes=MAX_TAIL_LOG_BYTES,
                 )
-                if raw:
-                    log_lines.extend(raw.splitlines())
+                if tail_lines_read or byte_capped:
+                    return tail_lines_read, True, byte_capped, None
             except Exception as e:
                 logger.debug(
                     "Failed to read previous pod logs for pod %s/%s: %s",
@@ -341,7 +426,7 @@ def get_training_logs(
             Reads at most 10,000 complete lines or 8 MiB of log content, plus bounded
             lookahead. When ``stop_reason`` is ``buffer_limit``, stop polling this
             cursor: later lines are unavailable through this bounded prefix.
-        max_lines: Lines per page. Tail mode default: 1000 (unchanged). Cursor mode
+        max_lines: Lines per page. Tail mode default: 1000. Cursor mode
             default: 200. Clamped to [1, 1000].
 
     Returns:
@@ -351,6 +436,11 @@ def get_training_logs(
         - ``step`` (str): Node name
         - ``logs`` (str): Log output
         - ``lines`` (int): Number of log lines in this response
+        - ``incomplete`` (bool): *Tail mode only, when true.* Present when the newest
+          log record reached the 1 MiB read cap, so its newest bytes may have been
+          omitted.
+        - ``warning`` (str): *Tail mode only, when incomplete.* Advises checking the
+          full record with ``kubectl logs``.
         - ``next_offset`` (int): *Cursor mode only.* Echo as ``since_line`` next call.
         - ``total_lines`` (int): *Cursor mode only.* Complete lines collected; a lower
           bound on the full log size when ``truncated_by_guardrail`` is true.
@@ -398,7 +488,12 @@ def get_training_logs(
 
         client = get_trainer_client_for_namespace(namespace)
         log_lines, _fallback_was_used, truncated, availability_hint = _collect_log_lines(
-            client, name, step, namespace, cursor_mode=since_line is not None
+            client,
+            name,
+            step,
+            namespace,
+            cursor_mode=since_line is not None,
+            tail_lines=_effective_max,
         )
 
         if since_line is not None and _fallback_was_used and (log_lines or truncated):
@@ -418,19 +513,25 @@ def get_training_logs(
                 result["data"]["next_steps"] = [availability_hint]
             return result
 
-        # ── Tail mode (unchanged) ─────────────────────────────────────────────
+        # ── Tail mode ─────────────────────────────────────────────────────────
         if len(log_lines) > _effective_max:
             log_lines = log_lines[-_effective_max:]
 
         logs = "\n".join(log_lines)
         sanitized = truncate_log_output(logs)
 
-        data = {
+        data: dict[str, Any] = {
             "job": name,
             "step": step,
             "logs": sanitized,
             "lines": len(sanitized.splitlines()) if sanitized else 0,
         }
+        if truncated:
+            data["incomplete"] = True
+            data["warning"] = (
+                f"The newest log record reached the {MAX_TAIL_LOG_BYTES}-byte read cap, so its "
+                "newest bytes may have been omitted. Use kubectl logs to inspect the full record."
+            )
         if availability_hint:
             data["next_steps"] = [availability_hint]
 
