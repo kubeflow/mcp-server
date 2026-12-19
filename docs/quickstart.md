@@ -10,9 +10,9 @@ for the security model and RBAC YAML see [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 | Requirement | Notes |
 |-------------|-------|
-| **Python** 3.10 – 3.12 | Python 3.13 is not yet supported; check the [compatibility matrix](../README.md#requirements) for exact SDK versions |
+| **Python** 3.10 – 3.12 | Python 3.13 is not yet supported; check the [compatibility matrix](../README.md#compatibility) for exact SDK versions |
 | **Kubernetes** ≥ 1.27 | `kubectl` configured and pointing at your cluster (`kubectl cluster-info`) |
-| **Kubeflow Trainer** | Version depends on the MCP server release, see the [compatibility matrix](../README.md#requirements). CRD must be installed; verify with `kubectl get crd trainjobs.trainer.kubeflow.org` |
+| **Kubeflow Trainer** | Version depends on the MCP server release, see the [compatibility matrix](../README.md#compatibility). CRD must be installed; verify with `kubectl get crd trainjobs.trainer.kubeflow.org` |
 | **MCP client** | Cursor, Claude Code, VS Code, or any client that speaks MCP |
 
 > **Note:** The server itself does not need GPU resources — only the training jobs it submits do.
@@ -191,7 +191,7 @@ Config file locations searched in order:
 3. `~/.kubeflow-mcp.yml`
 4. `~/.config/kubeflow-mcp/config.yaml`
 
-For the full environment variable reference see the [README env vars table](../README.md#run-with-docker).
+For the full environment variable reference see the [README env vars table](../README.md#cli-reference-kubeflow-mcp-serve).
 
 ### Persona selection
 
@@ -360,7 +360,7 @@ make inspector
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | `"kubernetes": false` in `health_check` | Server cannot reach the K8s API | Check `kubectl cluster-info`; verify kubeconfig or ServiceAccount permissions |
-| `Trainer CRD not found` | Kubeflow Trainer not installed or wrong version | Install the Trainer version the [compatibility matrix](../README.md#requirements) lists for your MCP server release |
+| `Trainer CRD not found` | Kubeflow Trainer not installed or wrong version | Install the Trainer version the [compatibility matrix](../README.md#compatibility) lists for your MCP server release |
 | `/ready` returns `503` (`{"status": "not_ready"}`) | A client module failed to load or a packaged resource file is missing | Check server logs; reinstall the package if a resource file is missing |
 | Agent has no tool for submitting a job | Persona is `readonly` | Set `KUBEFLOW_MCP_PERSONA=data-scientist` or higher |
 | `"was not created by MCP"` when deleting | Job was not submitted through MCP tools | Use `platform-admin` persona, or re-create the job via MCP tools |
