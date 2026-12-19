@@ -28,9 +28,9 @@ read fails, the SDK status is preserved. A wait response with `reached=false` is
 | ErrImagePull / ImagePullBackOff | Image not found or auth failed | Verify image name, check `image_pull_secrets` parameter |
 | NCCL timeout | Multi-node communication failure | Pass `env={"NCCL_TIMEOUT": "1800"}`, try gloo backend, check network |
 | 403 Forbidden (HuggingFace) | Gated model, no token | Accept model license, pass `hf_token` |
-| Read-only file system | Platform with read-only root FS | Add emptyDir volumes (see trainer://guides/platform-fixes) |
+| Read-only file system | Platform with read-only root FS | Add emptyDir volumes (see references/platform-fixes.md) |
 | Permission denied /.local (at runtime) | Read-only root filesystem | Add dot-local emptyDir volume |
-| Permission denied /.local (during packages install) | run_custom_training pre-script restriction | Do NOT use `packages` parameter. See Workaround #4 in trainer://guides/platform-fixes |
+| Permission denied /.local (during packages install) | run_custom_training pre-script restriction | Do NOT use `packages` parameter. See Workaround #4 in references/platform-fixes.md |
 | ProcessGroupNCCL...no GPUs | torchtune on CPU cluster | Use `run_custom_training()` with gloo backend instead |
 | BackOff (crash loop) | Container keeps crashing | Check `get_training_logs()` for the root error |
 | Script syntax error | Invalid Python in `run_custom_training` | Script is wrapped into function body — no top-level indentation errors, no `if __name__` guards |
@@ -173,7 +173,7 @@ Some runtimes enforce `num_nodes=1` via webhook. Check `get_runtime()` before re
 
 ### fine_tune() Does Not Support env Parameter
 
-The `env` parameter is not available on `fine_tune()`. If you need custom environment variables, use `run_custom_training()` with a LoRA script instead (see trainer://guides/training-patterns).
+The `env` parameter is not available on `fine_tune()`. If you need custom environment variables, use `run_custom_training()` with a LoRA script instead (see references/training-patterns.md).
 
 ### fine_tune() Repo Existence Check Needs HF_TOKEN
 
