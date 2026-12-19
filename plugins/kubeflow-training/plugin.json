@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "kubeflow-training",
+  "version": "0.1.0",
+  "displayName": "Kubeflow Training",
+  "description": "Train and fine-tune models on Kubernetes with Kubeflow Trainer through the Kubeflow MCP server.",
+  "author": {
+    "name": "Kubeflow Authors",
+    "url": "https://github.com/kubeflow/mcp-server"
+  },
+  "homepage": "https://github.com/kubeflow/mcp-server",
+  "repository": "https://github.com/kubeflow/mcp-server",
+  "license": "Apache-2.0",
+  "keywords": [
+    "kubeflow",
+    "trainer",
+    "distributed-training",
+    "fine-tuning",
+    "lora",
+    "qlora",
+    "kubernetes"
+  ]
+}

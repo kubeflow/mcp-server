@@ -90,7 +90,7 @@ For `run_custom_training()` or `run_container_training()`, pass `env` directly:
 }
 ```
 
-For `fine_tune()`: the `env` parameter is NOT supported. If you need NCCL tuning, use `run_custom_training()` with a LoRA script and pass env vars there (see trainer://guides/training-patterns).
+For `fine_tune()`: the `env` parameter is NOT supported. If you need NCCL tuning, use `run_custom_training()` with a LoRA script and pass env vars there (see references/training-patterns.md).
 
 ## OpenShift SCC Workarounds
 

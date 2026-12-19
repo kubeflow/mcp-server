@@ -107,4 +107,4 @@ Call `get_runtime("<runtime>", include_packages=True)` first — do NOT duplicat
 - Forgetting `token=hf_token` for gated models (Llama, Mistral, Gemma)
 - Missing `pad_token` causes silent training failures
 - `device_map="auto"` breaks DDP multi-GPU training
-- Not adding emptyDir volumes on read-only filesystems (see trainer://guides/platform-fixes)
+- Not adding emptyDir volumes on read-only filesystems (see references/platform-fixes.md)

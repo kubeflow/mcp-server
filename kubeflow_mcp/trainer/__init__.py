@@ -311,15 +311,15 @@ CLIENT_TOOL_ANNOTATIONS: dict[str, dict] = {
 
 CLIENT_RESOURCES: dict[str, tuple[str, str]] = {
     "trainer://guides/training-patterns": (
-        "resources/training-patterns.md",
+        "skills/kubeflow-training/references/training-patterns.md",
         "Distributed training and LoRA code patterns.",
     ),
     "trainer://guides/platform-fixes": (
-        "resources/platform-fixes.md",
+        "skills/kubeflow-training/references/platform-fixes.md",
         "Platform-specific volume and toleration guidance.",
     ),
     "trainer://guides/troubleshooting": (
-        "resources/troubleshooting.md",
+        "skills/kubeflow-training/references/troubleshooting.md",
         "Error-to-fix tables, diagnostics, known limitations.",
     ),
 }

@@ -383,7 +383,7 @@ make inspector
 | Script syntax error | Invalid Python in `run_custom_training` | Script body is wrapped into a function — no top-level indentation, no `if __name__` guards |
 
 For GPU memory sizing, batch size guidance, and additional scheduling parameters see
-[`kubeflow_mcp/trainer/resources/troubleshooting.md`](../kubeflow_mcp/trainer/resources/troubleshooting.md).
+[`plugins/kubeflow-training/skills/kubeflow-training/references/troubleshooting.md`](../plugins/kubeflow-training/skills/kubeflow-training/references/troubleshooting.md).
 
 ---
 

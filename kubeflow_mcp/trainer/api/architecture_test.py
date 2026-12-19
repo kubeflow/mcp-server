@@ -427,15 +427,15 @@ class TestResourceLoading:
         assert len(CLIENT_RESOURCES) == 3
 
     def test_resource_files_exist(self):
-        from pathlib import Path
-
         import kubeflow_mcp.trainer as trainer_module
+        from kubeflow_mcp.core.resources import resolve_resource_path
 
-        base = Path(trainer_module.__file__).parent
         for uri, (filename, _desc) in CLIENT_RESOURCES.items():
-            path = base / filename
-            assert path.exists(), f"Resource file missing: {path} (URI: {uri})"
-            content = path.read_text()
+            path = resolve_resource_path(trainer_module.__file__, filename)
+            assert path is not None and path.exists(), (
+                f"Resource file missing: {filename} (URI: {uri})"
+            )
+            content = path.read_text(encoding="utf-8")
             assert len(content) > 50, f"Resource file too small: {path}"
 
     def test_resource_uris_use_trainer_scheme(self):

@@ -1,4 +1,12 @@
 {
   "name": "kubeflow-mcp",
-  "plugins": []
+  "plugins": [
+    {
+      "name": "kubeflow-training",
+      "source": {"source": "local", "path": "./plugins/kubeflow-training"},
+      "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+      "category": "data-science",
+      "description": "Train and fine-tune models on Kubernetes with Kubeflow Trainer through the Kubeflow MCP server."
+    }
+  ]
 }

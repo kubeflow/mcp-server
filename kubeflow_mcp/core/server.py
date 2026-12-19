@@ -598,8 +598,12 @@ def create_server(  # noqa: C901
 
         logger.info(f"Full mode: registered {registered} tools")
 
-    # Register MCP resources from client modules (all resources, always)
+    # Register MCP resources from client modules and the Agent Skills catalog
+    # (all resources and skills, always).
+    from kubeflow_mcp.core.skills import register_skills
+
     resources_ready = register_resources(mcp, loaded_modules)
-    register_probe_routes(mcp, is_ready=clients_ready and resources_ready)
+    skills_ready = register_skills(mcp)
+    register_probe_routes(mcp, is_ready=clients_ready and resources_ready and skills_ready)
 
     return mcp
