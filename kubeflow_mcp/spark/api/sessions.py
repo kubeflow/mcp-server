@@ -63,6 +63,14 @@ _MAX_EXECUTORS = 100
 _MAX_TIMEOUT = 3600
 _MAX_CONNECT_TIMEOUT = 3600
 
+# Spark's UnifiedMemoryManager refuses to start a driver or executor JVM with less
+# than 1.5 times its 300 MiB reserved memory, so a smaller session never becomes
+# Ready and create_spark_session would wait out its whole timeout.
+_MIN_SPARK_MEMORY_MIB = 450
+# The SDK reads every memory suffix as binary and passes a bare number through,
+# which Spark reads as MiB.
+_MEMORY_EXPONENTS = {"k": 10, "m": 20, "g": 30, "t": 40, "p": 50, "e": 60}
+
 # ``spark_conf`` is forwarded to the SDK verbatim, so these keys would let a
 # caller change *what runs and as whom* — a different image, a different service
 # account, a namespace outside the allowlist, or host mounts and secrets — none
@@ -208,6 +216,7 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
         )
     for key, value in (resources or {}).items():
         valid = False
+        memory_mib: float | None = None
         try:
             if not isinstance(value, str):
                 raise ValueError("resource quantities must be strings")
@@ -228,6 +237,10 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
                         and amount > 0
                         and (match[2] is not None or "." not in match[1])
                     )
+                    if valid:
+                        suffix = (match[2] or "").lower()
+                        exponent = _MEMORY_EXPONENTS[suffix[0]] if suffix else 20
+                        memory_mib = amount * 2 ** (exponent - 20)
         except (ValueError, OverflowError):
             pass
         if not valid:
@@ -235,6 +248,13 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
                 error=f"Invalid {field}.{key}: {value!r}. "
                 "Use positive CPU (at most 1024 cores) and memory such as '512Mi' or '2Gi'.",
                 error_code=ErrorCode.VALIDATION_ERROR,
+            )
+        if memory_mib is not None and memory_mib < _MIN_SPARK_MEMORY_MIB:
+            return ToolError(
+                error=f"{field}.memory {value!r} is below Spark's minimum of "
+                f"{_MIN_SPARK_MEMORY_MIB}Mi; the JVM would refuse to start.",
+                error_code=ErrorCode.VALIDATION_ERROR,
+                hint="Use at least '512Mi', the SDK default.",
             )
     return None
 

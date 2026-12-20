@@ -39,6 +39,8 @@ create_spark_session(
 ```
 
 - Omit `num_executors` / resources to use operator defaults.
+- Driver and executor memory must be at least `450Mi`: Spark refuses to start a
+  JVM with less, so the tool rejects it before preview.
 - CPU and memory must be positive. The SDK rounds fractional CPU up to whole
   cores (for example `500m` becomes `1`); the preview shows that effective CPU value.
 - GPUs and other extended resources are not supported by this MCP session path.
