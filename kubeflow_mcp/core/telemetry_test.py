@@ -639,3 +639,101 @@ async def test_traceparent_in_request_meta_reaches_tool_audit_log(meta, expected
 
     audit = [e for e in get_log_buffer() if e["message"] == "tool_call"][-1]
     assert audit.get("trace_id") == expected_trace_id
+
+
+def test_audit_wrap_redacts_inline_credentials_in_args_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Span args_preview redacts embedded secrets while passing raw kwargs to the tool."""
+    import kubeflow_mcp.core.server as server_mod
+
+    span = _FakeSpan()
+    tracer = _FakeTracer(span)
+    breaker = _FakeBreaker()
+    monkeypatch.setattr(server_mod, "_rate_limiter", None)
+    monkeypatch.setattr(server_mod, "with_correlation_id", lambda: "cid-redact")
+    monkeypatch.setattr(server_mod, "get_effective_persona", lambda: "ml-engineer")
+    monkeypatch.setattr(server_mod, "get_tracer", lambda _name: tracer)
+    monkeypatch.setattr(server_mod, "get_breaker", lambda _tool: breaker)
+
+    received: dict[str, object] = {}
+
+    def sample_tool(**kwargs: object) -> dict[str, bool]:
+        received.update(kwargs)
+        return {"ok": True}
+
+    wrapped = _audit_wrap(sample_tool)
+    wrapped(
+        script="import os\nHF_TOKEN=hf_supersecret123\nprint('ok')",
+        header="Authorization: Bearer eyJsecret",
+    )
+
+    preview = json.loads(str(span.attributes["tool.args_preview"]))
+    assert preview["script"] == "import os\nHF_TOKEN=***\nprint('ok')"
+    assert preview["header"] == "Authorization: ***"
+    assert "hf_supersecret123" not in str(span.attributes["tool.args_preview"])
+    assert "eyJsecret" not in str(span.attributes["tool.args_preview"])
+    # Underlying tool still receives the caller's original arguments unchanged.
+    assert received["script"] == "import os\nHF_TOKEN=hf_supersecret123\nprint('ok')"
+    assert received["header"] == "Authorization: Bearer eyJsecret"
+
+
+def test_audit_wrap_masks_sensitive_keys_and_nested_values_in_args_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Span args_preview masks sensitive dict keys and inline secrets in nested lists/dicts."""
+    import kubeflow_mcp.core.server as server_mod
+
+    span = _FakeSpan()
+    tracer = _FakeTracer(span)
+    breaker = _FakeBreaker()
+    monkeypatch.setattr(server_mod, "_rate_limiter", None)
+    monkeypatch.setattr(server_mod, "with_correlation_id", lambda: "cid-nested")
+    monkeypatch.setattr(server_mod, "get_effective_persona", lambda: "ml-engineer")
+    monkeypatch.setattr(server_mod, "get_tracer", lambda _name: tracer)
+    monkeypatch.setattr(server_mod, "get_breaker", lambda _tool: breaker)
+
+    def sample_tool(**_kwargs: object) -> dict[str, bool]:
+        return {"ok": True}
+
+    wrapped = _audit_wrap(sample_tool)
+    wrapped(
+        api_key="sk-secret",
+        config={"note": "password=hunter2"},
+        items=["token=abc123", {"client_secret": "shh"}],
+    )
+
+    preview_raw = str(span.attributes["tool.args_preview"])
+    preview = json.loads(preview_raw)
+    assert preview == {
+        "api_key": "***",
+        "config": {"note": "password=***"},
+        "items": ["token=***", {"client_secret": "***"}],
+    }
+    for secret in ("sk-secret", "hunter2", "abc123", "shh"):
+        assert secret not in preview_raw
+
+
+def test_audit_wrap_preserves_safe_args_in_args_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-sensitive arguments remain visible in tool.args_preview."""
+    import kubeflow_mcp.core.server as server_mod
+
+    span = _FakeSpan()
+    tracer = _FakeTracer(span)
+    breaker = _FakeBreaker()
+    monkeypatch.setattr(server_mod, "_rate_limiter", None)
+    monkeypatch.setattr(server_mod, "with_correlation_id", lambda: "cid-safe")
+    monkeypatch.setattr(server_mod, "get_effective_persona", lambda: "readonly")
+    monkeypatch.setattr(server_mod, "get_tracer", lambda _name: tracer)
+    monkeypatch.setattr(server_mod, "get_breaker", lambda _tool: breaker)
+
+    def sample_tool(**_kwargs: object) -> dict[str, bool]:
+        return {"ok": True}
+
+    wrapped = _audit_wrap(sample_tool)
+    wrapped(namespace="ml-team", max_lines=100)
+
+    preview = json.loads(str(span.attributes["tool.args_preview"]))
+    assert preview == {"namespace": "ml-team", "max_lines": 100}
