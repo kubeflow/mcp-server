@@ -421,6 +421,60 @@ def test_unknown_policy_risk_fails_closed(write_policy_yaml, key, risk):
     assert str(policy_path) in str(exc_info.value)
 
 
+@pytest.mark.parametrize("key", ["allow", "deny"])
+def test_unknown_policy_tool_name_fails_closed(write_policy_yaml, key):
+    policy_path = write_policy_yaml(f"policy:\n  {key}: [delete_training_jo]\n")
+
+    with pytest.raises(
+        PolicyFileError,
+        match=r"unknown tool 'delete_training_jo'.*Valid tools:.*delete_training_job",
+    ) as exc_info:
+        _load_policy_file()
+    assert str(policy_path) in str(exc_info.value)
+
+
+def test_unknown_persona_tool_name_fails_closed(write_policy_yaml):
+    policy_path = write_policy_yaml("personas:\n  my-role:\n    tools: [fine_tun, list_runtimes]\n")
+
+    with pytest.raises(
+        PolicyFileError,
+        match=r"unknown tool 'fine_tun' in 'personas\.my-role\.tools'.*Valid tools:.*fine_tune",
+    ) as exc_info:
+        _load_policy_file()
+    assert str(policy_path) in str(exc_info.value)
+
+
+@pytest.mark.parametrize("entry", ["category:planning", "risk:destructive", "delete_*", "*"])
+def test_persona_tool_patterns_fail_closed(write_policy_yaml, entry):
+    policy_path = write_policy_yaml(f"personas:\n  my-role:\n    tools: ['{entry}']\n")
+
+    with pytest.raises(
+        PolicyFileError,
+        match=r"tool patterns are not supported in 'personas\.my-role\.tools'",
+    ) as exc_info:
+        _load_policy_file()
+    assert str(policy_path) in str(exc_info.value)
+
+
+def test_known_tool_names_and_globs_are_accepted(write_policy_yaml):
+    write_policy_yaml(
+        "policy:\n"
+        "  allow: [fine_tune, delete_*, category:planning, risk:destructive]\n"
+        "  deny: [delete_training_job]\n"
+        "personas:\n"
+        "  my-role:\n"
+        "    tools: [fine_tune, list_runtimes]\n"
+    )
+
+    assert _load_policy_file() == {
+        "policy": {
+            "allow": ["fine_tune", "delete_*", "category:planning", "risk:destructive"],
+            "deny": ["delete_training_job"],
+        },
+        "personas": {"my-role": {"tools": ["fine_tune", "list_runtimes"]}},
+    }
+
+
 def test_well_formed_policy_file_is_unchanged(write_policy_yaml):
     write_policy_yaml(
         "policy:\n"
