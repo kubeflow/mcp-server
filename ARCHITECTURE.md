@@ -31,7 +31,8 @@ Orchestrator Agent
                        │  Kubeflow SDK
                        ▼
                Trainer (23 tools) · Spark (5 tools, SparkConnect sessions)
-               Optimizer (17 tools, Katib experiments) · Hub stub
+               Optimizer (17 tools, Katib experiments) · Pipelines (14 tools)
+               Hub stub
                        │
                        ▼
                Kubernetes / Kubeflow Trainer v2
