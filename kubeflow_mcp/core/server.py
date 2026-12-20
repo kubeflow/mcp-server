@@ -25,6 +25,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Collection
 from typing import Any
 
 from fastmcp import FastMCP
@@ -329,17 +330,31 @@ TOOL ACCESS (semantic mode):
 }
 
 
-def _derive_tier(full_text: str, tier: str, allowed: set[str] | None = None) -> str:
+def _derive_tier(
+    full_text: str,
+    tier: str,
+    allowed: set[str] | None = None,
+    resource_schemes: Collection[str] | None = None,
+) -> str:
     """Derive compact/minimal instruction content from full tier.
 
     ``allowed`` limits the minimal tier's tool list to the persona's tools
-    (``None`` means unrestricted).
+    (``None`` means unrestricted). ``resource_schemes`` overrides the MCP
+    resource URI prefixes stripped in compact mode (defaults to all
+    ``CLIENT_MODULES`` schemes so non-MCP URIs like ``hf://`` are kept).
     """
     if tier == "full":
         return full_text
     if tier == "compact":
+        schemes = (
+            tuple(resource_schemes)
+            if resource_schemes is not None
+            else tuple(f"{name}://" for name in CLIENT_MODULES)
+        )
         return "\n".join(
-            line for line in full_text.splitlines() if line.strip() and "trainer://" not in line
+            line
+            for line in full_text.splitlines()
+            if line.strip() and not any(scheme in line for scheme in schemes)
         )
     tools = re.findall(r"\b(\w+)\(", full_text)
     if allowed is not None:
@@ -416,20 +431,27 @@ def _build_server_instructions(
     if allowed is None:
         allowed = get_allowed_tools(persona)
 
+    resource_lines = []
+    resource_schemes: set[str] = {f"{name}://" for name in CLIENT_MODULES}
+    for module in loaded_modules.values():
+        for uri, (_, desc) in getattr(module, "CLIENT_RESOURCES", {}).items():
+            resource_lines.append(f"- {uri} -> {desc}")
+            if "://" in uri:
+                resource_schemes.add(f"{uri.split('://', 1)[0]}://")
+
     fragments = []
     for module in loaded_modules.values():
         instruction_sections = getattr(module, "INSTRUCTION_SECTIONS", {})
         for section_name in sections:
             section = instruction_sections.get(section_name, {})
             full_text = section.get("full", "")
-            derived = _derive_tier(full_text, tier, allowed) if full_text else ""
+            derived = (
+                _derive_tier(full_text, tier, allowed, resource_schemes=resource_schemes)
+                if full_text
+                else ""
+            )
             if derived:
                 fragments.append(derived)
-
-    resource_lines = []
-    for module in loaded_modules.values():
-        for uri, (_, desc) in getattr(module, "CLIENT_RESOURCES", {}).items():
-            resource_lines.append(f"- {uri} -> {desc}")
 
     result = _GLOBAL_HEADER
     tool_access = _DYNAMIC_MODE_TOOL_ACCESS.get(mode)

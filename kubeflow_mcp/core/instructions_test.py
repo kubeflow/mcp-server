@@ -91,3 +91,63 @@ def test_lifecycle_guidance_reaches_personas_with_lifecycle_tools():
     }
     ml = _build_server_instructions(_modules(), "ml-engineer", "full")
     assert _optimizer_tools_named(ml) <= get_allowed_tools("ml-engineer")
+
+
+def test_compact_tier_strips_all_client_resource_refs_but_keeps_hf_uris() -> None:
+    """Compact tier drops MCP client resource URIs across all clients, not only trainer://."""
+    from kubeflow_mcp.core.server import CLIENT_MODULES, _derive_tier
+
+    loaded = {
+        client_name: importlib.import_module(CLIENT_MODULES[client_name])
+        for client_name in ("trainer", "optimizer", "spark", "pipelines")
+    }
+
+    instructions = _build_server_instructions(loaded, "platform-admin", "compact")
+
+    assert "RESOURCES (read on demand):" not in instructions
+    for scheme in ("trainer://", "optimizer://", "spark://", "pipelines://"):
+        assert scheme not in instructions
+    assert "hf://" in instructions
+
+    sample = (
+        "Use katib_pre_flight() first.\n"
+        "- Read optimizer://guides/hpo-patterns for algorithm selection guide\n"
+        "- Read spark://guides/troubleshooting for SparkConnect error-to-fix tables\n"
+        "- Read pipelines://guides/authoring before writing pipeline code\n"
+        "- URI formats: fine_tune() requires hf:// prefix for model/dataset"
+    )
+    compact = _derive_tier(sample, "compact")
+    assert "optimizer://" not in compact
+    assert "spark://" not in compact
+    assert "pipelines://" not in compact
+    assert "hf://" in compact
+    assert "Use katib_pre_flight() first." in compact
+
+
+def test_compact_tier_strips_custom_client_resource_schemes() -> None:
+    """Compact tier also strips custom schemes declared in a loaded module's CLIENT_RESOURCES."""
+    from types import SimpleNamespace
+
+    custom_module = SimpleNamespace(
+        CLIENT_RESOURCES={
+            "customclient://guides/intro": ("resources/intro.md", "Custom intro guide."),
+        },
+        INSTRUCTION_SECTIONS={
+            "planning": {
+                "full": (
+                    "CUSTOM RULES:\n"
+                    "- Run custom_step() first\n"
+                    "- Read customclient://guides/intro for details\n"
+                    "- Pass hf://model-id to custom_step()"
+                )
+            }
+        },
+    )
+
+    instructions = _build_server_instructions(
+        {"custom": custom_module}, "platform-admin", "compact"
+    )
+
+    assert "Run custom_step() first" in instructions
+    assert "customclient://" not in instructions
+    assert "hf://model-id" in instructions
