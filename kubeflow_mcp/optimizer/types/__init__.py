@@ -264,10 +264,11 @@ def experiment_phase(status: dict[str, Any]) -> str:
 
 
 def conditions_to_list(status: dict[str, Any]) -> list[dict[str, Any]]:
-    """Serialize ``status.conditions`` from an Experiment CR.
+    """Serialize ``status.conditions`` from an Experiment or Suggestion CR.
 
     Conditions carry the reason an experiment failed or stalled, which is the
-    detail agents need and which ``OptimizationJob`` drops entirely.
+    detail agents need and which ``OptimizationJob`` drops entirely. When the
+    algorithm rejects its settings, only the Suggestion's message says why.
     """
     return [
         {
@@ -363,10 +364,7 @@ def suggestion_to_dict(item: dict[str, Any]) -> dict[str, Any]:
         "algorithm": (spec.get("algorithm") or {}).get("algorithmName"),
         "requests": spec.get("requests"),
         "suggestion_count": status.get("suggestionCount"),
-        "conditions": [
-            {"type": c.get("type"), "status": c.get("status"), "reason": c.get("reason")}
-            for c in (status.get("conditions") or [])
-        ],
+        "conditions": conditions_to_list(status),
     }
 
 
