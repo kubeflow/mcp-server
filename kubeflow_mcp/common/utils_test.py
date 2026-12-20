@@ -32,6 +32,8 @@ from kubeflow_mcp.common.utils import (
     PIPELINES_NAMESPACE_ENV,
     PIPELINES_TOKEN_ENV,
     PIPELINES_URL_ENV,
+    SEMANTIC_NAMESPACE_ENV,
+    SEMANTIC_SERVER_URL_ENV,
     _get_api_client,
     get_core_v1_api,
     get_custom_objects_api,
@@ -39,6 +41,9 @@ from kubeflow_mcp.common.utils import (
     get_optimizer_effective_namespace,
     get_pipelines_client,
     get_pipelines_effective_namespace,
+    get_semantic_effective_namespace,
+    get_semantic_model_ownership,
+    get_semantic_server_url,
     get_spark_session_ownership,
     get_trainer_client_for_namespace,
     get_trainer_effective_namespace,
@@ -473,3 +478,65 @@ def test_optimizer_namespace_resolves_without_building_an_sdk_client():
     ):
         assert get_optimizer_effective_namespace(None) == "kube-default"
         assert get_optimizer_effective_namespace("explicit") == "explicit"
+
+
+class TestSemanticHelpers:
+    def test_effective_namespace_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(SEMANTIC_NAMESPACE_ENV, raising=False)
+        with patch(
+            "kubeflow_mcp.common.utils.get_default_kubeconfig_namespace",
+            return_value="kube-default",
+        ):
+            assert get_semantic_effective_namespace("explicit") == "explicit"
+            assert get_semantic_effective_namespace(None) == "kube-default"
+            monkeypatch.setenv(SEMANTIC_NAMESPACE_ENV, " analytics ")
+            assert get_semantic_effective_namespace(None) == "analytics"
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("", None),
+            ("   ", None),
+            ("http://semantic-server.kubeflow:8080", "http://semantic-server.kubeflow:8080"),
+            ("https://semantic.example.com/api/", "https://semantic.example.com/api"),
+            ("HTTPS://semantic.example.com/api/", "https://semantic.example.com/api"),
+            ("file:///etc/passwd", None),
+            ("ftp://semantic.example.com", None),
+            ("https://user:pass@semantic.example.com", None),
+            ("https://semantic.example.com?x=1", None),
+            ("https://semantic.example.com#frag", None),
+            ("https://semantic.example.com/with space", None),
+            ("https://[broken", None),
+            ("http://semantic.example.com:abc", None),
+        ],
+    )
+    def test_server_url_validation(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str, expected: str | None
+    ) -> None:
+        monkeypatch.setenv(SEMANTIC_SERVER_URL_ENV, raw)
+        assert get_semantic_server_url() == expected
+
+    @patch(PATCH_CUSTOM_API)
+    def test_ownership_classification(self, mock_api: MagicMock) -> None:
+        from kubernetes.client.exceptions import ApiException
+
+        mock_api.return_value.get_namespaced_custom_object.return_value = {
+            "metadata": {"labels": {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE}}
+        }
+        assert get_semantic_model_ownership("retail", "analytics") == OWNERSHIP_MANAGED
+
+        mock_api.return_value.get_namespaced_custom_object.return_value = {
+            "metadata": {"labels": {}}
+        }
+        assert get_semantic_model_ownership("retail", "analytics") == OWNERSHIP_UNMANAGED
+
+        mock_api.return_value.get_namespaced_custom_object.side_effect = ApiException(status=404)
+        assert get_semantic_model_ownership("missing", "analytics") == OWNERSHIP_MISSING
+
+        mock_api.return_value.get_namespaced_custom_object.side_effect = ApiException(status=403)
+        with pytest.raises(ApiException):
+            get_semantic_model_ownership("denied", "analytics")
+
+        mock_api.return_value.get_namespaced_custom_object.side_effect = ApiException(status=500)
+        with pytest.raises(ApiException):
+            get_semantic_model_ownership("broken", "analytics")

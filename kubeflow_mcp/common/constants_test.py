@@ -136,6 +136,11 @@ class TestToolPhases:
             "optimizer_optimization",
             "optimizer_monitoring",
             "optimizer_lifecycle",
+            # Semantic Operator phases
+            "semantic_discovery",
+            "semantic_monitoring",
+            "semantic_lifecycle",
+            "semantic_query",
         }
         assert set(TOOL_PHASES.keys()) == expected
 
