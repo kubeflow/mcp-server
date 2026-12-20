@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import ast
 import inspect
+import linecache
+import os
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -27,6 +29,7 @@ from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 from kubernetes.client.exceptions import ApiException
 from tests.common import FAILED, PREVIEW, VALIDATION_ERROR, TestCase, assert_test_case
 
+import kubeflow_mcp.trainer.api.training as training_api
 from kubeflow_mcp.trainer.api.training import (
     _build_fine_tune_config,
     _build_runtime_patch,
@@ -779,6 +782,57 @@ class TestRunCustomTrainingConfirmed:
 
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
+    def test_generated_script_is_inspectable_then_cleaned_up(
+        self, mock_client_fn, _ns, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(training_api, "_get_script_dir", lambda: str(tmp_path))
+        mock_client = MagicMock()
+
+        def train(**kwargs):
+            func = kwargs["trainer"].func
+            path = func.__code__.co_filename
+            assert "print('hello')" in inspect.getsource(func)
+            assert os.path.exists(path)
+            assert path in linecache.cache
+            return "custom-train-abc"
+
+        mock_client.train.side_effect = train
+        mock_client_fn.return_value = mock_client
+
+        result = run_custom_training(script="print('hello')", confirmed=True)
+
+        assert result["success"] is True
+        path = next(tmp_path.glob("_mcp_train_*.py"), None)
+        assert path is None
+        assert not any(name.startswith("_mcp_train_") for name in os.listdir(tmp_path))
+        assert all(str(tmp_path) not in key for key in linecache.cache)
+
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_generated_script_is_cleaned_up_when_client_train_raises(
+        self, mock_client_fn, _ns, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(training_api, "_get_script_dir", lambda: str(tmp_path))
+        mock_client = MagicMock()
+
+        def train(**kwargs):
+            func = kwargs["trainer"].func
+            path = func.__code__.co_filename
+            assert "print('hello')" in inspect.getsource(func)
+            assert os.path.exists(path)
+            raise RuntimeError("submission failed")
+
+        mock_client.train.side_effect = train
+        mock_client_fn.return_value = mock_client
+
+        result = run_custom_training(script="print('hello')", confirmed=True)
+
+        assert result["success"] is False
+        assert not list(tmp_path.glob("_mcp_train_*.py"))
+        assert all(str(tmp_path) not in key for key in linecache.cache)
+
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
     def test_env_parameter_passed(self, mock_client_fn, _ns):
         mock_client = MagicMock()
         mock_client.train.return_value = "train-job"
@@ -959,6 +1013,24 @@ def test_make_train_func_inspect_getsource():
 def test_make_train_func_syntax_error():
     with pytest.raises(SyntaxError):
         _make_train_func("def broken(:\n    pass")
+
+
+@pytest.mark.parametrize("failure_target", ["compile", "exec"])
+def test_make_train_func_cleans_up_when_compile_or_exec_fails(
+    failure_target, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(training_api, "_get_script_dir", lambda: str(tmp_path))
+    failure = (
+        SyntaxError("compile failed")
+        if failure_target == "compile"
+        else RuntimeError("exec failed")
+    )
+    monkeypatch.setattr(training_api, failure_target, MagicMock(side_effect=failure), raising=False)
+
+    with pytest.raises(type(failure)):
+        _make_train_func("print('hello')")
+
+    assert not list(tmp_path.glob("_mcp_train_*.py"))
 
 
 def test_make_train_func_args_appear_as_params():
