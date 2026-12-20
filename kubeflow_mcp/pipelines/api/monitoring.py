@@ -321,6 +321,7 @@ def get_pipeline_logs(
     task: str | None = None,
     tail_lines: int = 200,
     namespace: str | None = None,
+    *,
     since_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Get the logs of a pipeline run's task pods.
@@ -335,8 +336,8 @@ def get_pipeline_logs(
         tail_lines: Last lines to read per pod, 1 to 1000. Defaults to 200.
         namespace: K8s namespace. Uses the configured default when omitted.
         since_seconds: Only read logs from the last N seconds. Must be a positive
-            integer. When omitted, Kubernetes returns the usual tail selected by
-            ``tail_lines``.
+            integer. When provided, ``tail_lines`` still caps the number of lines
+            returned per pod. When omitted, Kubernetes returns the usual tail.
 
     Returns:
         dict: Response containing ``pods`` (``task``, ``pod``, ``logs`` or ``error``),
