@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from kubeflow_mcp.common.constants import is_infrastructure_error
 from kubeflow_mcp.pipelines.api.discovery import get_pipeline, list_pipelines
 from kubeflow_mcp.pipelines.conftest import (
     ApiException,
@@ -67,7 +68,7 @@ class TestListPipelines:
         assert result["error_code"] == "VALIDATION_ERROR"
         kfp_client.list_pipelines.assert_not_called()
 
-    @pytest.mark.parametrize("status", [401, 403, 500])
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422, 500])
     @pytest.mark.parametrize("wrapping", ["direct", "cause", "context", "nested"])
     def test_api_error_mapping(self, kfp_client: MagicMock, status: int, wrapping: str) -> None:
         error: Exception = ApiException(status)
@@ -84,9 +85,18 @@ class TestListPipelines:
                 error.__cause__ = cause
         kfp_client.list_pipelines.side_effect = error
         result = list_pipelines()
-        assert result["error_code"] == (
-            "PERMISSION_DENIED" if status in (401, 403) else "SDK_ERROR"
+        expected = (
+            "PERMISSION_DENIED"
+            if status in (401, 403)
+            else "RESOURCE_NOT_FOUND"
+            if status == 404
+            else "VALIDATION_ERROR"
+            if status in (400, 409, 422)
+            else "SDK_ERROR"
         )
+        assert result["error_code"] == expected
+        if status in (400, 401, 403, 404, 409, 422):
+            assert not is_infrastructure_error(result)
 
     def test_subclassed_api_exception_is_still_mapped(self, kfp_client):
         class ForbiddenException(ApiException):
