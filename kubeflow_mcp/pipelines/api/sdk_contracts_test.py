@@ -20,6 +20,7 @@ the tools call, so fix the tools rather than this test.
 """
 
 import inspect
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -72,6 +73,35 @@ class TestPipelinesClient:
         assert "experiment_id" in _params(
             kfp_server_api.ExperimentServiceApi.experiment_service_get_experiment
         )
+
+    def test_backend_exposes_the_pipelines_api(self):
+        # get_pipeline reads client._backend.pipelines_api to sort versions newest first.
+        from kfp.kubeflow_client.backends.kubernetes import KubernetesBackend
+
+        assert isinstance(KubernetesBackend.pipelines_api, property)
+
+    def test_client_keeps_its_backend_at_underscore_backend(self, monkeypatch):
+        # get_pipeline, stop and retry read client._backend; pin where it lives.
+        from kfp.kubeflow_client.api import pipelines_client
+
+        backend = MagicMock()
+        monkeypatch.setattr(pipelines_client, "KubernetesBackend", lambda config: backend)
+        config = KubernetesBackendConfig(base_url=None, user_token=None, namespace="ns")
+
+        assert PipelinesClient(config)._backend is backend
+
+    def test_list_pipeline_versions_accepts_sort_by(self):
+        # The generated API takes **kwargs and rejects unknown ones, so check by calling it.
+        api = kfp_server_api.PipelineServiceApi(api_client=MagicMock())
+
+        api.pipeline_service_list_pipeline_versions(
+            pipeline_id="p-1", page_size=20, sort_by="created_at desc"
+        )
+
+        args, kwargs = api.api_client.call_api.call_args
+        bound = inspect.signature(kfp_server_api.ApiClient.call_api).bind(None, *args, **kwargs)
+        query = bound.arguments["query_params"]
+        assert ("sort_by", "created_at desc") in query
 
 
 class TestModels:

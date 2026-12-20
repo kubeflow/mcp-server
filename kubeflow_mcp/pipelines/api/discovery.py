@@ -19,6 +19,7 @@ from typing import Any
 from kubeflow_mcp.common.types import ToolResponse
 from kubeflow_mcp.common.utils import get_pipelines_client
 from kubeflow_mcp.pipelines.api._common import (
+    _get_pipelines_api,
     page_fields,
     pipelines_error,
     resolve_namespace,
@@ -65,6 +66,25 @@ def list_pipelines(
         return pipelines_error(e, "list pipelines").model_dump()
 
 
+_VERSIONS_SHOWN = 20
+
+
+def _list_newest_versions(client: Any, pipeline: Any) -> Any:
+    """List a pipeline's versions, newest first.
+
+    The backend lists versions oldest first by default and the SDK's
+    ``list_pipeline_versions`` cannot change that, so call the backend service
+    directly, as ``stop_pipeline_run`` does for runs. There is no fallback to the
+    SDK call: it would silently return the oldest versions, the bug this avoids.
+    """
+    api = _get_pipelines_api(client)
+    if api is None:
+        raise RuntimeError("The Kubeflow SDK client has no pipelines API to list versions with")
+    return api.pipeline_service_list_pipeline_versions(
+        pipeline_id=pipeline.pipeline_id, page_size=_VERSIONS_SHOWN, sort_by="created_at desc"
+    )
+
+
 def get_pipeline(
     name: str,
     include_versions: bool = True,
@@ -74,12 +94,13 @@ def get_pipeline(
 
     Args:
         name: Pipeline display name, as shown by ``list_pipelines()``.
-        include_versions: Also return up to 20 versions of the pipeline.
+        include_versions: Also return the pipeline's 20 newest versions, newest first.
         namespace: K8s namespace. Uses the configured default when omitted.
 
     Returns:
         dict: Response containing the pipeline fields, plus ``versions`` and
-        ``versions_has_more`` when ``include_versions`` is true.
+        ``versions_has_more`` (true when older versions were left out) when
+        ``include_versions`` is true.
     """
     name_err = validate_display_name(name, "name")
     if name_err is not None:
@@ -91,9 +112,10 @@ def get_pipeline(
 
     try:
         client = get_pipelines_client(ns)
-        data = pipeline_to_dict(client.get_pipeline(name))
+        pipeline = client.get_pipeline(name)
+        data = pipeline_to_dict(pipeline)
         if include_versions:
-            versions = client.list_pipeline_versions(name, page_size=20)
+            versions = _list_newest_versions(client, pipeline)
             data["versions"] = [
                 pipeline_version_to_dict(v)
                 for v in getattr(versions, "pipeline_versions", None) or []

@@ -161,6 +161,16 @@ def _get_run_api(client: Any) -> Any | None:
     return None
 
 
+def _get_pipelines_api(client: Any) -> Any | None:
+    """Return the pipeline service API from the KubernetesBackend, or None."""
+    backend = getattr(client, "_backend", None)
+    if backend is not None:
+        api = getattr(backend, "pipelines_api", None)
+        if api is not None:
+            return api
+    return None
+
+
 def check_run_namespace(client: Any, run: Any, namespace: str) -> ToolError | None:
     """Verify that a run belongs to the expected namespace via its experiment.
 
