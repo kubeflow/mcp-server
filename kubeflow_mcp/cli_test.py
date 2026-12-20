@@ -47,6 +47,14 @@ def test_status_shows_stubs():
     assert "stub" in result.output
 
 
+def test_agent_command_is_not_registered():
+    # kubeflow_mcp.agents does not exist, so the command could never run.
+    runner = CliRunner()
+    result = runner.invoke(cli, ["agent"])
+    assert result.exit_code == 2
+    assert "No such command 'agent'" in result.output
+
+
 # --- serve: input validation ---
 
 
