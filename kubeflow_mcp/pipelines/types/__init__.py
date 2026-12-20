@@ -41,6 +41,11 @@ def _state(value: Any) -> str | None:
     return str(getattr(value, "value", value)).lower()
 
 
+def is_failed(task: Any) -> bool:
+    """Whether a KFP task detail reports the ``failed`` state."""
+    return _state(getattr(task, "state", None)) == "failed"
+
+
 def _error_message(obj: Any) -> str | None:
     error = getattr(obj, "error", None)
     return getattr(error, "message", None) or None
@@ -149,6 +154,11 @@ def run_to_dict(run: Any, *, include_details: bool = False) -> dict[str, Any]:
             getattr(runtime_config, "parameters", None)
         )
         tasks = getattr(getattr(run, "run_details", None), "task_details", None) or []
+        if len(tasks) > MAX_TASKS:
+            # Only when the cap would cut the list: failed tasks go first so it never
+            # hides the task that broke the run. The sort is stable, so the rest keep
+            # their recorded order.
+            tasks = sorted(tasks, key=lambda task: not is_failed(task))
         data["tasks"] = [_task_to_dict(task) for task in tasks[:MAX_TASKS]]
         data["tasks_truncated"] = len(tasks) > MAX_TASKS
     return data
@@ -237,6 +247,7 @@ __all__ = [
     "MAX_PARAMETER_CHARS",
     "MAX_PARAMETERS",
     "MAX_TASKS",
+    "is_failed",
     "pipeline_to_dict",
     "pipeline_version_to_dict",
     "run_node_ids",
