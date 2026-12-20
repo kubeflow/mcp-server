@@ -73,6 +73,9 @@ All three training tools (`fine_tune`, `run_custom_training`, `run_container_tra
 | `labels` | dict | Extra labels on the TrainJob |
 | `annotations` | dict | Extra annotations on the TrainJob |
 
+Use Kubernetes camelCase inside `tolerations`, `affinity`, `image_pull_secrets` and volumes,
+e.g. `nodeAffinity` and `tolerationSeconds`. Unknown fields are rejected.
+
 **Environment variables (`env`):**
 - `run_custom_training()` and `run_container_training()`: pass `env={"KEY": "VALUE"}` directly
 - `fine_tune()`: does NOT support `env` — if you need env vars, use `run_custom_training()` with a LoRA script instead
