@@ -176,17 +176,19 @@ Requires `kubeflow[spark]` extra.
 | **Sessions** | `create_spark_session`, `delete_spark_session` | Provision and delete MCP-managed SparkConnect sessions |
 | **Monitoring** | `get_spark_session_logs` | Read Spark driver logs |
 
-### Optimizer (`--clients optimizer` — 17 tools)
+### Optimizer (`--clients optimizer` — 19 tools)
 
 Requires Katib v0.19 on the cluster, and the `katib.kubeflow.org/metrics-collector-injection=enabled` label on the experiment namespace.
 
 | Phase | Tools | Description |
 |-------|-------|-------------|
 | **Planning** | `katib_pre_flight` | Check the Experiment CRD, controller readiness, and admission webhooks |
-| **Discovery** | `list_hpo_experiments`, `get_hpo_experiment`, `get_hpo_experiment_status`, `get_trial`, `get_successful_trials`, `list_suggestions` | Browse Katib experiments, trials, and suggestions |
+| **Discovery** | `list_hpo_experiments`, `get_hpo_experiment`, `get_hpo_experiment_status`, `get_trial`, `get_successful_trials`, `rank_trials`, `compare_trials`, `list_suggestions` | Browse experiments and suggestions, rank successful trials and compare selected trials |
 | **Optimization** | `create_hpo_experiment`, `create_hpo_experiment_from_spec` | Create experiments from flat parameters or a full `V1beta1Experiment` manifest |
 | **Monitoring** | `get_hpo_experiment_trials`, `get_best_trial`, `get_suggestion`, `get_hpo_experiment_trial_logs`, `get_hpo_experiment_events` | Follow trials and read the best result, trial logs, and events |
 | **Lifecycle** | `wait_for_hpo_experiment`, `update_hpo_experiment`, `delete_hpo_experiment` | Wait for completion, change the trial budget or parallelism, or delete MCP-managed experiments |
+
+Use `rank_trials(name, top_k=5)` to find the highest-ranked successful trials across the entire experiment. Pass 2 to 20 distinct trial names to `compare_trials(name, trial_names)` to see which hyperparameters changed and how far each score is from the best in that group. See the [HPO guide](kubeflow_mcp/optimizer/resources/hpo-patterns.md#4-results).
 
 Katib has no pause: lowering `parallel_trial_count` makes Katib delete trials, newest first and whatever their state, so `update_hpo_experiment` is destructive and its preview lists those trials. See `optimizer://guides/hpo-patterns`.
 

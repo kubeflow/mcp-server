@@ -40,7 +40,7 @@ class TestModuleExports:
     def test_tools_list_not_empty(self):
         from kubeflow_mcp.optimizer import TOOLS
 
-        assert len(TOOLS) == 17, f"Expected 17 tools, got {len(TOOLS)}"
+        assert len(TOOLS) == 19, f"Expected 19 tools, got {len(TOOLS)}"
 
     def test_all_tools_are_callables(self):
         from kubeflow_mcp.optimizer import TOOLS
@@ -208,7 +208,7 @@ class TestPersonaIntegration:
             tools |= self._resolve_persona_tools(config["inherit"])
         return tools
 
-    def test_readonly_has_12_optimizer_tools(self):
+    def test_readonly_has_14_optimizer_tools(self):
         """readonly gets every read-only optimizer tool except wait_for_hpo_experiment."""
         readonly_tools = self._resolve_persona_tools("readonly")
         optimizer_readonly = {
@@ -218,6 +218,8 @@ class TestPersonaIntegration:
             "get_hpo_experiment_status",
             "get_trial",
             "get_successful_trials",
+            "rank_trials",
+            "compare_trials",
             "list_suggestions",
             "get_hpo_experiment_trials",
             "get_best_trial",
@@ -274,6 +276,8 @@ class TestAnnotationSemantics:
             "get_hpo_experiment_status",
             "get_trial",
             "get_successful_trials",
+            "rank_trials",
+            "compare_trials",
             "list_suggestions",
             "get_hpo_experiment_trials",
             "get_best_trial",

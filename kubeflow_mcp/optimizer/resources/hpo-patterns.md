@@ -71,9 +71,31 @@ the user explicitly wants to wait.
 ### 4. Results
 
 ```
-get_best_trial(name)             # optimal hyperparameters + metrics
-get_successful_trials(name)      # successful trials, for comparison
+get_best_trial(name, namespace=namespace)  # optimal hyperparameters + metrics
+get_successful_trials(name, namespace=namespace)  # successful trials, oldest first
+rank_trials(name, namespace=namespace, top_k=5)
+compare_trials(name, trial_names=["trial-a", "trial-b"], namespace=namespace)
 ```
+
+When calling `rank_trials` or `compare_trials`, reuse the returned `data.namespace`
+in follow-up calls, including `get_best_trial`. Both tools check that the trials
+belong to the experiment UID they read. If ownership cannot be verified, check
+for a recreated experiment or orphaned trials before retrying.
+
+`rank_trials` scores every successful trial before returning the first `top_k` results
+(default 5, maximum 500). It uses the experiment's objective and metric strategy
+(`min`, `max` or `latest`). Ties keep creation order, then trial name. `total` counts
+eligible trials. Check `excluded` for unsuccessful trials and missing or invalid scores.
+
+To rank by a configured additional metric, supply its sorting direction explicitly,
+for example `rank_trials(name, namespace=namespace, metric="loss", direction="minimize")`.
+Sorting does not change how Katib aggregates observations for the metric.
+
+`compare_trials` takes 2 to 20 distinct names from one experiment and preserves
+their order. It shows parameters, metrics, and which parameters vary. The
+`gap_to_best` is the absolute difference from the best objective score **among
+the selected trials**. All tied winners appear in `best_trials`. Trials that
+haven't succeeded or lack a usable score have a null score and gap.
 
 ## `trial_template` — the part that usually goes wrong
 
