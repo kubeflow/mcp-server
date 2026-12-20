@@ -333,14 +333,24 @@ never both. Tested versions are listed under
 The profiles depend on each other, so apply them in this order. Each README has the full steps and
 the checks to run afterwards.
 
+The profiles are applied from, and edited in, a clone of this repository. The pip and Docker
+installs above do not include them:
+
+```bash
+git clone https://github.com/kubeflow/mcp-server.git
+cd mcp-server
+```
+
 1. **Install the operators and CRDs** the profiles need: KAgent, Kubeflow Trainer,
    [Agentgateway](https://agentgateway.dev/docs/kubernetes/latest/documentation/install/),
-   the [OpenTelemetry Operator](https://opentelemetry.io/docs/platforms/kubernetes/operator/)
+   the Prometheus Operator CRDs (`examples/agentgateway` creates a `ServiceMonitor` and a
+   `PodMonitor`), the [OpenTelemetry Operator](https://opentelemetry.io/docs/platforms/kubernetes/operator/)
    and the [Grafana Operator](https://grafana.github.io/grafana-operator/docs/installation/).
 2. **Create the MCP credentials** in the `kagent` namespace as in
    [KAgent step 1](../examples/kagent/README.md#1-create-the-mcp-credentials), and label each
    trusted KAgent caller Deployment with `kubeflow-mcp-client: "true"`. Unlabelled callers are
-   denied.
+   denied. On an existing installation, reuse the current token: the server reads it only at
+   startup, so a new token needs a restart (see [Troubleshooting](#kagent-agentgateway-and-observability-profiles)).
 3. **Apply Agentgateway.** Create its `kubeflow-mcp-upstream-auth` Secret with the **same** token as
    step 2 (see [Agentgateway step 1](../examples/agentgateway/README.md#1-configure-mcp-gateway-authentication)), then:
 
@@ -459,7 +469,7 @@ For the profiles in [Integration examples](#integration-examples):
 |---------|-------|-----|
 | `kubeflow-mcp-http` pod stuck in `CreateContainerConfigError` | `kubeflow-mcp-http-auth` Secret not created before applying | Create the MCP credentials in `kagent` (see [KAgent step 1](../examples/kagent/README.md#1-create-the-mcp-credentials)) |
 | KAgent lists no MCP tools, or its calls time out | `agentgateway` not applied, or the caller pod lacks the `kubeflow-mcp-client: "true"` label | Apply `examples/agentgateway`; label the caller Deployment and wait for its rollout |
-| `HTTP 401` through the gateway | `kubeflow-mcp-upstream-auth` holds a different token from `kubeflow-mcp-http-auth` | Recreate the upstream Secret with the same token; do not generate a second one |
+| `HTTP 401` through the gateway | `kubeflow-mcp-upstream-auth` holds a different token from `kubeflow-mcp-http-auth`, or the server pod started before `kubeflow-mcp-http-auth` changed and still has the old token | Recreate the upstream Secret with the same token, then `kubectl rollout restart deployment/kubeflow-mcp-http -n kagent` |
 | `RemoteMCPServer` not accepted | Gateway not `Programmed=True`, or the route or backend is unresolved | `kubectl get gateway,httproute,agentgatewaybackend,agentgatewaypolicy -n agentgateway-system` |
 | `HTTP 429` from the gateway | The MCP route allows 60 requests per minute with a burst of 20 | Raise the limit in [`examples/agentgateway/mcp-policy.yaml`](../examples/agentgateway/mcp-policy.yaml) for the number of agents you run |
 | No traces in Tempo or Jaeger | The collector uses the `debug` exporter by default | Check for received spans with `kubectl logs -n observability deployment/otel-collector-collector`, then add an OTLP exporter for your trace backend |
