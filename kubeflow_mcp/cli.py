@@ -15,6 +15,7 @@
 """Kubeflow MCP Server CLI."""
 
 import warnings
+from pathlib import Path
 
 import click
 
@@ -97,12 +98,21 @@ def cli() -> None:
     "Ignored for stdio transport.",
 )
 @click.option(
+    "--config",
+    "config_path",
+    default=None,
+    type=click.Path(path_type=Path),
+    help="Path to YAML config file. Falls back to KUBEFLOW_MCP_CONFIG env var, "
+    "then ./.kubeflow-mcp.yaml or ~/.kubeflow-mcp.yaml.",
+)
+@click.option(
     "--otel-endpoint",
     default=None,
     help="OpenTelemetry OTLP HTTP endpoint for tracing. "
     "Falls back to OTEL_EXPORTER_OTLP_ENDPOINT env var, config file.",
 )
 def serve(
+    config_path: Path | None,
     clients: str | None,
     persona: str | None,
     transport: str | None,
@@ -116,12 +126,13 @@ def serve(
 ) -> None:
     """Start the MCP server.
 
-    Options fall back to env vars / config file (~/.kubeflow-mcp.yaml) when
-    not provided on the command line.  See ``kubeflow_mcp.core.config`` for the
-    full precedence chain: CLI flag > env var > config file > built-in default.
+    Options fall back to env vars / config file (~/.kubeflow-mcp.yaml, or
+    --config / KUBEFLOW_MCP_CONFIG) when not provided on the command line.
+    See ``kubeflow_mcp.core.config`` for the full precedence chain: CLI flag >
+    env var > config file > built-in default.
     """
     from kubeflow_mcp.core.auth import build_auth_provider
-    from kubeflow_mcp.core.config import load_config
+    from kubeflow_mcp.core.config import load_config, set_config_path
     from kubeflow_mcp.core.logging import setup_logging
     from kubeflow_mcp.core.policy import PolicyFileError, get_allowed_tools
     from kubeflow_mcp.core.resilience import configure_circuit_breaker
@@ -129,9 +140,10 @@ def serve(
     from kubeflow_mcp.core.telemetry import setup_tracing
 
     try:
-        cfg = load_config()
-    except ValueError as e:
+        cfg = load_config(config_path) if config_path is not None else load_config()
+    except (ValueError, FileNotFoundError) as e:
         raise click.ClickException(str(e)) from e
+    set_config_path(config_path)
 
     clients = clients or ",".join(cfg.server.clients)
     persona = persona or cfg.server.persona

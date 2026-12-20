@@ -184,12 +184,14 @@ logging:
   format: console              # console | json (auto-detected if omitted)
 ```
 
-Config file locations searched in order:
+Config file resolution order:
 
-1. `./.kubeflow-mcp.yaml` (project-local)
-2. `~/.kubeflow-mcp.yaml`
-3. `~/.kubeflow-mcp.yml`
-4. `~/.config/kubeflow-mcp/config.yaml`
+1. `--config <path>` CLI flag
+2. `KUBEFLOW_MCP_CONFIG=<path>` environment variable
+3. `./.kubeflow-mcp.yaml` (project-local)
+4. `~/.kubeflow-mcp.yaml`
+5. `~/.kubeflow-mcp.yml`
+6. `~/.config/kubeflow-mcp/config.yaml`
 
 For the full environment variable reference see the [README env vars table](../README.md#cli-reference-kubeflow-mcp-serve).
 
