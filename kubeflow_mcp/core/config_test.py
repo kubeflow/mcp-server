@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -219,3 +220,129 @@ def test_find_config_file_prefers_project_local_config(tmp_path):
         patch("kubeflow_mcp.core.config.Path.cwd", return_value=tmp_path),
     ):
         assert _find_config_file() == local_config
+
+
+_RESILIENCE_FIELDS = ("rate_limit", "rate_capacity", "cb_failure_threshold", "cb_recovery_timeout")
+_INVALID_RESILIENCE_VALUES = [
+    ("cb_failure_threshold", 2.9),
+    *((field, value) for field in _RESILIENCE_FIELDS for value in (True, False, None)),
+    *((field, float(value)) for field in _RESILIENCE_FIELDS for value in ("nan", "inf", "-inf")),
+]
+
+
+@pytest.fixture
+def clear_resilience_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for field in _RESILIENCE_FIELDS:
+        monkeypatch.delenv(f"KUBEFLOW_MCP_{field.upper()}", raising=False)
+
+
+@pytest.mark.usefixtures("clear_resilience_env")
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        *_INVALID_RESILIENCE_VALUES,
+        ("cb_failure_threshold", "2.0"),
+        *((field, value) for field in _RESILIENCE_FIELDS for value in ("true", "false")),
+    ],
+)
+def test_load_config_rejects_invalid_resilience_values(
+    tmp_path: Path, field: str, value: float | bool | str | None
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump({"resilience": {field: value}}))
+
+    with pytest.raises(ValidationError) as exc:
+        load_config(config_path=config_file)
+    assert exc.value.errors()[0]["loc"] == (field,)
+
+
+@pytest.mark.parametrize(("field", "value"), _INVALID_RESILIENCE_VALUES)
+def test_resilience_config_rejects_invalid_numeric_values(
+    field: str, value: float | bool | None
+) -> None:
+    with pytest.raises(ValidationError) as exc:
+        ResilienceConfig(**{field: value})
+    assert exc.value.errors()[0]["loc"] == (field,)
+
+
+def test_resilience_config_accepts_integral_decimal_string() -> None:
+    threshold = ResilienceConfig(cb_failure_threshold="2.0").cb_failure_threshold
+    assert threshold == 2
+    assert isinstance(threshold, int)
+
+
+@pytest.mark.usefixtures("clear_resilience_env")
+@pytest.mark.parametrize(("threshold", "expected"), [(1, 1), (2.0, 2), (1e20, 10**20), ("2", 2)])
+def test_load_config_preserves_valid_resilience_values(
+    tmp_path: Path, threshold: int | float | str, expected: int
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        yaml.safe_dump(
+            {
+                "resilience": {
+                    "rate_limit": 0.25,
+                    "rate_capacity": 0.5,
+                    "cb_failure_threshold": threshold,
+                    "cb_recovery_timeout": 0,
+                }
+            }
+        )
+    )
+
+    cfg = load_config(config_path=config_file).resilience
+    assert cfg.model_dump() == {
+        "rate_limit": 0.25,
+        "rate_capacity": 0.5,
+        "cb_failure_threshold": expected,
+        "cb_recovery_timeout": 0.0,
+    }
+    assert isinstance(cfg.cb_failure_threshold, int)
+
+
+@pytest.mark.usefixtures("clear_resilience_env")
+def test_load_config_resilience_env_overrides_invalid_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "resilience:\n  rate_limit: null\n  rate_capacity: 0.5\n  cb_failure_threshold: true\n"
+    )
+    monkeypatch.setenv("KUBEFLOW_MCP_RATE_LIMIT", " 1_0.5 ")
+    monkeypatch.setenv("KUBEFLOW_MCP_CB_FAILURE_THRESHOLD", " +1_0 ")
+    monkeypatch.setenv("KUBEFLOW_MCP_CB_RECOVERY_TIMEOUT", "0")
+
+    assert load_config(config_path=config_file).resilience.model_dump() == {
+        "rate_limit": 10.5,
+        "rate_capacity": 0.5,
+        "cb_failure_threshold": 10,
+        "cb_recovery_timeout": 0.0,
+    }
+
+
+@pytest.mark.usefixtures("clear_resilience_env")
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("cb_failure_threshold", "2.0"),
+        ("cb_failure_threshold", "2.9"),
+        ("rate_limit", "nan"),
+        ("rate_capacity", "+inf"),
+        ("cb_recovery_timeout", "-inf"),
+        *(
+            (field, value)
+            for field in _RESILIENCE_FIELDS
+            for value in ("true", "false", "null", "")
+        ),
+    ],
+)
+def test_load_config_rejects_invalid_resilience_env_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.safe_dump({"resilience": {field: 2}}))
+    monkeypatch.setenv(f"KUBEFLOW_MCP_{field.upper()}", value)
+
+    with pytest.raises(ValidationError) as exc:
+        load_config(config_path=config_file)
+    assert exc.value.errors()[0]["loc"] == (field,)
