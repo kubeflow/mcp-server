@@ -131,6 +131,16 @@ class TestGetServerLogs:
             assert f"limit must be >= 1, got {invalid_limit}" in result["error"]
         mock_get_buffer.assert_not_called()
 
+    @pytest.mark.parametrize("invalid_limit", [True, 1.5, "5"])
+    @patch("kubeflow_mcp.core.health.get_log_buffer")
+    def test_reject_non_integer_limit(self, mock_get_buffer: MagicMock, invalid_limit: Any) -> None:
+        result = get_server_logs(limit=invalid_limit)
+
+        assert result["success"] is False
+        assert result["error_code"] == VALIDATION_ERROR
+        assert "limit must be an integer" in result["error"]
+        mock_get_buffer.assert_not_called()
+
     @patch("kubeflow_mcp.core.health.get_log_buffer")
     def test_filter_by_default_level(
         self, mock_get_buffer: MagicMock, sample_logs: list[dict[str, Any]]
