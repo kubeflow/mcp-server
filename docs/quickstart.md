@@ -44,6 +44,8 @@ docker run --rm -p 8000:8000 \
 
 The server listens at `http://localhost:8000/mcp`.
 For in-cluster deployment with Kubernetes manifests see [`examples/kubernetes/`](../examples/kubernetes/).
+To run the server behind KAgent and Agentgateway, with tracing and dashboards, see
+[Integration examples](#integration-examples).
 
 ---
 
@@ -307,6 +309,78 @@ policy:
 
 ---
 
+## Integration examples
+
+[`examples/`](../examples/) has Kustomize profiles for running the server in-cluster behind an
+agent platform, with tracing and dashboards. Use [`examples/kubernetes/`](../examples/kubernetes/)
+for a standalone server; use the profiles below when agents reach the server through KAgent and
+Agentgateway.
+
+| Profile | Use it to | Needs |
+|---------|-----------|-------|
+| [`kagent`](../examples/kagent/README.md) | Register the server with KAgent as a `RemoteMCPServer` over Streamable HTTP | KAgent, Kubeflow Trainer, the `agentgateway` profile |
+| [`agentgateway`](../examples/agentgateway/README.md) | Route agent traffic to the server through Agentgateway, with a rate limit and a NetworkPolicy that admits only labelled callers | Agentgateway, Gateway API CRDs, Prometheus Operator CRDs |
+| [`kagent-observability`](../examples/kagent-observability/README.md) | Deploy the `kagent` profile plus an OpenTelemetry Collector that receives a trace for every tool call | Everything `kagent` needs, the OpenTelemetry Operator |
+| [`observability`](../examples/observability/README.md) | Deploy only the OpenTelemetry Collector, for a server you configure yourself | The OpenTelemetry Operator |
+| [`grafana`](../examples/grafana/README.md) | Add dashboards for MCP tool calls, latency and Agentgateway traffic | The Grafana Operator, Prometheus, Tempo for traces |
+
+`kagent-observability` already includes `kagent` and `observability`. Apply it **or** `kagent`,
+never both. Tested versions are listed under
+[Compatibility](../examples/README.md#compatibility).
+
+### Install the full stack
+
+The profiles depend on each other, so apply them in this order. Each README has the full steps and
+the checks to run afterwards.
+
+The profiles are applied from, and edited in, a clone of this repository. The pip and Docker
+installs above do not include them:
+
+```bash
+git clone https://github.com/kubeflow/mcp-server.git
+cd mcp-server
+```
+
+1. **Install the operators and CRDs** the profiles need: KAgent, Kubeflow Trainer,
+   [Agentgateway](https://agentgateway.dev/docs/kubernetes/latest/documentation/install/),
+   the Prometheus Operator CRDs (`examples/agentgateway` creates a `ServiceMonitor` and a
+   `PodMonitor`), the [OpenTelemetry Operator](https://opentelemetry.io/docs/platforms/kubernetes/operator/)
+   and the [Grafana Operator](https://grafana.github.io/grafana-operator/docs/installation/).
+2. **Create the MCP credentials** in the `kagent` namespace as in
+   [KAgent step 1](../examples/kagent/README.md#1-create-the-mcp-credentials), and label each
+   trusted KAgent caller Deployment with `kubeflow-mcp-client: "true"`. Unlabelled callers are
+   denied. On an existing installation, reuse the current token: the server reads it only at
+   startup, so a new token needs a restart (see [Troubleshooting](#kagent-agentgateway-and-observability-profiles)).
+3. **Apply Agentgateway.** Create its `kubeflow-mcp-upstream-auth` Secret with the **same** token as
+   step 2 (see [Agentgateway step 1](../examples/agentgateway/README.md#1-configure-mcp-gateway-authentication)), then:
+
+   ```bash
+   kubectl apply -k examples/agentgateway
+   ```
+
+4. **Apply the MCP server and its KAgent registration**, with tracing:
+
+   ```bash
+   kubectl apply -k examples/kagent-observability
+   kubectl rollout status deployment/kubeflow-mcp-http -n kagent
+   ```
+
+   Without tracing, apply `examples/kagent` instead. Both deploy the `latest` image; set a release
+   tag in [`examples/kagent/deployment.yaml`](../examples/kagent/deployment.yaml) to pin a version.
+
+5. **Add dashboards.** Set the Prometheus and Tempo URLs in
+   [`examples/grafana/datasources.yaml`](../examples/grafana/datasources.yaml), then:
+
+   ```bash
+   kubectl apply -k examples/grafana
+   kubectl port-forward -n observability svc/kubeflow-observability-service 3000:3000
+   ```
+
+Start a new KAgent chat and check that the MCP tools are listed, then run `pre_flight` before
+submitting a workload.
+
+---
+
 ## Troubleshooting
 
 ### Diagnostic commands
@@ -387,10 +461,32 @@ For GPU memory sizing, batch size guidance, and additional scheduling parameters
 
 ---
 
+### KAgent, Agentgateway and observability profiles
+
+For the profiles in [Integration examples](#integration-examples):
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| `kubeflow-mcp-http` pod stuck in `CreateContainerConfigError` | `kubeflow-mcp-http-auth` Secret not created before applying | Create the MCP credentials in `kagent` (see [KAgent step 1](../examples/kagent/README.md#1-create-the-mcp-credentials)) |
+| KAgent lists no MCP tools, or its calls time out | `agentgateway` not applied, or the caller pod lacks the `kubeflow-mcp-client: "true"` label | Apply `examples/agentgateway`; label the caller Deployment and wait for its rollout |
+| `HTTP 401` through the gateway | `kubeflow-mcp-upstream-auth` holds a different token from `kubeflow-mcp-http-auth`, or the server pod started before `kubeflow-mcp-http-auth` changed and still has the old token | Recreate the upstream Secret with the same token, then `kubectl rollout restart deployment/kubeflow-mcp-http -n kagent` |
+| `RemoteMCPServer` not accepted | Gateway not `Programmed=True`, or the route or backend is unresolved | `kubectl get gateway,httproute,agentgatewaybackend,agentgatewaypolicy -n agentgateway-system` |
+| `HTTP 429` from the gateway | The MCP route allows 60 requests per minute with a burst of 20 | Raise the limit in [`examples/agentgateway/mcp-policy.yaml`](../examples/agentgateway/mcp-policy.yaml) for the number of agents you run |
+| No traces in Tempo or Jaeger | The collector uses the `debug` exporter by default | Check for received spans with `kubectl logs -n observability deployment/otel-collector-collector`, then add an OTLP exporter for your trace backend |
+| Grafana panels are empty | Datasource URLs not set for your cluster, or metric names differ in your Agentgateway version | Update [`datasources.yaml`](../examples/grafana/datasources.yaml); check the queries in the Prometheus expression browser |
+| `Agentgateway` dashboard missing | The Grafana Operator cannot fetch the pinned dashboard URL | Replace the `url` in `agentgateway-dashboard.yaml` with an inline dashboard definition |
+
+---
+
 ## Next Steps
 
 - [README](../README.md) — full CLI reference, env var table, tool list, observability setup
 - [ARCHITECTURE.md](../ARCHITECTURE.md) — security model, trust boundaries, RBAC YAML, hardening checklist
 - [examples/kubernetes/](../examples/kubernetes/) — complete in-cluster deployment with manifests
+- [examples/](../examples/README.md) — integration profiles, install order and tested versions:
+  [KAgent](../examples/kagent/README.md), [Agentgateway](../examples/agentgateway/README.md),
+  [KAgent observability](../examples/kagent-observability/README.md),
+  [OpenTelemetry Collector](../examples/observability/README.md),
+  [Grafana](../examples/grafana/README.md)
 - [CONTRIBUTING.md](../CONTRIBUTING.md) — development workflow, running tests, adding a new client module
 - [Kubeflow Slack](https://www.kubeflow.org/docs/about/community/#kubeflow-slack-channels) — [#kubeflow-mcp-server](https://app.slack.com/client/T08PSQ7BQ/C0BSRBPNDHP) for questions
