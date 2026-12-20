@@ -531,6 +531,48 @@ _SENSITIVE_SUBSTRINGS = {
 }
 _SAFE_KEYS = {"public_key", "keyword", "key_format", "key_name"}
 
+# A password embedded in a URL (``scheme://user:password@host``, or with an empty
+# user as in ``redis://:password@host``) has no credential key in front of it, so the
+# per-key checks below never see it. Mask the password while keeping the scheme,
+# user, and host readable. URL parsers such as ``urllib.parse.urlsplit`` take the user
+# info up to the last ``@``, so the user and the password may both hold a raw ``@`` and
+# the password runs to the last one before the next ``/``. The user part stops at ``?``
+# and ``#``, so a query or a fragment is not read as a user name, and at ``[``, so the
+# colons of an IPv6 host are not read as the password separator. The password part
+# accepts ``?`` and ``#``, so an unencoded one in a password is still masked, unless only
+# digits come before it: that is a port, as in ``host:8443?q=a@b``. Neither part can
+# contain ``/``, which every ``://`` has, so a scan stops before the next candidate URL
+# and matching stays linear without a length cap.
+_URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://[^\s:/?#\[]*):(?!\d+[?#])[^\s/]+@")
+
+
+def mask_url_credentials(text: str) -> str:
+    """Mask the password of every ``scheme://user:password@host`` URL in ``text``.
+
+    Shared with free-text log redaction, which has no key to go by.
+    """
+    return _URL_CREDENTIALS.sub(r"\1:***@", text)
+
+
+def _mask_value(value: Any) -> Any:
+    """Mask credentials embedded inside a scalar value (currently URL passwords)."""
+    if isinstance(value, str):
+        return mask_url_credentials(value)
+    return value
+
+
+def _mask_list(items: list[Any]) -> list[Any]:
+    """Mask list elements. Lists can nest, e.g. in ``run_custom_training`` func_args."""
+    masked: list[Any] = []
+    for item in items:
+        if isinstance(item, dict):
+            masked.append(mask_sensitive_data(item))
+        elif isinstance(item, list):
+            masked.append(_mask_list(item))
+        else:
+            masked.append(_mask_value(item))
+    return masked
+
 
 def is_sensitive_key(key: str) -> bool:
     """Return True when a key names a credential, e.g. ``api_key`` or ``accessToken``.
@@ -552,16 +594,24 @@ def mask_sensitive_data(data: dict[str, Any]) -> dict[str, Any]:
     """Mask sensitive fields in data for logging."""
     result: dict[str, Any] = {}
 
+    # Kubernetes EnvVar shape: ``{"name": "<SECRET_NAME>", "value": "<secret>"}``.
+    # The credential's identity is in ``name``; its value sits under the harmless
+    # key ``value``, which the per-key check below would otherwise pass through.
+    name = data.get("name")
+    env_secret = isinstance(name, str) and is_sensitive_key(name) and "value" in data
+
     for k, v in data.items():
-        if k.lower() in _SAFE_KEYS:
+        if k == "value" and env_secret:
+            result[k] = "***"
+        elif k.lower() in _SAFE_KEYS:
             result[k] = v
         elif is_sensitive_key(k):
             result[k] = "***"
         elif isinstance(v, dict):
             result[k] = mask_sensitive_data(v)
         elif isinstance(v, list):
-            result[k] = [mask_sensitive_data(i) if isinstance(i, dict) else i for i in v]
+            result[k] = _mask_list(v)
         else:
-            result[k] = v
+            result[k] = _mask_value(v)
 
     return result
