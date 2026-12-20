@@ -19,6 +19,8 @@ from __future__ import annotations
 import ast
 import inspect
 import threading
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -334,6 +336,13 @@ def test_run_custom_training_validation(test_case):
         {"gpu": -1},
         {"gpu": "two"},
         {"gpu": 1.5},
+        {"gpu": 1, "nvidia.com/gpu": 8},
+        {"nvidia.com/gpu": 8, "gpu": 1},
+        {"gpu": 1, "nvidia.com/gpu": 1},
+        {"GPU": 1, "gpu": 2},
+        {"MIG-1g.5gb": 1, "nvidia.com/mig-1g.5gb": 2},
+        {"gpu": 1, "mig-1g.5gb": 1},
+        {"nvidia.com/mig-1g.5gb": 1, "mig-2g.10gb": 1},
         {"cpu": ""},
         {"memory": None},
         {"amd.com/gpu": "lots"},
@@ -341,12 +350,19 @@ def test_run_custom_training_validation(test_case):
         ["gpu", 1],
     ],
 )
-def test_training_tools_reject_invalid_resources_before_sdk_call(tool, config, bad_resources):
-    with patch(PATCH_CLIENT) as mock_client:
-        result = tool(**config, resources_per_node=bad_resources, confirmed=True)
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_training_tools_reject_invalid_resources_before_sdk_call(
+    tool: Callable[..., dict[str, Any]],
+    config: dict[str, Any],
+    bad_resources: object,
+    confirmed: bool,
+) -> None:
+    with patch(PATCH_NS_CHECK, return_value=None) as ns_check, patch(PATCH_CLIENT) as mock_client:
+        result = tool(**config, resources_per_node=bad_resources, confirmed=confirmed)
 
     assert result["success"] is False
     assert result["error_code"] == VALIDATION_ERROR
+    ns_check.assert_not_called()
     mock_client.assert_not_called()
 
 
@@ -359,6 +375,8 @@ def test_training_tools_reject_invalid_resources_before_sdk_call(tool, config, b
         {"memory": "10G"},
         {"memory": "1.5Gi"},
         {"gpu": 2},
+        {"gpu": 1, "amd.com/gpu": 2},
+        {"nvidia.com/mig-1g.5gb": 2, "cpu": "500m"},
         {"amd.com/gpu": 2},
     ],
 )
