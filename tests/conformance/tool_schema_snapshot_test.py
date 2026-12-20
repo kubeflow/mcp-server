@@ -70,7 +70,9 @@ def _strip_doc_text(node: Any) -> Any:
     return node
 
 
-async def _build_snapshot(clients: list[str] | None = None) -> dict[str, Any]:
+async def _build_snapshot(
+    clients: list[str] | None = None, tool_names: set[str] | None = None
+) -> dict[str, Any]:
     """Capture the structural tools/list surface via an in-memory MCP client."""
     mcp = create_server(persona=SNAPSHOT_PERSONA, clients=clients)
     async with Client(mcp) as client:
@@ -78,6 +80,8 @@ async def _build_snapshot(clients: list[str] | None = None) -> dict[str, Any]:
 
     snapshot: dict[str, Any] = {}
     for tool in sorted(tools, key=lambda t: t.name):
+        if tool_names is not None and tool.name not in tool_names:
+            continue
         entry: dict[str, Any] = {
             "inputSchema": _strip_doc_text(tool.input_schema),
         }
@@ -100,16 +104,21 @@ def _render(snapshot: dict[str, Any]) -> str:
 
 
 @pytest.mark.parametrize(
-    ("clients", "snapshot_path"),
+    ("clients", "snapshot_path", "tool_names"),
     [
-        (None, SNAPSHOT_PATH),
-        (["spark"], SNAPSHOT_PATH.with_name("tool_schema_spark_platform_admin.json")),
+        (None, SNAPSHOT_PATH, None),
+        (["spark"], SNAPSHOT_PATH.with_name("tool_schema_spark_platform_admin.json"), None),
+        (
+            ["pipelines"],
+            SNAPSHOT_PATH.with_name("tool_schema_pipeline_logs_platform_admin.json"),
+            {"get_pipeline_logs"},
+        ),
     ],
-    ids=["trainer", "spark"],
+    ids=["trainer", "spark", "pipelines-logs"],
 )
-async def test_tool_schema_matches_snapshot(_restore_persona, clients, snapshot_path):
+async def test_tool_schema_matches_snapshot(_restore_persona, clients, snapshot_path, tool_names):
     """Fail with a diff if the tools/list surface drifts from the baseline."""
-    current = _render(await _build_snapshot(clients))
+    current = _render(await _build_snapshot(clients, tool_names))
 
     if os.environ.get(_UPDATE_ENV) == "1":
         snapshot_path.parent.mkdir(parents=True, exist_ok=True)
