@@ -27,7 +27,7 @@ benchmark-results/index.html
 
 ## Current Scope
 
-The current benchmark suite measures latency only. Latency uses `pytest-benchmark` for warmup, repeated rounds, and timing collection. The project writes a small normalized JSON file so the HTML report can use the same format when future benchmark suites are added.
+The suite measures individual operation latency and end-to-end discovery cost. Latency uses `pytest-benchmark` for warmup, repeated rounds, and timing collection. The project writes a small normalized JSON file so the HTML report can use the same format when future benchmark suites are added.
 
 Covered latency cases:
 
@@ -52,6 +52,21 @@ Covered latency cases:
 Preview benchmarks use `confirmed=False`, so they do not submit jobs to Kubernetes.
 
 `fine_tune` GPU pre-check is patched inside the benchmark so the benchmark can run without a cluster.
+
+### Discovery through the first result
+
+`make benchmark` also writes `benchmark-results/discovery_workflow.json`. A scripted
+in-memory MCP client lists training jobs as a readonly Trainer user. Each session uses
+the initialize handshake. Full mode calls the advertised tool directly. Progressive
+mode lists categories, lists discovery tools, reads the schema, and calls the tool.
+Semantic mode searches for "list training jobs" using keyword fallback and calls the
+matching tool. All three paths must return the same empty job list from the fake SDK.
+
+For each mode, the JSON records request count, compact UTF-8 MCP result bytes by step
+and in total, and median elapsed milliseconds across five fresh sessions after warmup.
+Timing starts immediately before connecting to the constructed server and ends at the job
+result. Byte counts exclude requests, notifications, and transport envelopes. These
+numbers describe a scripted interaction and do not estimate model tokens or network latency.
 
 ## Output Format
 
