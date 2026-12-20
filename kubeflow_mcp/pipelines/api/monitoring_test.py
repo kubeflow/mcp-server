@@ -316,6 +316,19 @@ class TestGetPipelineLogs:
         kfp_client.get_run.return_value = make_run(tasks=[make_task("drv", pod="driver-pod")])
         core_api.read_namespaced_pod_log.side_effect = [ApiException(400), "driver log"]
 
+        data = get_pipeline_logs(RUN_ID)["data"]
+
+        assert data["pods"][0]["logs"] == "driver log"
+        assert all(
+            "since_seconds" not in call.kwargs
+            for call in core_api.read_namespaced_pod_log.call_args_list
+        )
+        assert "container" not in core_api.read_namespaced_pod_log.call_args_list[1].kwargs
+
+    def test_falls_back_to_default_container_with_since_seconds(self, kfp_client, core_api):
+        kfp_client.get_run.return_value = make_run(tasks=[make_task("drv", pod="driver-pod")])
+        core_api.read_namespaced_pod_log.side_effect = [ApiException(400), "driver log"]
+
         data = get_pipeline_logs(RUN_ID, since_seconds=90)["data"]
 
         assert data["pods"][0]["logs"] == "driver log"
