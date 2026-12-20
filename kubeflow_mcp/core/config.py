@@ -62,7 +62,7 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -138,12 +138,47 @@ class SecurityConfig(BaseModel):
 class ResilienceConfig(BaseModel):
     """Rate limiter and circuit breaker tuning."""
 
-    rate_limit: float = Field(default=10.0, gt=0, description="Requests/second refill rate")
-    rate_capacity: float = Field(default=20.0, gt=0, description="Max burst capacity")
+    rate_limit: float = Field(
+        default=10.0, gt=0, allow_inf_nan=False, description="Requests/second refill rate"
+    )
+    rate_capacity: float = Field(
+        default=20.0, gt=0, allow_inf_nan=False, description="Max burst capacity"
+    )
     cb_failure_threshold: int = Field(default=5, gt=0, description="Failures before circuit opens")
     cb_recovery_timeout: float = Field(
-        default=30.0, ge=0, description="Seconds before half-open retry"
+        default=30.0, ge=0, allow_inf_nan=False, description="Seconds before half-open retry"
     )
+
+    @field_validator(
+        "rate_limit", "rate_capacity", "cb_failure_threshold", "cb_recovery_timeout", mode="before"
+    )
+    @classmethod
+    def _reject_boolean(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not allowed")
+        return value
+
+    @field_validator("rate_limit", "rate_capacity", "cb_recovery_timeout", mode="before")
+    @classmethod
+    def _parse_float_string(cls, value: Any, info: ValidationInfo) -> Any:
+        if info.context == "load_config" and isinstance(value, str):
+            return float(value)
+        return value
+
+    @field_validator("cb_failure_threshold", mode="before")
+    @classmethod
+    def _parse_failure_threshold(cls, value: Any, info: ValidationInfo) -> Any:
+        # The loader historically used int() syntax. Direct callers use Pydantic coercion.
+        if info.context != "load_config":
+            return value
+        if isinstance(value, str):
+            try:
+                return int(value)
+            except ValueError as exc:
+                raise ValueError("Input should be a valid integer string") from exc
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
 
 
 class OptimizerConfig(BaseModel):
@@ -343,25 +378,24 @@ def load_config(config_path: Path | None = None) -> Config:
     )
 
     resilience_file = file_config.get("resilience", {})
-    resilience = ResilienceConfig(
-        rate_limit=float(
-            os.getenv("KUBEFLOW_MCP_RATE_LIMIT", resilience_file.get("rate_limit", 10.0))
-        ),
-        rate_capacity=float(
-            os.getenv("KUBEFLOW_MCP_RATE_CAPACITY", resilience_file.get("rate_capacity", 20.0))
-        ),
-        cb_failure_threshold=int(
-            os.getenv(
+    resilience = ResilienceConfig.model_validate(
+        {
+            "rate_limit": os.getenv(
+                "KUBEFLOW_MCP_RATE_LIMIT", resilience_file.get("rate_limit", 10.0)
+            ),
+            "rate_capacity": os.getenv(
+                "KUBEFLOW_MCP_RATE_CAPACITY", resilience_file.get("rate_capacity", 20.0)
+            ),
+            "cb_failure_threshold": os.getenv(
                 "KUBEFLOW_MCP_CB_FAILURE_THRESHOLD",
                 resilience_file.get("cb_failure_threshold", 5),
-            )
-        ),
-        cb_recovery_timeout=float(
-            os.getenv(
+            ),
+            "cb_recovery_timeout": os.getenv(
                 "KUBEFLOW_MCP_CB_RECOVERY_TIMEOUT",
                 resilience_file.get("cb_recovery_timeout", 30.0),
-            )
-        ),
+            ),
+        },
+        context="load_config",
     )
 
     return Config(
