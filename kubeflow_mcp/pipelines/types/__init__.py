@@ -25,6 +25,7 @@ from typing import Any
 # A run can carry many tasks; the agent needs their states, not an unbounded list.
 MAX_TASKS = 50
 MAX_CHILD_PODS = 20
+MAX_TASK_ARTIFACTS = 20
 MAX_PARAMETERS = 50
 MAX_PARAMETER_CHARS = 10_000
 
@@ -80,6 +81,33 @@ def experiment_to_dict(experiment: Any) -> dict[str, Any]:
     }
 
 
+def _artifact_ids(artifacts: Any) -> tuple[dict[str, list[str]], bool]:
+    """Serialize a task's inputs/outputs artifact-ID map within predictable bounds."""
+    if not isinstance(artifacts, dict):
+        return {}, False
+    bounded: dict[str, list[str]] = {}
+    truncated = False
+    for name, artifact_list in artifacts.items():
+        if len(bounded) >= MAX_TASK_ARTIFACTS:
+            truncated = True
+            break
+        raw_ids = (
+            artifact_list.get("artifact_ids")
+            if isinstance(artifact_list, dict)
+            else getattr(artifact_list, "artifact_ids", None)
+        )
+        ids = (
+            [str(aid) for aid in raw_ids if aid is not None]
+            if isinstance(raw_ids, (list, tuple))
+            else []
+        )
+        if len(ids) > MAX_TASK_ARTIFACTS:
+            ids = ids[:MAX_TASK_ARTIFACTS]
+            truncated = True
+        bounded[str(name)] = ids
+    return bounded, truncated
+
+
 def _task_to_dict(task: Any) -> dict[str, Any]:
     child_pods = []
     child_pods_truncated = False
@@ -91,6 +119,8 @@ def _task_to_dict(task: Any) -> dict[str, Any]:
             child_pods_truncated = True
             break
         child_pods.append(pod)
+    inputs, inputs_truncated = _artifact_ids(getattr(task, "inputs", None))
+    outputs, outputs_truncated = _artifact_ids(getattr(task, "outputs", None))
     return {
         "task_id": getattr(task, "task_id", None),
         "name": getattr(task, "display_name", None),
@@ -99,6 +129,12 @@ def _task_to_dict(task: Any) -> dict[str, Any]:
         "child_pods": child_pods,
         "child_pods_truncated": child_pods_truncated,
         "error": _error_message(task),
+        "execution_id": getattr(task, "execution_id", None) or None,
+        "start_time": _iso(getattr(task, "start_time", None)),
+        "end_time": _iso(getattr(task, "end_time", None)),
+        "inputs": inputs,
+        "outputs": outputs,
+        "artifacts_truncated": inputs_truncated or outputs_truncated,
     }
 
 
@@ -236,6 +272,7 @@ __all__ = [
     "MAX_CHILD_PODS",
     "MAX_PARAMETER_CHARS",
     "MAX_PARAMETERS",
+    "MAX_TASK_ARTIFACTS",
     "MAX_TASKS",
     "pipeline_to_dict",
     "pipeline_version_to_dict",

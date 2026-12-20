@@ -162,6 +162,7 @@ def get_trainer_client_for_namespace(namespace: str | None = None) -> Any:
 # Kubeflow Pipelines connection settings come only from the server environment, never
 # from tool arguments, so an agent cannot point the server at another endpoint.
 PIPELINES_URL_ENV = "KUBEFLOW_MCP_PIPELINES_URL"
+PIPELINES_UI_URL_ENV = "KUBEFLOW_MCP_PIPELINES_UI_URL"
 PIPELINES_TOKEN_ENV = "KUBEFLOW_MCP_PIPELINES_TOKEN"
 PIPELINES_NAMESPACE_ENV = "KUBEFLOW_MCP_PIPELINES_NAMESPACE"
 
@@ -238,6 +239,51 @@ def get_pipelines_effective_namespace(namespace: str | None = None) -> str:
     if configured:
         return configured
     return get_default_kubeconfig_namespace()
+
+
+def get_pipelines_ui_url() -> str | None:
+    """Return the configured KFP UI base URL for archived log reads, or None.
+
+    Only reads ``KUBEFLOW_MCP_PIPELINES_UI_URL`` from the server environment and
+    requires an ``http`` or ``https`` URL with a host so agents cannot influence
+    the target endpoint.
+    """
+    from urllib.parse import urlparse
+
+    raw = os.environ.get(PIPELINES_UI_URL_ENV, "").strip()
+    if not raw:
+        return None
+    if any(ch.isspace() for ch in raw):
+        logger.warning(
+            "Ignoring invalid %s (URL must not contain whitespace)",
+            PIPELINES_UI_URL_ENV,
+        )
+        return None
+    try:
+        parsed = urlparse(raw)
+        _ = parsed.port
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid %s (malformed URL or port)",
+            PIPELINES_UI_URL_ENV,
+        )
+        return None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        logger.warning(
+            "Ignoring invalid %s (expected http/https base URL without credentials, query, or fragment)",
+            PIPELINES_UI_URL_ENV,
+        )
+        return None
+    # Normalize the scheme to lowercase so downstream HTTPS checks match HTTPS:// URLs.
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
 
 def get_pipelines_client(namespace: str) -> Any:

@@ -24,6 +24,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from kubeflow_mcp.common.utils import PIPELINES_TOKEN_ENV, PIPELINES_UI_URL_ENV
+
 RUN_ID = "3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90"
 CREATED = datetime(2026, 10, 20, 9, 30, tzinfo=timezone.utc)
 
@@ -107,6 +109,11 @@ def make_task(
     children=(),
     task_id: str | None = None,
     parent_task_id: str | None = None,
+    execution_id: str | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    inputs: dict | None = None,
+    outputs: dict | None = None,
 ):
     return SimpleNamespace(
         task_id=task_id or f"t-{name}",
@@ -116,6 +123,11 @@ def make_task(
         pod_name=pod,
         child_tasks=[SimpleNamespace(task_id=f"c-{p}", pod_name=p) for p in children],
         error=None,
+        execution_id=execution_id,
+        start_time=start_time,
+        end_time=end_time,
+        inputs=inputs,
+        outputs=outputs,
     )
 
 
@@ -180,4 +192,7 @@ def kfp_client(monkeypatch):
     monkeypatch.setattr("kubeflow_mcp.core.policy.get_allowed_namespaces", lambda: None)
     # The _common module also imports get_allowed_namespaces for fail-closed checks.
     monkeypatch.setattr("kubeflow_mcp.pipelines.api._common.get_allowed_namespaces", lambda: None)
+    # Keep unit tests isolated from host archived-log / token environment variables.
+    monkeypatch.delenv(PIPELINES_UI_URL_ENV, raising=False)
+    monkeypatch.delenv(PIPELINES_TOKEN_ENV, raising=False)
     return client

@@ -24,6 +24,7 @@ from kubeflow_mcp.pipelines.types import (
     MAX_CHILD_PODS,
     MAX_PARAMETER_CHARS,
     MAX_PARAMETERS,
+    MAX_TASK_ARTIFACTS,
     MAX_TASKS,
     pipeline_to_dict,
     run_node_ids,
@@ -156,3 +157,65 @@ def test_experiment_is_json_safe():
         "last_run_created_at": None,
     }
     json.dumps(data)
+
+
+def test_run_details_include_task_timing_execution_and_artifacts() -> None:
+    start = datetime(2026, 10, 20, 9, 31, tzinfo=timezone.utc)
+    end = datetime(2026, 10, 20, 9, 45, tzinfo=timezone.utc)
+    task = make_task(
+        "train",
+        pod="train-pod",
+        execution_id="42",
+        start_time=start,
+        end_time=end,
+        inputs={"dataset": SimpleNamespace(artifact_ids=["10", "11"])},
+        outputs={"model": {"artifact_ids": ["12"]}},
+    )
+
+    data = run_to_dict(make_run("SUCCEEDED", tasks=[task]), include_details=True)
+
+    json.dumps(data)
+    t = data["tasks"][0]
+    assert t["execution_id"] == "42"
+    assert t["start_time"] == "2026-10-20T09:31:00+00:00"
+    assert t["end_time"] == "2026-10-20T09:45:00+00:00"
+    assert t["inputs"] == {"dataset": ["10", "11"]}
+    assert t["outputs"] == {"model": ["12"]}
+    assert t["artifacts_truncated"] is False
+
+
+def test_run_details_handle_missing_or_malformed_task_artifacts() -> None:
+    task = make_task(
+        "train",
+        execution_id="",
+        inputs={"bad": {"artifact_ids": "not-a-list"}},
+        outputs=None,
+    )
+
+    data = run_to_dict(make_run("SUCCEEDED", tasks=[task]), include_details=True)
+
+    t = data["tasks"][0]
+    assert t["execution_id"] is None
+    assert t["start_time"] is None
+    assert t["end_time"] is None
+    assert t["inputs"] == {"bad": []}
+    assert t["outputs"] == {}
+    assert t["artifacts_truncated"] is False
+
+
+def test_run_details_bound_task_artifacts() -> None:
+    many_keys = {
+        f"in_{i}": SimpleNamespace(artifact_ids=[str(i)]) for i in range(MAX_TASK_ARTIFACTS + 3)
+    }
+    many_ids = {
+        "metrics": SimpleNamespace(artifact_ids=[str(i) for i in range(MAX_TASK_ARTIFACTS + 5)])
+    }
+    data = run_to_dict(
+        make_run(tasks=[make_task("train", inputs=many_keys, outputs=many_ids)]),
+        include_details=True,
+    )
+
+    t = data["tasks"][0]
+    assert len(t["inputs"]) == MAX_TASK_ARTIFACTS
+    assert len(t["outputs"]["metrics"]) == MAX_TASK_ARTIFACTS
+    assert t["artifacts_truncated"] is True
