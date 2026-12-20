@@ -16,9 +16,9 @@
 
 import logging
 import re
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import StrictInt
+from pydantic import WithJsonSchema
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import ToolError, ToolResponse
@@ -324,7 +324,7 @@ def get_pipeline_logs(
     tail_lines: int = 200,
     namespace: str | None = None,
     *,
-    since_seconds: StrictInt | None = None,
+    since_seconds: Annotated[Any, WithJsonSchema({"type": "integer"})] | None = None,
 ) -> dict[str, Any]:
     """Get the logs of a pipeline run's task pods.
 
