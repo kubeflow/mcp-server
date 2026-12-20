@@ -284,6 +284,14 @@ def get_training_pod_step(pod: Any) -> str | None:
     return role
 
 
+def get_finished_condition(job: dict[str, Any]) -> str | None:
+    """Return ``Complete`` or ``Failed`` if this TrainJob resource has finished, else ``None``."""
+    for condition in (job.get("status") or {}).get("conditions") or []:
+        if condition.get("type") in {"Complete", "Failed"} and condition.get("status") == "True":
+            return condition["type"]
+    return None
+
+
 def get_training_job_status(job: Any, namespace: str | None = None) -> str:
     """Recover running status when SDK 0.5 skips worker inference after resume."""
     status = getattr(job, "status", "Unknown")
@@ -303,13 +311,10 @@ def get_training_job_status(job: Any, namespace: str | None = None) -> str:
             name=job.name,
             _request_timeout=K8S_TIMEOUT,
         )
+        finished = get_finished_condition(raw)
+        if finished is not None:
+            return finished
         conditions = raw.get("status", {}).get("conditions", [])
-        for condition in conditions:
-            if (
-                condition.get("type") in {"Complete", "Failed"}
-                and condition.get("status") == "True"
-            ):
-                return condition["type"]
         # A suspended job can still have terminating workers; don't call it running.
         suspended = raw.get("spec", {}).get("suspend", False) or any(
             c.get("type") == "Suspended" and c.get("status") == "True" for c in conditions
