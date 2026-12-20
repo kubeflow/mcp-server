@@ -40,7 +40,9 @@ async def _call_get_pipeline_logs(kfp_client, since_seconds):
 async def test_mcp_boundary_rejects_non_integer_since_seconds(kfp_client, since_seconds):
     result = await _call_get_pipeline_logs(kfp_client, since_seconds)
 
-    assert result.is_error
+    assert not result.is_error
+    assert result.structured_content["error_code"] == "VALIDATION_ERROR"
+    assert "positive integer" in result.structured_content["error"]
     kfp_client.get_run.assert_not_called()
 
 
