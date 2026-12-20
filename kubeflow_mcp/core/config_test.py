@@ -115,6 +115,50 @@ def test_resilience_config_allows_zero_recovery_timeout():
             config={"env": {"KUBEFLOW_MCP_CB_FAILURE_THRESHOLD": "10"}},
             expected_output={"field": "resilience.cb_failure_threshold", "value": 10},
         ),
+        TestCase(
+            name="KUBEFLOW_MCP_AUTH_TOKEN overrides auth token",
+            config={"env": {"KUBEFLOW_MCP_AUTH_TOKEN": "secret-token"}},
+            expected_output={"field": "auth.auth_token", "value": "secret-token"},
+        ),
+        TestCase(
+            name="KUBEFLOW_MCP_JWKS_URI overrides jwks uri",
+            config={"env": {"KUBEFLOW_MCP_JWKS_URI": "https://auth.example.com/jwks.json"}},
+            expected_output={
+                "field": "auth.jwks_uri",
+                "value": "https://auth.example.com/jwks.json",
+            },
+        ),
+        TestCase(
+            name="KUBEFLOW_MCP_JWT_ISSUER overrides issuer",
+            config={"env": {"KUBEFLOW_MCP_JWT_ISSUER": "https://auth.example.com"}},
+            expected_output={"field": "auth.issuer", "value": "https://auth.example.com"},
+        ),
+        TestCase(
+            name="KUBEFLOW_MCP_JWT_AUDIENCE overrides audience",
+            config={"env": {"KUBEFLOW_MCP_JWT_AUDIENCE": "kubeflow-mcp"}},
+            expected_output={"field": "auth.audience", "value": "kubeflow-mcp"},
+        ),
+        TestCase(
+            name="OTEL_EXPORTER_OTLP_ENDPOINT overrides otel endpoint",
+            config={"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318"}},
+            expected_output={
+                "field": "observability.otel_endpoint",
+                "value": "http://localhost:4318",
+            },
+        ),
+        TestCase(
+            name="KUBEFLOW_MCP_CONTROLLER_NAMESPACE overrides controller namespace",
+            config={"env": {"KUBEFLOW_MCP_CONTROLLER_NAMESPACE": "kubeflow-system"}},
+            expected_output={
+                "field": "trainer.controller_namespace",
+                "value": "kubeflow-system",
+            },
+        ),
+        TestCase(
+            name="KUBEFLOW_MCP_CLIENTS overrides multiple clients",
+            config={"env": {"KUBEFLOW_MCP_CLIENTS": "trainer,optimizer"}},
+            expected_output={"field": "server.clients", "value": ["trainer", "optimizer"]},
+        ),
     ],
 )
 def test_load_config_env_overrides(test_case):
@@ -187,11 +231,6 @@ def test_load_config_rejects_invalid_yaml_and_non_mapping_roots(tmp_path, conten
 
     with pytest.raises(ValueError, match=message):
         load_config(config_path=config_file)
-
-
-# TODO(test): test config_path that doesn't exist falls back to default search
-# TODO(test): test auth config env overrides (KUBEFLOW_MCP_AUTH_TOKEN, KUBEFLOW_MCP_JWKS_URI)
-# TODO(test): test OTEL env, controller namespace, and multiple clients
 
 
 def test_load_config_rejects_missing_explicit_config_file(tmp_path):

@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock
 
 import pytest
@@ -204,7 +206,41 @@ class TestCircuitBreaker:
         assert cb.can_execute() is False
         assert cb.state == CircuitState.OPEN
 
-    # TODO(test): test thread safety with concurrent record_failure/record_success
+    def test_concurrent_record_failure_and_success(self):
+        """Concurrent record_failure/record_success calls remain consistent under lock."""
+        cb = CircuitBreaker(failure_threshold=1000, recovery_timeout=60.0)
+        barrier = threading.Barrier(8)
+
+        def fail_worker() -> None:
+            barrier.wait()
+            for _ in range(25):
+                cb.record_failure()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(fail_worker) for _ in range(8)]
+            for fut in futures:
+                fut.result()
+
+        assert cb.failure_count == 200
+        assert cb.state == CircuitState.CLOSED
+
+        mixed_barrier = threading.Barrier(8)
+
+        def mixed_worker(worker_id: int) -> None:
+            mixed_barrier.wait()
+            for _ in range(20):
+                if worker_id % 2 == 0:
+                    cb.record_failure()
+                else:
+                    cb.record_success()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(mixed_worker, i) for i in range(8)]
+            for fut in futures:
+                fut.result()
+
+        assert cb.state == CircuitState.CLOSED
+        assert 0 <= cb.failure_count <= 80
 
 
 # ─── get_breaker / configure ────────────────────────────────────────────────
@@ -341,7 +377,20 @@ class TestRateLimiter:
         monkeypatch.setattr("time.time", lambda: 0.0)
         assert rl.acquire() is True
 
-    # TODO(test): test thread safety with concurrent acquire
+    def test_concurrent_acquire_respects_capacity(self, clock):
+        """Concurrent acquire() calls never exceed available token capacity."""
+        rl = RateLimiter(rate=10.0, capacity=10.0)
+        barrier = threading.Barrier(8)
+
+        def worker() -> list[bool]:
+            barrier.wait()
+            return [rl.acquire() for _ in range(5)]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = [pool.submit(worker) for _ in range(8)]
+            acquired = [ok for fut in results for ok in fut.result()]
+
+        assert sum(acquired) == 10
 
 
 # ─── retry_with_backoff ─────────────────────────────────────────────────────
@@ -377,7 +426,41 @@ class TestRetryWithBackoff:
         with pytest.raises(ValueError, match="permanent"):
             always_fail()
 
-    # TODO(test): test retryable_exceptions filtering
+    def test_retries_only_retryable_exceptions(self):
+        attempts = 0
+
+        @retry_with_backoff(
+            max_retries=3,
+            base_delay=0.001,
+            retryable_exceptions=(ConnectionError, TimeoutError),
+        )
+        def transient_then_ok():
+            nonlocal attempts
+            attempts += 1
+            if attempts < 2:
+                raise ConnectionError("transient")
+            return "recovered"
+
+        assert transient_then_ok() == "recovered"
+        assert attempts == 2
+
+    def test_non_retryable_exception_raises_immediately(self):
+        attempts = 0
+
+        @retry_with_backoff(
+            max_retries=3,
+            base_delay=0.001,
+            retryable_exceptions=(ConnectionError,),
+        )
+        def fail_with_value_error():
+            nonlocal attempts
+            attempts += 1
+            raise ValueError("not retryable")
+
+        with pytest.raises(ValueError, match="not retryable"):
+            fail_with_value_error()
+
+        assert attempts == 1
 
 
 # ─── retry_with_backoff_async ─────────────────────────────────────────────
