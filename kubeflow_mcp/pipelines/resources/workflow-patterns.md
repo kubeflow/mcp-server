@@ -74,7 +74,8 @@ delete_experiment(name)                   # platform-admin only; preview, then c
 ```
 
 `create_experiment` returns the existing experiment when the name is taken.
-`delete_experiment` keeps the experiment's runs.
+`delete_experiment` is refused while runs or recurring schedules remain: KFP keeps them without
+their experiment, so MCP can no longer verify their namespace.
 
 ## Delete a pipeline
 
