@@ -859,6 +859,73 @@ class TestRunCustomTrainingConfirmed:
         assert result["success"] is False
         assert result["error_code"] == "PERMISSION_DENIED"
 
+    @pytest.mark.parametrize("confirmed", [False, True])
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_partial_func_args_returns_validation_error(self, mock_client_fn, _ns, confirmed):
+        result = run_custom_training(
+            script="def train(lr, epochs):\n    return lr * epochs\n",
+            func_args={"lr": 0.01},
+            confirmed=confirmed,
+        )
+        assert result["success"] is False
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "epochs" in result["error"]
+        mock_client_fn.return_value.train.assert_not_called()
+
+    @pytest.mark.parametrize("confirmed", [False, True])
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_unknown_func_args_returns_validation_error(self, mock_client_fn, _ns, confirmed):
+        result = run_custom_training(
+            script="def train(lr):\n    return lr\n",
+            func_args={"lr": 0.01, "unknown": 1},
+            confirmed=confirmed,
+        )
+        assert result["success"] is False
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "unknown" in result["error"]
+        mock_client_fn.return_value.train.assert_not_called()
+
+    @pytest.mark.parametrize("confirmed", [False, True])
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_positional_only_func_args_returns_validation_error(
+        self, mock_client_fn, _ns, confirmed
+    ):
+        result = run_custom_training(
+            script="def train(lr, /, **kwargs):\n    return lr\n",
+            func_args={"lr": 0.01},
+            confirmed=confirmed,
+        )
+        assert result["success"] is False
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "positional-only" in result["error"]
+        mock_client_fn.return_value.train.assert_not_called()
+
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    def test_complete_func_args_succeeds_preview_and_submit(self, mock_client_fn, _ns):
+        mock_client = MagicMock()
+        mock_client.train.return_value = "custom-train-args"
+        mock_client_fn.return_value = mock_client
+        script = "def train(lr, epochs, batch_size=32):\n    return lr * epochs\n"
+
+        preview = run_custom_training(
+            script=script,
+            func_args={"lr": 0.01, "epochs": 5},
+            confirmed=False,
+        )
+        assert preview["status"] == "preview"
+
+        result = run_custom_training(
+            script=script,
+            func_args={"lr": 0.01, "epochs": 5},
+            confirmed=True,
+        )
+        assert result["success"] is True
+        assert result["data"]["job_name"] == "custom-train-args"
+
 
 # ─── run_container_training validation ──────────────────────────────────────
 
@@ -1018,6 +1085,27 @@ def test_uncalled_train_call_appends_invocation():
 def test_uncalled_train_call_skips_when_already_called():
     script = "def train():\n    pass\ntrain()"
     assert _uncalled_train_call(script) == []
+
+
+@pytest.mark.parametrize(
+    "script,func_args,expected_missing",
+    [
+        ("def train(lr, epochs):\n    pass", {"lr": 0.01}, "epochs"),
+        ("def train(lr, *, epochs, batch_size=32):\n    pass", {"lr": 0.01}, "epochs"),
+        ("def train(lr, epochs, **kwargs):\n    pass", {"lr": 0.01}, "epochs"),
+        ("async def train(lr, epochs):\n    pass", {"lr": 0.01}, "epochs"),
+    ],
+)
+def test_uncalled_train_call_rejects_partial_func_args(script, func_args, expected_missing):
+    with pytest.raises(ValueError, match=expected_missing):
+        _uncalled_train_call(script, func_args)
+
+
+def test_uncalled_train_call_allows_optional_params_omitted():
+    script = "def train(lr, epochs, batch_size=32, *, warmup=0):\n    pass"
+    assert _uncalled_train_call(script, {"lr": 0.01, "epochs": 5}) == [
+        "train(lr=lr, epochs=epochs)"
+    ]
 
 
 @pytest.mark.parametrize(

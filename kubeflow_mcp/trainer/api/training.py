@@ -269,9 +269,23 @@ def _uncalled_train_call(script: str, func_args: dict[str, Any] | None = None) -
     if train_def is None or _has_train_call(tree.body):
         return []
 
-    # Guard: if train() has required params and no func_args are provided,
-    if not func_args and _has_required_params(train_def):
+    positional_only = {arg.arg for arg in train_def.args.posonlyargs}
+    unsupported = [name for name in (func_args or {}) if name in positional_only]
+    if unsupported:
+        raise ValueError(
+            "User-defined train() positional-only parameters cannot be supplied via "
+            f"func_args: {', '.join(unsupported)}"
+        )
+
+    # Guard: if train() has required params, verify func_args provides all of them.
+    required_params = _required_train_params(train_def)
+    if not func_args and required_params:
         raise ValueError("User-defined train() requires parameters but no func_args were provided.")
+    missing_params = [name for name in required_params if name not in (func_args or {})]
+    if missing_params:
+        raise ValueError(
+            f"User-defined train() is missing required func_args: {', '.join(missing_params)}"
+        )
 
     forwarded_args = _forwarded_train_args(train_def, func_args)
     call_str = f"train({forwarded_args})" if forwarded_args else "train()"
@@ -301,20 +315,25 @@ def _has_train_call(nodes: list[ast.stmt]) -> bool:
     return False
 
 
+def _required_train_params(
+    train_def: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[str]:
+    """Return required parameter names (without defaults) for ``train()``."""
+    args_node = train_def.args
+    all_pos = [*args_node.posonlyargs, *args_node.args]
+    num_required_pos = max(0, len(all_pos) - len(args_node.defaults))
+    required = [arg.arg for arg in all_pos[:num_required_pos]]
+    for kwarg, default in zip(args_node.kwonlyargs, args_node.kw_defaults, strict=True):
+        if default is None:
+            required.append(kwarg.arg)
+    return required
+
+
 def _has_required_params(
     train_def: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> bool:
     """Return True when ``train()`` has parameters without defaults."""
-    args_node = train_def.args
-    num_args = len(args_node.args)
-    num_defaults = len(args_node.defaults)
-    if num_args > num_defaults:
-        return True
-    # keyword-only args without defaults
-    for _, kwonly in enumerate(args_node.kw_defaults):
-        if kwonly is None:
-            return True
-    return False
+    return bool(_required_train_params(train_def))
 
 
 def _forwarded_train_args(
@@ -338,6 +357,21 @@ def _forwarded_train_args(
         forwarded = func_args
 
     return ", ".join(f"{key}={key}" for key in forwarded)
+
+
+def _validate_custom_script_args(
+    script: str,
+    func_args: dict[str, Any] | None,
+) -> ToolError | None:
+    """Validate script syntax and ``func_args`` against user-defined ``train()``."""
+    try:
+        _uncalled_train_call(textwrap.dedent(script).strip(), func_args)
+    except (ValueError, SyntaxError) as e:
+        return ToolError(
+            error=str(e),
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    return None
 
 
 def _get_client(namespace: str | None = None) -> Any:
@@ -1511,12 +1545,16 @@ def run_custom_training(
 
         # Input checks run before the namespace check: with an allowlist and no
         # namespace, that check resolves the default through the Trainer SDK.
-        bounds_err = validate_training_bounds(
-            num_nodes=num_nodes,
-            gpu_per_node=gpu_per_node,
-            script=script,
-            packages=packages,
-        ) or validate_image_reference(image or None)  # "" means unset: the SDK skips it too
+        bounds_err = (
+            validate_training_bounds(
+                num_nodes=num_nodes,
+                gpu_per_node=gpu_per_node,
+                script=script,
+                packages=packages,
+            )
+            or validate_image_reference(image or None)  # "" means unset: the SDK skips it too
+            or _validate_custom_script_args(script, func_args)
+        )
         if bounds_err:
             return bounds_err.model_dump()
 
