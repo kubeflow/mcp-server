@@ -239,7 +239,8 @@ class TestCircuitBreaker:
             for fut in futures:
                 fut.result()
 
-        assert cb.state in {CircuitState.CLOSED, CircuitState.OPEN, CircuitState.HALF_OPEN}
+        assert cb.state == CircuitState.CLOSED
+        assert 0 <= cb.failure_count <= 80
 
 
 # ─── get_breaker / configure ────────────────────────────────────────────────
