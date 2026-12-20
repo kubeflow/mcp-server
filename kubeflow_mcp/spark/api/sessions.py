@@ -117,11 +117,15 @@ def _validate_dynamic_allocation(spark_conf: dict[str, str] | None) -> str | Non
     ``spark.dynamicAllocation.maxExecutors``, not ``num_executors``, and Spark's own
     default for it is unlimited. Values are read the way Spark reads them: booleans
     case-insensitively and both after trimming whitespace.
+
+    Any ``enabled`` value other than a literal ``false`` counts as on: Spark expands
+    ``${...}`` references when it reads the key, so ``${spark.my.flag}`` or
+    ``${env:VAR}`` can resolve to true without the value here saying so.
     """
     if not isinstance(spark_conf, dict):
         return None
     enabled = spark_conf.get(_DYNAMIC_ALLOCATION_ENABLED)
-    if not isinstance(enabled, str) or enabled.strip().lower() != "true":
+    if enabled is None or (isinstance(enabled, str) and enabled.strip().lower() == "false"):
         return None
 
     required = f"set {_DYNAMIC_ALLOCATION_MAX} to an integer from 1 to {_MAX_EXECUTORS}"
@@ -131,9 +135,17 @@ def _validate_dynamic_allocation(spark_conf: dict[str, str] | None) -> str | Non
             f"spark_conf enables dynamic allocation, which Spark does not bound by default: "
             f"{required}"
         )
+    invalid = f"Invalid {_DYNAMIC_ALLOCATION_MAX}: {raw_max!r}; {required}"
     value = raw_max.strip() if isinstance(raw_max, str) else ""
-    if not re.fullmatch(r"\+?\d+", value, re.ASCII) or not 1 <= int(value) <= _MAX_EXECUTORS:
-        return f"Invalid {_DYNAMIC_ALLOCATION_MAX}: {raw_max!r}; {required}"
+    if not re.fullmatch(r"\+?\d+", value, re.ASCII):
+        return invalid
+    try:
+        max_executors = int(value)
+    except ValueError:
+        # Past Python's integer-string limit (4300 digits) int() raises.
+        return invalid
+    if not 1 <= max_executors <= _MAX_EXECUTORS:
+        return invalid
     return None
 
 
