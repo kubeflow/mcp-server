@@ -232,6 +232,59 @@ def test_wait_rejects_invalid_timeout(katib):
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected_field"),
+    [
+        ({"timeout_seconds": True}, "timeout_seconds"),
+        ({"timeout_seconds": False}, "timeout_seconds"),
+        ({"timeout_seconds": 30.5}, "timeout_seconds"),
+        ({"timeout_seconds": "600"}, "timeout_seconds"),
+        ({"timeout_seconds": None}, "timeout_seconds"),
+        ({"polling_interval": True}, "polling_interval"),
+        ({"polling_interval": False}, "polling_interval"),
+        ({"polling_interval": 5.5}, "polling_interval"),
+        ({"polling_interval": "15"}, "polling_interval"),
+        ({"polling_interval": None}, "polling_interval"),
+    ],
+)
+def test_wait_rejects_invalid_bound_types_before_namespace_check(
+    katib: object,
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, object],
+    expected_field: str,
+) -> None:
+    ns_calls: list[object] = []
+    monkeypatch.setattr(
+        monitoring,
+        "check_optimizer_namespace",
+        lambda ns: ns_calls.append(ns),
+    )
+
+    result = monitoring.wait_for_hpo_experiment("exp-1", **kwargs)
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert expected_field in result["error"]
+    assert ns_calls == []
+    assert katib.custom.calls == []
+
+
+def test_wait_validates_bounds_before_namespace_check(
+    katib: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ns_calls: list[object] = []
+    monkeypatch.setattr(
+        monitoring,
+        "check_optimizer_namespace",
+        lambda ns: ns_calls.append(ns),
+    )
+
+    result = monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=0)
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert ns_calls == []
+    assert katib.custom.calls == []
+
+
 def test_wait_not_found(katib, clock):
     result = monitoring.wait_for_hpo_experiment("missing", timeout_seconds=30)
     assert result["error_code"] == "RESOURCE_NOT_FOUND"

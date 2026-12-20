@@ -40,6 +40,7 @@ from kubeflow_mcp.common.utils import (
 from kubeflow_mcp.core.security import (
     truncate_log_output,
     validate_k8s_name,
+    validate_wait_bounds,
 )
 from kubeflow_mcp.optimizer.api import _katib
 from kubeflow_mcp.optimizer.api._common import (
@@ -257,34 +258,18 @@ def wait_for_hpo_experiment(
     if name_err is not None:
         return name_err.model_dump()
 
+    timeout_seconds, wait_err = validate_wait_bounds(
+        timeout_seconds,
+        polling_interval,
+        min_polling_interval=MIN_POLLING_INTERVAL,
+        max_wait_timeout=MAX_WAIT_TIMEOUT,
+    )
+    if wait_err is not None:
+        return wait_err.model_dump()
+
     ns_err = check_optimizer_namespace(namespace)
     if ns_err is not None:
         return ns_err.model_dump()
-
-    if timeout_seconds < 1:
-        return ToolError(
-            error=f"timeout_seconds must be >= 1, got {timeout_seconds}",
-            error_code=ErrorCode.VALIDATION_ERROR,
-        ).model_dump()
-    # Rejected rather than clamped upward, matching wait_for_training: silently
-    # polling slower than asked looks like the tool ignoring its own arguments.
-    if polling_interval < MIN_POLLING_INTERVAL:
-        return ToolError(
-            error=f"polling_interval must be >= {MIN_POLLING_INTERVAL}, got {polling_interval}",
-            error_code=ErrorCode.VALIDATION_ERROR,
-        ).model_dump()
-
-    timeout_seconds = min(timeout_seconds, MAX_WAIT_TIMEOUT)
-    # An interval at or above the timeout would poll once and give up, which
-    # matches wait_for_training's rule and the SDK's own.
-    if polling_interval >= timeout_seconds:
-        return ToolError(
-            error=(
-                "polling_interval must be strictly less than timeout_seconds, got "
-                f"polling_interval={polling_interval}, timeout_seconds={timeout_seconds}"
-            ),
-            error_code=ErrorCode.VALIDATION_ERROR,
-        ).model_dump()
 
     try:
         ns = get_optimizer_effective_namespace(namespace)
