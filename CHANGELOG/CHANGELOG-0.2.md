@@ -6,6 +6,25 @@ Kubeflow MCP Server 0.2.1 adds Spark, Pipelines and Katib clients, expands Train
 
 <!-- Original PR entries from the squashed release sync #570 are listed individually below. -->
 
+## ⚠️ Breaking Changes
+
+Changes since 0.1.1 that may need action when you upgrade.
+
+**Before upgrading**
+
+- Kubeflow Trainer `>=2.3.0,<2.4.0` is now required, and the Kubeflow SDK moves to `>=0.5.0,<0.6.0`. Upgrade Trainer on the cluster first. ([#201](https://github.com/kubeflow/mcp-server/pull/201))
+- JWT auth needs an issuer and an audience. If you set only `KUBEFLOW_MCP_JWKS_URI`, also set `KUBEFLOW_MCP_JWT_ISSUER` and `KUBEFLOW_MCP_JWT_AUDIENCE`, or the server won't start. Tokens without `exp` are rejected. ([#601](https://github.com/kubeflow/mcp-server/pull/601))
+- A policy or config file that can't be loaded, or a policy value with the wrong shape, now stops the server. Write `allow`, `deny` and `namespaces` as YAML lists and `read_only` as `true` or `false`. ([#285](https://github.com/kubeflow/mcp-server/pull/285), [#409](https://github.com/kubeflow/mcp-server/pull/409), [#431](https://github.com/kubeflow/mcp-server/pull/431), [#451](https://github.com/kubeflow/mcp-server/pull/451))
+- A custom persona that inherits from an unrestricted parent such as `platform-admin` now gets all tools. Review custom personas, since some gain access. ([#274](https://github.com/kubeflow/mcp-server/pull/274))
+- `rate_limit`, `rate_capacity` and `cb_failure_threshold` must be greater than 0, including when set through `KUBEFLOW_MCP_*` environment variables. ([#332](https://github.com/kubeflow/mcp-server/pull/332), [#351](https://github.com/kubeflow/mcp-server/pull/351))
+
+**Clients and agents**
+
+- Tool errors are returned with `isError: true`. Clients that raise on `isError` now raise on tool errors. ([#282](https://github.com/kubeflow/mcp-server/pull/282))
+- `update_training_job` returns a preview unless you pass `confirmed=True`. ([#198](https://github.com/kubeflow/mcp-server/pull/198))
+- `wait_for_training` returns `status: "Failed"` for a failed job instead of `SDK_ERROR`. Check `status`, not `reached`, which is also `false` on a timeout. ([#399](https://github.com/kubeflow/mcp-server/pull/399))
+- Tool tags moved from `ToolAnnotations` to `_meta.fastmcp.tags`, and the `mcp.session.id` span attribute is gone. The `sse` transport is deprecated; use `http`. ([#292](https://github.com/kubeflow/mcp-server/pull/292))
+
 ## 🚀 Features
 
 - feat(skills): add GitHub-hosted skill catalog skeleton ([#607](https://github.com/kubeflow/mcp-server/pull/607) by @abhijeet-dhumal)
