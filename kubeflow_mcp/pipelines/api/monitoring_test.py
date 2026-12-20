@@ -15,7 +15,7 @@
 """Tests for list_pipeline_runs, get_pipeline_run and get_pipeline_logs."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -91,6 +91,80 @@ class TestListPipelineRunsNamespaceFailClosed:
         return lambda experiment_id, **_: SimpleNamespace(
             experiment_id=experiment_id, namespace=namespaces.get(experiment_id)
         )
+
+    def test_shared_experiment_is_verified_once_per_page(self, kfp_client: MagicMock) -> None:
+        lookup = kfp_client._backend.experiment_api.experiment_service_get_experiment
+        runs = [make_run(run_id=str(i)) for i in range(200)]
+        kfp_client.list_runs.return_value = make_page("runs", runs, token="next", total=201)
+
+        first = list_pipeline_runs(limit=200)["data"]
+
+        assert [run["run_id"] for run in first["runs"]] == [run.run_id for run in runs]
+        assert first["next_page_token"] == "next"
+        assert first["total"] == 201
+        assert "runs_filtered" not in first
+        kfp_client.list_runs.assert_called_once()
+        lookup.assert_called_once_with(experiment_id="e-1")
+
+        # A later page must verify the experiment again, even with the same client.
+        lookup.side_effect = ApiException(403, "Forbidden")
+        kfp_client.list_runs.return_value = make_page("runs", [make_run()], total=201)
+        second = list_pipeline_runs(page_token="next", limit=200)["data"]
+
+        assert second["runs"] == []
+        assert second["runs_filtered"] == 1
+        assert lookup.call_count == 2
+
+    def test_filters_each_run_and_reuses_only_successful_lookups(
+        self, kfp_client: MagicMock
+    ) -> None:
+        lookup = kfp_client._backend.experiment_api.experiment_service_get_experiment
+        lookup.side_effect = [
+            ApiException(503, "Unavailable"),
+            SimpleNamespace(namespace="team-b"),
+            SimpleNamespace(namespace="team-a"),
+        ]
+        denied = make_run(run_id="other-team")
+        denied.experiment_id = "e-2"
+        missing = make_run(run_id="missing")
+        missing.experiment_id = None
+        runs = [
+            make_run(run_id="unavailable"),
+            denied,
+            make_run(run_id="retry"),
+            missing,
+            denied,
+            make_run(run_id="verified"),
+        ]
+        kfp_client.list_runs.return_value = make_page("runs", runs)
+
+        data = list_pipeline_runs()["data"]
+
+        assert [run["run_id"] for run in data["runs"]] == ["retry", "verified"]
+        assert data["runs_filtered"] == 4
+        assert lookup.call_args_list == [
+            call(experiment_id="e-1"),
+            call(experiment_id="e-2"),
+            call(experiment_id="e-1"),
+        ]
+
+    def test_legacy_empty_namespace_still_checks_allowlist(
+        self, kfp_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "kubeflow_mcp.pipelines.api._common.get_allowed_namespaces", lambda: {"team-a"}
+        )
+        kfp_client._backend = None
+        kfp_client.kfp_client = MagicMock(spec=["get_experiment"])
+        lookup = kfp_client.kfp_client.get_experiment
+        lookup.return_value = {"namespace": None}
+        kfp_client.list_runs.return_value = make_page("runs", [make_run(), make_run(run_id="next")])
+
+        data = list_pipeline_runs()["data"]
+
+        assert data["runs"] == []
+        assert data["runs_filtered"] == 2
+        lookup.assert_called_once_with(experiment_id="e-1")
 
     def test_allowlist_hides_runs_that_get_pipeline_run_would_deny(self, kfp_client, monkeypatch):
         # Reviewer's live case: allowlist configured, experiment namespace empty.

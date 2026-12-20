@@ -206,8 +206,12 @@ def list_pipeline_runs(
         # read would deny. Unverifiable runs are dropped, never reported.
         runs: list[dict[str, Any]] = []
         filtered = 0
+        experiment_namespaces: dict[str, str | None] = {}
         for raw_run in getattr(response, "runs", None) or []:
-            if check_run_namespace(client, raw_run, ns) is not None:
+            run_ns_err = check_run_namespace(
+                client, raw_run, ns, experiment_namespaces=experiment_namespaces
+            )
+            if run_ns_err is not None:
                 filtered += 1
                 continue
             runs.append(run_to_dict(raw_run))
