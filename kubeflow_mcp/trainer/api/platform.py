@@ -298,11 +298,9 @@ def inspect_controller(
             return ToolError(
                 error=f"Permission denied while looking up the controller pod: {e}",
                 error_code=ErrorCode.PERMISSION_DENIED,
-                details={
-                    **exception_details(e),
-                    "hint": "Grant the server's service account list access to pods "
-                    "in the controller namespace",
-                },
+                details=exception_details(e),
+                hint="Grant the server's service account list access to pods "
+                "in the controller namespace",
             ).model_dump()
         return ToolError(
             error=str(e),
@@ -636,7 +634,9 @@ def delete_runtime(
                     )
         except Exception as e:
             check_exc = e
-            logger.warning("Could not list TrainJobs that use runtime %s: %s", name, e)
+            logger.warning(
+                "Could not list TrainJobs that use runtime %s: %s", name, e, exc_info=True
+            )
 
         # An empty list only means "no dependents" if the listing worked, so the
         # preview says whether it did.
@@ -681,11 +681,9 @@ def delete_runtime(
                 return ToolError(
                     error=error,
                     error_code=ErrorCode.PERMISSION_DENIED,
-                    details={
-                        **exception_details(check_exc),
-                        "hint": "Grant the server's service account list access to "
-                        "TrainJobs in all namespaces, then retry",
-                    },
+                    details=exception_details(check_exc),
+                    hint="Grant the server's service account list access to "
+                    "TrainJobs in all namespaces, then retry",
                 ).model_dump()
             return ToolError(
                 error=error,
