@@ -237,9 +237,10 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
                         and amount > 0
                         and (match[2] is not None or "." not in match[1])
                     )
-                    suffix = (match[2] or "").lower()
-                    exponent = _MEMORY_EXPONENTS[suffix[0]] if suffix else 20
-                    memory_mib = amount * 2 ** (exponent - 20)
+                    if valid:
+                        suffix = (match[2] or "").lower()
+                        exponent = _MEMORY_EXPONENTS[suffix[0]] if suffix else 20
+                        memory_mib = amount * 2 ** (exponent - 20)
         except (ValueError, OverflowError):
             pass
         if not valid:
