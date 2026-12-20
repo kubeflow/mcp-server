@@ -15,6 +15,8 @@
 """Tests for planning helpers: HuggingFace model ID validation and suggestions."""
 
 import importlib.metadata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -1202,8 +1204,16 @@ def test_compatibility_classifies_required_api_failures(
         assert result["data"]["checks"][key]["status"] == "fail"
 
 
-@pytest.mark.parametrize("step", range(4), ids=["compatibility", "cluster", "estimate", "runtimes"])
-@pytest.mark.parametrize("code", ["PERMISSION_DENIED", "SDK_ERROR", "VALIDATION_ERROR"])
+_PRE_FLIGHT_FAILURES = [
+    pytest.param(step, code, id=f"{code}-{name}")
+    for code in ("PERMISSION_DENIED", "SDK_ERROR", "VALIDATION_ERROR")
+    for step, name in enumerate(("compatibility", "cluster", "estimate", "runtimes"))
+    # A failed Hub lookup stays in the report; see test_pre_flight_keeps_failed_hub_lookup.
+    if (name, code) != ("estimate", "SDK_ERROR")
+]
+
+
+@pytest.mark.parametrize(("step", "code"), _PRE_FLIGHT_FAILURES)
 def test_pre_flight_propagates_failed_checks(step: int, code: str) -> None:
     from kubeflow_mcp.core.server import _inject_meta
 
@@ -1233,3 +1243,103 @@ def test_pre_flight_propagates_failed_checks(step: int, code: str) -> None:
             later.assert_not_called()
     assert result == error
     assert "_meta" not in _inject_meta(result, "pre_flight")
+
+
+@contextmanager
+def _cluster_checks(cluster: dict[str, Any] | None = None) -> Iterator[MagicMock]:
+    """Patch the cluster side of pre_flight; yields the list_runtimes mock."""
+    with (
+        patch(
+            "kubeflow_mcp.trainer.api.planning.check_compatibility",
+            return_value={"success": True, "data": {"compatible": True, "blockers": []}},
+        ),
+        patch(
+            "kubeflow_mcp.trainer.api.planning.get_cluster_resources",
+            return_value=cluster or {"success": True, "data": {"gpu_total": 1}},
+        ),
+        patch(
+            "kubeflow_mcp.trainer.api.discovery.list_runtimes",
+            return_value={"success": True, "data": {"runtimes": [{"name": "torchtune"}]}},
+        ) as runtimes,
+    ):
+        yield runtimes
+
+
+def test_pre_flight_keeps_failed_hub_lookup() -> None:
+    """A failed Hub lookup says nothing about the cluster, so the report still comes back."""
+    error = {
+        "success": False,
+        "error": "Could not fetch model info from HuggingFace: Name or service not known",
+        "error_code": "SDK_ERROR",
+    }
+    with (
+        _cluster_checks() as runtimes,
+        patch("kubeflow_mcp.trainer.api.planning.estimate_resources", return_value=error),
+    ):
+        result = pre_flight(model="test/model")
+
+    runtimes.assert_called_once()
+    assert result["success"] is True
+    assert "error_code" not in result
+    data = result["data"]
+    assert data["estimate"] == error
+    assert data["runtimes"] == {"runtimes": [{"name": "torchtune"}]}
+    assert data["tool_selection"]["recommended"] == "fine_tune"
+
+
+@pytest.mark.parametrize("mode", ["full", "progressive"])
+async def test_pre_flight_hub_outage_does_not_open_breaker(mode: str) -> None:
+    """Without the Hub, pre_flight(model=...) used to fail with SDK_ERROR, so repeated
+    calls opened its breaker and blocked pre_flight() too."""
+    from fastmcp import Client
+
+    from kubeflow_mcp.core.resilience import CircuitState, get_breaker
+    from kubeflow_mcp.core.server import create_server
+
+    breaker = get_breaker("pre_flight")
+    calls = [{"model": "Qwen/Qwen2.5-0.5B-Instruct"}] * (breaker.failure_threshold + 1) + [{}]
+    with (
+        _cluster_checks(),
+        patch(
+            "huggingface_hub.model_info",
+            side_effect=ConnectionError("[Errno -2] Name or service not known"),
+        ),
+    ):
+        async with Client(create_server(clients=["trainer"], mode=mode)) as client:
+            for arguments in calls:
+                tool, args = "pre_flight", arguments
+                if mode != "full":
+                    tool = "execute_tool"
+                    args = {"tool_name": "pre_flight", "arguments": arguments}
+                response = await client.call_tool(tool, args, raise_on_error=False)
+                result = response.structured_content
+                assert not response.is_error
+                assert result["success"] is True
+                estimate = result["data"].get("estimate")
+                if arguments:
+                    assert estimate["error_code"] == "SDK_ERROR"
+                    assert "Name or service not known" in estimate["error"]
+                else:
+                    assert estimate is None
+
+    assert breaker.state == CircuitState.CLOSED
+
+
+async def test_pre_flight_cluster_outage_still_opens_breaker() -> None:
+    """Guard against the fix hiding real cluster failures from the breaker."""
+    from fastmcp import Client
+
+    from kubeflow_mcp.core.resilience import CircuitState, get_breaker
+    from kubeflow_mcp.core.server import create_server
+
+    breaker = get_breaker("pre_flight")
+    outage = {"success": False, "error": "connection refused", "error_code": "KUBERNETES_ERROR"}
+    with _cluster_checks(cluster=outage):
+        async with Client(create_server(clients=["trainer"])) as client:
+            for _ in range(breaker.failure_threshold):
+                response = await client.call_tool("pre_flight", {}, raise_on_error=False)
+                assert response.structured_content["error_code"] == "KUBERNETES_ERROR"
+            response = await client.call_tool("pre_flight", {}, raise_on_error=False)
+
+    assert response.structured_content["error_code"] == "CIRCUIT_OPEN"
+    assert breaker.state == CircuitState.OPEN
