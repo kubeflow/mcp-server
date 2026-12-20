@@ -645,6 +645,33 @@ _REQUIRED_SPEC_FIELDS: tuple[tuple[str, ...], ...] = (
 )
 
 
+def _trial_template_problem(template: Any) -> str | None:
+    """Validate Katib's trialTemplate source exclusivity and completion conditions."""
+    if not isinstance(template, dict):
+        return "spec.spec.trialTemplate must be an object"
+    for source in ("trialSpec", "configMap"):
+        val = template.get(source)
+        if val is not None and not isinstance(val, dict):
+            return f"spec.spec.trialTemplate.{source} must be an object"
+    trial_spec = template.get("trialSpec")
+    config_map = template.get("configMap")
+    if trial_spec is not None and config_map is not None:
+        return "spec.spec.trialTemplate cannot set both trialSpec and configMap"
+    if not trial_spec and not config_map:
+        return "spec.spec.trialTemplate must set either trialSpec or configMap"
+    kind = trial_spec.get("kind") if trial_spec is not None else None
+    if (
+        kind is not None
+        and kind not in DEFAULTED_TRIAL_KINDS
+        and not (template.get("successCondition") and template.get("failureCondition"))
+    ):
+        return (
+            f"spec.spec.trialTemplate needs successCondition and failureCondition for a "
+            f"{kind} trial; Katib only fills them in for {sorted(DEFAULTED_TRIAL_KINDS)}"
+        )
+    return None
+
+
 def _manifest_problem(manifest: dict[str, Any]) -> str | None:
     """Describe the first way a raw Experiment manifest is incomplete, if any."""
     expected_api_version = f"{KATIB_API_GROUP}/{KATIB_API_VERSION}"
@@ -679,19 +706,7 @@ def _manifest_problem(manifest: dict[str, Any]) -> str | None:
         value = body.get(field)
         if isinstance(value, int) and not isinstance(value, bool) and value > limit:
             return f"spec.spec.{field} must be at most {limit}, got {value}"
-    template = body["trialTemplate"]
-    trial_spec = template.get("trialSpec") if isinstance(template, dict) else None
-    kind = trial_spec.get("kind") if isinstance(trial_spec, dict) else None
-    if (
-        kind is not None
-        and kind not in DEFAULTED_TRIAL_KINDS
-        and not (template.get("successCondition") and template.get("failureCondition"))
-    ):
-        return (
-            f"spec.spec.trialTemplate needs successCondition and failureCondition for a "
-            f"{kind} trial; Katib only fills them in for {sorted(DEFAULTED_TRIAL_KINDS)}"
-        )
-    return None
+    return _trial_template_problem(body["trialTemplate"])
 
 
 def create_hpo_experiment_from_spec(
