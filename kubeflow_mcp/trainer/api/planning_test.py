@@ -29,6 +29,8 @@ from tests.common import TestCase
 from kubeflow_mcp.common.constants import (
     KUBEFLOW_SDK_VERSION_MIN,
     KUBEFLOW_SDK_VERSION_SPEC,
+    KUBEFLOW_TRAINER_VERSION_MIN,
+    KUBEFLOW_TRAINER_VERSION_SPEC,
     MIN_TRAINER_CRD_VERSION,
     TRAINER_CRD_NAME,
 )
@@ -36,6 +38,7 @@ from kubeflow_mcp.trainer.api.planning import (
     _check_k8s_version,
     _check_sdk_version,
     _check_trainer_crd,
+    _check_trainer_version,
     _detect_platform,
     _estimate_from_params,
     _get_model_info_from_hf,
@@ -739,6 +742,118 @@ class TestCheckCompatibility:
         assert res["success"] is False
         assert res["error_code"] == "KUBERNETES_ERROR"
         assert "Cluster dead" in res["error"]
+
+
+def _api_exception(status: int, reason: str | None = None) -> Exception:
+    from kubernetes.client.exceptions import ApiException
+
+    return ApiException(status=status, reason=reason)
+
+
+class TestCheckTrainerVersion:
+    """The installed Trainer release vs the supported range: a warning, never a blocker."""
+
+    @staticmethod
+    def _run(data=None, error=None):
+        api = MagicMock()
+        if error is not None:
+            api.read_namespaced_config_map.side_effect = error
+        else:
+            api.read_namespaced_config_map.return_value = SimpleNamespace(data=data)
+        checks: dict[str, dict[str, Any]] = {}
+        recommendations: list[str] = []
+        _check_trainer_version(checks, recommendations, lambda: api, 5)
+        return checks["trainer_version"], recommendations, api
+
+    def test_supported_release_passes(self):
+        check, recs, api = self._run(
+            {"kubeflow_trainer_version": f"v{KUBEFLOW_TRAINER_VERSION_MIN}"}
+        )
+        assert check["status"] == "pass"
+        assert check["required"] == KUBEFLOW_TRAINER_VERSION_SPEC
+        assert recs == []
+        args = api.read_namespaced_config_map.call_args.args
+        assert args == ("kubeflow-trainer-public", "kubeflow-system")
+
+    def test_release_candidate_inside_range_passes(self):
+        major, minor = KUBEFLOW_TRAINER_VERSION_MIN.split(".")[:2]
+        check, _, _ = self._run({"kubeflow_trainer_version": f"v{major}.{minor}.99-rc.1"})
+        assert check["status"] == "pass"
+
+    @pytest.mark.parametrize("installed", ["v2.2.0", "v9.0.0", "v9.0.0-rc.1"])
+    def test_release_outside_range_warns(self, installed):
+        check, recs, _ = self._run({"kubeflow_trainer_version": installed})
+        assert check == {
+            "status": "warn",
+            "version": installed,
+            "required": KUBEFLOW_TRAINER_VERSION_SPEC,
+        }
+        assert installed in recs[0] and KUBEFLOW_TRAINER_VERSION_SPEC in recs[0]
+
+    @pytest.mark.parametrize(
+        "data,error",
+        [
+            (None, _api_exception(404)),
+            (None, _api_exception(403)),
+            ({}, None),
+            (None, None),
+            ({"kubeflow_trainer_version": "latest"}, None),
+        ],
+        ids=["missing", "forbidden", "no-key", "no-data", "custom-build"],
+    )
+    def test_unreadable_release_is_unknown_not_a_failure(self, data, error):
+        check, recs, _ = self._run(data, error)
+        assert check["status"] == "unknown"
+        assert recs == []
+
+    def test_missing_packaging_is_unknown_not_an_error(self):
+        with patch.dict("sys.modules", {"packaging.version": None}):
+            check, recs, _ = self._run({"kubeflow_trainer_version": "v2.2.0"})
+        assert check["status"] == "unknown"
+        assert recs == []
+
+    def test_unknown_detail_is_short(self):
+        check, _, _ = self._run(error=_api_exception(403, "Forbidden"))
+        assert check["detail"].endswith("in namespace 'kubeflow-system': Forbidden")
+
+    def test_namespace_follows_sdk_variable(self, monkeypatch):
+        monkeypatch.setenv("KUBEFLOW_SYSTEM_NAMESPACE", "trainer-ns")
+        _, _, api = self._run({"kubeflow_trainer_version": f"v{KUBEFLOW_TRAINER_VERSION_MIN}"})
+        assert api.read_namespaced_config_map.call_args.args[1] == "trainer-ns"
+
+
+class TestCheckCompatibilityTrainerRelease:
+    """End to end through check_compatibility, as an agent sees it (#669)."""
+
+    @staticmethod
+    def _compat(installed: str, crd_installed: bool = True) -> tuple[dict[str, Any], MagicMock]:
+        core = MagicMock()
+        core.read_namespaced_config_map.return_value = SimpleNamespace(
+            data={"kubeflow_trainer_version": installed}
+        )
+        with (
+            patch("kubeflow_mcp.trainer.api.planning._check_k8s_version"),
+            patch(
+                "kubeflow_mcp.trainer.api.planning._check_trainer_crd",
+                return_value=crd_installed,
+            ),
+            patch("kubeflow_mcp.trainer.api.planning._check_sdk_version"),
+            patch("kubeflow_mcp.trainer.api.planning._detect_platform", return_value="kubernetes"),
+            patch("kubeflow_mcp.common.utils.get_core_v1_api", return_value=core),
+        ):
+            return check_compatibility()["data"], core
+
+    def test_unsupported_release_warns_but_stays_compatible(self):
+        data, _ = self._compat("v2.2.0")
+        assert data["checks"]["trainer_version"]["status"] == "warn"
+        assert data["compatible"] is True
+        assert data["blockers"] == []
+        assert "v2.2.0" in data["recommendations"][0]
+
+    def test_release_not_read_without_the_crd(self):
+        data, core = self._compat("v2.2.0", crd_installed=False)
+        assert "trainer_version" not in data["checks"]
+        core.read_namespaced_config_map.assert_not_called()
 
 
 # ─── get_cluster_resources ─────────────────────────────────────────────────
