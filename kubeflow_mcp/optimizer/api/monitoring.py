@@ -37,6 +37,11 @@ from kubeflow_mcp.common.utils import (
     get_custom_objects_api,
     get_optimizer_effective_namespace,
 )
+from kubeflow_mcp.core.long_running import (
+    cancellable_sleep,
+    raise_if_cancelled,
+    report_progress,
+)
 from kubeflow_mcp.core.security import (
     truncate_log_output,
     validate_k8s_name,
@@ -291,6 +296,8 @@ def wait_for_hpo_experiment(
         deadline = time.monotonic() + timeout_seconds
         while True:
             summary = experiment_summary_from_cr(_katib.read_experiment(name, ns))
+            # Cancelled while reading the experiment: end as cancelled, not as reached.
+            raise_if_cancelled()
             if summary["status"] in _TERMINAL_PHASES:
                 summary.pop("name")
                 summary.pop("creation_timestamp")
@@ -302,12 +309,15 @@ def wait_for_hpo_experiment(
                         **summary,
                     }
                 ).model_dump()
+            report_progress(f"Experiment '{name}' is {summary['status']}", total=timeout_seconds)
             # Sleep at most until the deadline, then check once more, so an
             # experiment finishing in the last interval is still reported.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(polling_interval, remaining))
+            # A cancelled request stops during the sleep instead of polling until the
+            # timeout.
+            cancellable_sleep(min(polling_interval, remaining))
 
         return ToolResponse(
             data={

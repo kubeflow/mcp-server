@@ -15,9 +15,13 @@
 """Unit tests for optimizer monitoring tools, against a fake Katib cluster."""
 
 import itertools
+import threading
+import time
 
 import pytest
 
+from kubeflow_mcp.core import long_running
+from kubeflow_mcp.core.long_running import ToolCancelled, offload
 from kubeflow_mcp.optimizer.api import monitoring
 from kubeflow_mcp.optimizer.api.optimization import ALGORITHMS
 from kubeflow_mcp.optimizer.conftest import (
@@ -188,6 +192,56 @@ def test_wait_polls_until_the_experiment_finishes(katib, clock, monkeypatch):
     ]
     assert data["status"] == "Failed"
     assert clock == [5, 5]
+
+
+def test_wait_stops_as_soon_as_the_request_is_cancelled(katib, tool_call, monkeypatch):
+    reads: list[str] = []
+    running = experiment_cr(status={"trialsRunning": 1})
+
+    def read(**_kwargs):
+        reads.append("exp-1")
+        return running
+
+    monkeypatch.setattr(katib.custom, "get_namespaced_custom_object", read)
+    cancel = threading.Timer(0.05, tool_call.set)
+    cancel.start()
+    start = time.perf_counter()
+    try:
+        with pytest.raises(ToolCancelled):
+            monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=60, polling_interval=5)
+    finally:
+        cancel.cancel()
+    # Cancelled during the first sleep: no second read, and no waiting out the
+    # 5 s polling interval.
+    assert reads == ["exp-1"]
+    assert time.perf_counter() - start < 2
+
+
+def test_cancelled_wait_does_not_report_the_phase_it_read(katib, clock, cancelled_tool_call):
+    katib.add_experiment(experiment_cr(conditions=_COMPLETE))
+    with pytest.raises(ToolCancelled):
+        monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=60, polling_interval=5)
+    assert clock == []
+
+
+async def test_wait_reports_progress_between_polls(katib, monkeypatch):
+    running = experiment_cr(status={"trialsRunning": 1})
+    complete = experiment_cr(conditions=_COMPLETE)
+    states = itertools.chain([running, running], itertools.repeat(complete))
+    monkeypatch.setattr(katib.custom, "get_namespaced_custom_object", lambda **_: next(states))
+    monkeypatch.setattr(f"{_MON}.cancellable_sleep", lambda _seconds: None)
+    sent: list[tuple[float | None, str | None]] = []
+
+    async def send(progress: float, total: float | None, message: str | None) -> None:
+        sent.append((total, message))
+
+    monkeypatch.setattr(long_running, "_progress_sender", lambda: send)
+    wait = offload(monitoring.wait_for_hpo_experiment, is_blocking=lambda _kwargs: True)
+
+    result = await wait(name="exp-1", timeout_seconds=60, polling_interval=5)
+
+    assert result["data"]["status"] == "Complete"
+    assert sent == [(60, "Experiment 'exp-1' is Running")] * 2
 
 
 def test_wait_times_out_with_the_last_seen_phase(katib, clock):

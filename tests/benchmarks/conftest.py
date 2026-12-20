@@ -61,6 +61,16 @@ def record_latency_benchmark(
     yield run
 
 
+@pytest.fixture
+def record_latency_samples() -> Callable[[str, list[float]], None]:
+    """Record latencies measured by the test itself, e.g. for concurrent calls."""
+
+    def record(name: str, samples_ms: list[float]) -> None:
+        LATENCY_RESULTS.append(_latency_result(name, samples_ms))
+
+    return record
+
+
 def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: Any) -> None:
     if not LATENCY_RESULTS:
         return

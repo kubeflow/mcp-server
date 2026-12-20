@@ -44,6 +44,7 @@ from kubeflow_mcp.common.constants import (
     ErrorCode,
     record_tool_result,
 )
+from kubeflow_mcp.core.long_running import ToolCancelled
 from kubeflow_mcp.core.resilience import get_breaker
 
 logger = logging.getLogger(__name__)
@@ -262,6 +263,10 @@ def execute_tool(tool_name: str, arguments: dict[str, Any] | None = None) -> dic
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=Warning, module="urllib3")
             result = func(**args)
+    except ToolCancelled:
+        # A cancelled call says nothing about the tool's backend: free the slot.
+        breaker.release(generation)
+        raise
     except Exception as e:
         breaker.record_failure(generation)
         return {"error": str(e), "error_code": ErrorCode.SDK_ERROR, "tool": tool_name}
