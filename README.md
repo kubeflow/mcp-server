@@ -226,6 +226,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `MCP_TRANSPORT` | `stdio` | Transport protocol (`http`, `stdio`) |
 | `KUBEFLOW_MCP_CLIENTS` | `trainer` | Comma-separated client modules |
 | `KUBEFLOW_MCP_PERSONA` | `readonly` | Active persona name |
+| `KUBEFLOW_MCP_MODE` | `full` | Tool loading mode (`full`, `progressive`, `semantic`) |
 | `KUBEFLOW_MCP_INSTRUCTION_TIER` | `full` | Instruction verbosity (`full`, `compact`, `minimal`) |
 | `KUBEFLOW_MCP_AUTH_TOKEN` | _(none)_ | Bearer token for HTTP auth (dev/staging) |
 | `KUBEFLOW_MCP_JWKS_URI` | _(none)_ | JWKS endpoint for JWT verification (production) |
