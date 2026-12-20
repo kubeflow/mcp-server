@@ -1520,14 +1520,14 @@ def run_custom_training(
         if bounds_err:
             return bounds_err.model_dump()
 
-        ns_err = check_namespace_allowed(namespace)
-        if ns_err:
-            return ns_err.model_dump()
-
         if name:
             err = validate_k8s_name(name)
             if err:
                 return err.model_dump()
+
+        ns_err = check_namespace_allowed(namespace)
+        if ns_err:
+            return ns_err.model_dump()
 
         effective_resources = resources_per_node or (
             {"gpu": gpu_per_node} if gpu_per_node > 0 else None
@@ -1740,14 +1740,14 @@ def run_container_training(
         if bounds_err:
             return bounds_err.model_dump()
 
-        ns_err = check_namespace_allowed(namespace)
-        if ns_err:
-            return ns_err.model_dump()
-
         if name:
             err = validate_k8s_name(name)
             if err:
                 return err.model_dump()
+
+        ns_err = check_namespace_allowed(namespace)
+        if ns_err:
+            return ns_err.model_dump()
 
         effective_resources = resources_per_node or (
             {"gpu": gpu_per_node} if gpu_per_node > 0 else None
