@@ -31,9 +31,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from kubeflow.trainer.constants.constants import (
+    DATASET_INITIALIZER,
     DATASET_PATH,
     DEFAULT_PIP_INDEX_URLS,
     DEFAULT_TRAINING_RUNTIME,
+    NODE,
 )
 from kubernetes import client as k8s_client
 
@@ -58,6 +60,7 @@ from kubeflow_mcp.common.utils import (
     get_trainer_client_for_namespace,
 )
 from kubeflow_mcp.core.security import (
+    MAX_NAME_LENGTH,
     check_namespace_allowed,
     is_safe_python_code,
     mask_sensitive_data,
@@ -832,6 +835,28 @@ def _build_runtime_patch(
     return options
 
 
+def _job_name_error(name: str, num_nodes: int, step: str = NODE) -> ToolError | None:
+    """Reject a TrainJob name Trainer or JobSet would refuse, before any preview.
+
+    JobSet names pods "<job>-<step>-0-<node>-<5 random characters>" and refuses a
+    job whose pod names would pass 63 characters. By then the TrainJob exists, so
+    it looks submitted but never starts.
+    """
+    err = validate_k8s_name(name)
+    if err is not None:
+        return err
+    limit = MAX_NAME_LENGTH - len(f"-{step}-0-{num_nodes - 1}-xxxxx")
+    if len(name) > limit or not name[0].isalpha():
+        return ToolError(
+            error=(
+                f"name must start with a letter and be at most {limit} characters, to leave "
+                f"room for this job's pod names, got '{name}' ({len(name)} characters)"
+            ),
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    return None
+
+
 def _validate_fine_tune_params(
     model: str,
     dataset: str,
@@ -857,7 +882,7 @@ def _validate_fine_tune_params(
     # Local checks first. With an allowlist and no namespace, the namespace check
     # resolves the default through the Trainer SDK, so it must not run on bad input.
     if name:
-        err = validate_k8s_name(name)
+        err = _job_name_error(name, 1, DATASET_INITIALIZER)
         if err:
             return err.model_dump()
 
@@ -1525,7 +1550,7 @@ def run_custom_training(
             return ns_err.model_dump()
 
         if name:
-            err = validate_k8s_name(name)
+            err = _job_name_error(name, num_nodes)
             if err:
                 return err.model_dump()
 
@@ -1745,7 +1770,7 @@ def run_container_training(
             return ns_err.model_dump()
 
         if name:
-            err = validate_k8s_name(name)
+            err = _job_name_error(name, num_nodes)
             if err:
                 return err.model_dump()
 
