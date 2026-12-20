@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastmcp import Client
+from kubernetes.client.exceptions import ApiException
 from tests.common import SDK_ERROR, VALIDATION_ERROR
 
 from kubeflow_mcp.common.utils import K8S_TIMEOUT
@@ -67,6 +68,19 @@ class TestHealthCheck:
         data = result["data"]
         assert data["status"] == "degraded"
         assert data["kubernetes"] is False
+
+    @pytest.mark.parametrize(("status", "reachable"), [(403, True), (401, False)])
+    @patch("kubeflow_mcp.common.utils.get_core_v1_api")
+    def test_health_check_forbidden_namespace_list_is_still_reachable(
+        self, mock_get_core_v1_api: MagicMock, status: int, reachable: bool
+    ) -> None:
+        """A 403 from namespace-scoped RBAC is not a connectivity failure; 401 is."""
+        mock_get_core_v1_api.return_value.list_namespace.side_effect = ApiException(status=status)
+
+        data = health_check()["data"]
+
+        assert data["kubernetes"] is reachable
+        assert data["status"] == ("healthy" if reachable else "degraded")
 
 
 class TestGetServerLogs:

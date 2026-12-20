@@ -284,12 +284,14 @@ before starting the server locally.
 
 ### Minimum RBAC
 
-The server needs read access to nodes, namespaces, and the Trainer CRD to function, plus TrainJob
-lifecycle permissions for write personas. The full `ClusterRole` YAML is in
+The server needs read access to nodes and the Trainer CRD to function, plus TrainJob lifecycle
+permissions for write personas. Listing namespaces is optional (see `health_check` below). The
+full `ClusterRole` YAML is in
 [ARCHITECTURE.md — RBAC Configuration](../ARCHITECTURE.md#rbac-configuration).
 
 For a quick connectivity check, the `health_check` tool probes `list_namespace` — if Kubernetes is
-unreachable it returns `"status": "degraded"`.
+unreachable it returns `"status": "degraded"`. Listing namespaces is optional: with namespace-scoped
+RBAC the probe gets a 403, which still counts as reachable.
 
 ### Namespace restrictions (policy file)
 
