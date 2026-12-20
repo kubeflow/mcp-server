@@ -18,6 +18,7 @@ Covers the confirm gate, name validation, the MCP ownership label written on
 create, and the ownership guard enforced on delete.
 """
 
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -214,6 +215,68 @@ class TestCreateGuardsInput:
         )
         assert out.get("status") != "preview"
         assert out["error_code"] == "VALIDATION_ERROR"
+
+    @pytest.mark.parametrize(
+        "conf",
+        [
+            {"spark.dynamicAllocation.enabled": "true"},
+            {"spark.dynamicAllocation.enabled": " TRUE "},
+            {
+                "spark.dynamicAllocation.enabled": "true",
+                "spark.dynamicAllocation.maxExecutors": "0",
+            },
+            {
+                "spark.dynamicAllocation.enabled": "true",
+                "spark.dynamicAllocation.maxExecutors": str(sessions._MAX_EXECUTORS + 1),
+            },
+            {
+                "spark.dynamicAllocation.enabled": "true",
+                "spark.dynamicAllocation.maxExecutors": "-5",
+            },
+            {
+                "spark.dynamicAllocation.enabled": "true",
+                "spark.dynamicAllocation.maxExecutors": "2.5",
+            },
+            {"spark.dynamicAllocation.enabled": "true", "spark.dynamicAllocation.maxExecutors": ""},
+            {"spark.dynamicAllocation.enabled": "true", "spark.dynamicAllocation.maxExecutors": 50},
+            # Past Python's 4300-digit int-string limit, int() raises ValueError.
+            {
+                "spark.dynamicAllocation.enabled": "true",
+                "spark.dynamicAllocation.maxExecutors": "9" * 4301,
+            },
+            # Spark expands ${...} when it reads the key, so these can resolve to true.
+            {"spark.dynamicAllocation.enabled": "${spark.my.flag}", "spark.my.flag": "true"},
+            {"spark.dynamicAllocation.enabled": "${env:DYNAMIC_ALLOCATION}"},
+        ],
+    )
+    def test_dynamic_allocation_above_executor_max_rejected(self, conf: dict[str, Any]) -> None:
+        """Dynamic allocation scales executors by maxExecutors, not num_executors, and
+        Spark leaves it unbounded by default, so it must stay inside the same ceiling."""
+        out = sessions.create_spark_session(name="etl", spark_conf=conf, namespace="default")
+        assert out.get("status") != "preview"
+        assert out["error_code"] == "VALIDATION_ERROR"
+        assert "spark.dynamicAllocation.maxExecutors" in out["error"]
+
+    @pytest.mark.parametrize("max_executors", ["1", str(sessions._MAX_EXECUTORS), " 10 ", "+10"])
+    def test_dynamic_allocation_within_executor_max_allowed(self, max_executors: str) -> None:
+        conf = {
+            "spark.dynamicAllocation.enabled": "true",
+            "spark.dynamicAllocation.shuffleTracking.enabled": "true",
+            "spark.dynamicAllocation.maxExecutors": max_executors,
+        }
+        out = sessions.create_spark_session(name="etl", spark_conf=conf, namespace="default")
+        assert out["status"] == "preview"
+        assert out["config"]["spark_conf"] == conf
+
+    @pytest.mark.parametrize("enabled", ["false", " FALSE "])
+    def test_max_executors_ignored_when_dynamic_allocation_is_off(self, enabled: str) -> None:
+        # Spark reads maxExecutors only with dynamic allocation on.
+        conf = {
+            "spark.dynamicAllocation.enabled": enabled,
+            "spark.dynamicAllocation.maxExecutors": "1000",
+        }
+        out = sessions.create_spark_session(name="etl", spark_conf=conf, namespace="default")
+        assert out["status"] == "preview"
 
     def test_ordinary_spark_conf_still_allowed(self):
         out = sessions.create_spark_session(

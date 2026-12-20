@@ -104,6 +104,51 @@ def _validate_spark_conf(spark_conf: dict[str, str] | None) -> str | None:
     )
 
 
+_DYNAMIC_ALLOCATION_ENABLED = "spark.dynamicAllocation.enabled"
+_DYNAMIC_ALLOCATION_MAX = "spark.dynamicAllocation.maxExecutors"
+
+
+def _validate_dynamic_allocation(spark_conf: dict[str, str] | None) -> str | None:
+    """Return an error message if *spark_conf* lets executors scale past the ceiling.
+
+    The SDK copies ``spark_conf`` into the SparkConnect CR unchanged and never sets
+    ``spec.dynamicAllocation``, so Spark Operator passes these keys straight to Spark.
+    With dynamic allocation on, the executor count is driven by
+    ``spark.dynamicAllocation.maxExecutors``, not ``num_executors``, and Spark's own
+    default for it is unlimited. Values are read the way Spark reads them: booleans
+    case-insensitively and both after trimming whitespace.
+
+    Any ``enabled`` value other than a literal ``false`` counts as on: Spark expands
+    ``${...}`` references when it reads the key, so ``${spark.my.flag}`` or
+    ``${env:VAR}`` can resolve to true without the value here saying so.
+    """
+    if not isinstance(spark_conf, dict):
+        return None
+    enabled = spark_conf.get(_DYNAMIC_ALLOCATION_ENABLED)
+    if enabled is None or (isinstance(enabled, str) and enabled.strip().lower() == "false"):
+        return None
+
+    required = f"set {_DYNAMIC_ALLOCATION_MAX} to an integer from 1 to {_MAX_EXECUTORS}"
+    raw_max = spark_conf.get(_DYNAMIC_ALLOCATION_MAX)
+    if raw_max is None:
+        return (
+            f"spark_conf enables dynamic allocation, which Spark does not bound by default: "
+            f"{required}"
+        )
+    invalid = f"Invalid {_DYNAMIC_ALLOCATION_MAX}: {raw_max!r}; {required}"
+    value = raw_max.strip() if isinstance(raw_max, str) else ""
+    if not re.fullmatch(r"\+?\d+", value, re.ASCII):
+        return invalid
+    try:
+        max_executors = int(value)
+    except ValueError:
+        # Past Python's integer-string limit (4300 digits) int() raises.
+        return invalid
+    if not 1 <= max_executors <= _MAX_EXECUTORS:
+        return invalid
+    return None
+
+
 def _generate_session_name() -> str:
     """Generate a unique, RFC 1123-compliant SparkConnect session name."""
     return f"spark-connect-{uuid.uuid4().hex[:8]}"
@@ -186,7 +231,7 @@ def _validate_create_inputs(
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
 
-    conf_err = _validate_spark_conf(spark_conf)
+    conf_err = _validate_spark_conf(spark_conf) or _validate_dynamic_allocation(spark_conf)
     if conf_err is not None:
         return ToolError(error=conf_err, error_code=ErrorCode.VALIDATION_ERROR)
 
