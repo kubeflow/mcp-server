@@ -39,6 +39,7 @@ from kubeflow_katib_api import models
 from kubeflow_mcp.common import utils as mcp_utils
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import PreviewResponse, ToolError, ToolResponse
+from kubeflow_mcp.core.config import load_config
 from kubeflow_mcp.core.security import validate_image_reference, validate_k8s_name
 from kubeflow_mcp.optimizer.api._common import check_optimizer_namespace, experiment_error
 from kubeflow_mcp.optimizer.constants import (
@@ -442,14 +443,28 @@ def _create(experiment: dict[str, Any], namespace: str, name: str) -> dict[str, 
     ).model_dump()
 
 
+def _resolve_optimizer_defaults(
+    algorithm: str | None,
+    max_trial_count: int | None,
+) -> tuple[str, int]:
+    """Resolve omitted algorithm/max_trial_count from OptimizerConfig."""
+    if algorithm is not None and max_trial_count is not None:
+        return algorithm, max_trial_count
+    optimizer_cfg = load_config().optimizer
+    return (
+        optimizer_cfg.default_algorithm if algorithm is None else algorithm,
+        optimizer_cfg.max_trials if max_trial_count is None else max_trial_count,
+    )
+
+
 def create_hpo_experiment(
     name: str,
     objective_metric: str,
     search_space: dict[str, Any],
     trial_template: dict[str, Any],
     objective_type: str = "maximize",
-    algorithm: str = "random",
-    max_trial_count: int = 10,
+    algorithm: str | None = None,
+    max_trial_count: int | None = None,
     parallel_trial_count: int = 2,
     max_failed_trials: int | None = None,
     primary_container_name: str | None = None,
@@ -493,8 +508,10 @@ def create_hpo_experiment(
         search_space: Parameter ranges to explore (see format above).
         trial_template: Katib ``trialSpec`` for the workload to run per trial.
         objective_type: ``"maximize"`` or ``"minimize"``. Default ``"maximize"``.
-        algorithm: Suggestion algorithm; one of :data:`ALGORITHMS`.
-        max_trial_count: Total trials to run. Default 10.
+        algorithm: Suggestion algorithm; one of :data:`ALGORITHMS`. Defaults to
+            ``optimizer.default_algorithm`` from config (``"random"`` if unset).
+        max_trial_count: Total trials to run. Defaults to
+            ``optimizer.max_trials`` from config (``10`` if unset).
         parallel_trial_count: Trials to run concurrently. Default 2.
         max_failed_trials: Failed trials tolerated before the experiment fails.
         primary_container_name: Container Katib collects metrics from; every pod
@@ -533,6 +550,33 @@ def create_hpo_experiment(
             ),
         ).model_dump()
 
+    try:
+        resolved_algorithm, resolved_max_trials = _resolve_optimizer_defaults(
+            algorithm, max_trial_count
+        )
+    except (ValueError, RuntimeError) as e:
+        return ToolError(
+            error=f"Invalid optimizer configuration: {e}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        ).model_dump()
+
+    bad_max_trials = (
+        isinstance(resolved_max_trials, bool)
+        or not isinstance(resolved_max_trials, int)
+        or not 1 <= resolved_max_trials <= MAX_TRIAL_COUNT_LIMIT
+    )
+    bad_parallel = (
+        isinstance(parallel_trial_count, bool)
+        or not isinstance(parallel_trial_count, int)
+        or not 1 <= parallel_trial_count <= MAX_PARALLEL_TRIAL_LIMIT
+    )
+    bad_max_failed = max_failed_trials is not None and (
+        isinstance(max_failed_trials, bool)
+        or not isinstance(max_failed_trials, int)
+        or bad_max_trials
+        or not 0 <= max_failed_trials <= resolved_max_trials
+    )
+
     # (is_invalid, message) pairs, evaluated in order; the first failure wins.
     # Kept as a table so adding a rule does not add another return path.
     problems: list[tuple[bool, str]] = [
@@ -541,32 +585,33 @@ def create_hpo_experiment(
             f"objective_type must be one of {sorted(OBJECTIVE_TYPES)}, got '{objective_type}'",
         ),
         (
-            algorithm not in ALGORITHMS,
-            f"algorithm must be one of {sorted(ALGORITHMS)}, got '{algorithm}'",
+            not isinstance(resolved_algorithm, str) or resolved_algorithm not in ALGORITHMS,
+            f"algorithm must be one of {sorted(ALGORITHMS)}, got '{resolved_algorithm}'",
         ),
         (
             not isinstance(search_space, dict) or not search_space,
             "search_space must define at least one parameter",
         ),
         (
-            not 1 <= max_trial_count <= MAX_TRIAL_COUNT_LIMIT,
-            f"max_trial_count must be between 1 and {MAX_TRIAL_COUNT_LIMIT}, got {max_trial_count}",
+            bad_max_trials,
+            f"max_trial_count must be between 1 and {MAX_TRIAL_COUNT_LIMIT}, "
+            f"got {resolved_max_trials}",
         ),
         (
-            not 1 <= parallel_trial_count <= MAX_PARALLEL_TRIAL_LIMIT,
+            bad_parallel,
             f"parallel_trial_count must be between 1 and {MAX_PARALLEL_TRIAL_LIMIT}, "
             f"got {parallel_trial_count}",
         ),
         # Katib's webhook rejects both of these; catching them here keeps the
         # preview honest about what will be admitted.
         (
-            parallel_trial_count > max_trial_count,
+            not bad_max_trials and not bad_parallel and parallel_trial_count > resolved_max_trials,
             f"parallel_trial_count ({parallel_trial_count}) must not exceed "
-            f"max_trial_count ({max_trial_count})",
+            f"max_trial_count ({resolved_max_trials})",
         ),
         (
-            max_failed_trials is not None and not 0 <= max_failed_trials <= max_trial_count,
-            f"max_failed_trials must be between 0 and max_trial_count ({max_trial_count}), "
+            bad_max_failed,
+            f"max_failed_trials must be between 0 and max_trial_count ({resolved_max_trials}), "
             f"got {max_failed_trials}",
         ),
     ]
@@ -609,8 +654,8 @@ def create_hpo_experiment(
             objective_type=objective_type,
             parameters=parameters,
             trial_template=trial_template,
-            algorithm=algorithm,
-            max_trial_count=max_trial_count,
+            algorithm=resolved_algorithm,
+            max_trial_count=resolved_max_trials,
             parallel_trial_count=parallel_trial_count,
             max_failed_trials=max_failed_trials,
             primary_container_name=primary_container,
@@ -621,9 +666,9 @@ def create_hpo_experiment(
     if not confirmed:
         return PreviewResponse(
             message=(
-                f"Will create experiment '{name}' in '{ns}': {max_trial_count} trials "
+                f"Will create experiment '{name}' in '{ns}': {resolved_max_trials} trials "
                 f"({parallel_trial_count} in parallel) optimizing '{objective_metric}' "
-                f"via '{algorithm}'. Set confirmed=True to submit."
+                f"via '{resolved_algorithm}'. Set confirmed=True to submit."
             ),
             config=experiment,
         ).model_dump()

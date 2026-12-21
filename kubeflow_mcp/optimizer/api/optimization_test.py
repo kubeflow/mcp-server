@@ -993,3 +993,89 @@ def test_from_spec_still_allows_hyperband_with_its_settings():
     with cluster():
         result = opt.create_hpo_experiment_from_spec(spec=manifest)
     assert result["status"] == "preview"
+
+
+# ─── OptimizerConfig defaults wiring ────────────────────────────────────────
+
+
+def test_create_uses_optimizer_config_defaults() -> None:
+    from kubeflow_mcp.core.config import Config, OptimizerConfig
+
+    cfg = Config(optimizer=OptimizerConfig(default_algorithm="tpe", max_trials=25))
+    with cluster(), patch.object(opt, "load_config", return_value=cfg):
+        result = _create()
+
+    assert result["status"] == "preview"
+    spec = result["config"]["spec"]
+    assert spec["algorithm"] == {"algorithmName": "tpe"}
+    assert spec["maxTrialCount"] == 25
+    assert "25 trials" in result["message"]
+    assert "via 'tpe'" in result["message"]
+
+
+def test_create_explicit_args_override_optimizer_config() -> None:
+    from kubeflow_mcp.core.config import Config, OptimizerConfig
+
+    cfg = Config(optimizer=OptimizerConfig(default_algorithm="tpe", max_trials=25))
+    with cluster(), patch.object(opt, "load_config", return_value=cfg):
+        result = _create(algorithm="random", max_trial_count=5)
+
+    spec = result["config"]["spec"]
+    assert spec["algorithm"] == {"algorithmName": "random"}
+    assert spec["maxTrialCount"] == 5
+
+
+def test_create_skips_config_load_when_both_args_provided() -> None:
+    with cluster(), patch.object(opt, "load_config") as mock_load:
+        result = _create(algorithm="sobol", max_trial_count=8)
+
+    assert result["status"] == "preview"
+    mock_load.assert_not_called()
+
+
+def test_create_rejects_invalid_algorithm_from_config() -> None:
+    from kubeflow_mcp.core.config import Config, OptimizerConfig
+
+    cfg = Config(optimizer=OptimizerConfig(default_algorithm="bogus", max_trials=10))
+    with cluster() as api, patch.object(opt, "load_config", return_value=cfg):
+        result = _create()
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert "algorithm must be one of" in result["error"]
+    assert "bogus" in result["error"]
+    api.create_namespaced_custom_object.assert_not_called()
+
+
+def test_create_handles_config_load_error() -> None:
+    with cluster() as api, patch.object(opt, "load_config", side_effect=ValueError("bad yaml")):
+        result = _create()
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert "Invalid optimizer configuration: bad yaml" in result["error"]
+    api.create_namespaced_custom_object.assert_not_called()
+
+
+def test_create_rejects_config_max_trials_below_parallel_default() -> None:
+    from kubeflow_mcp.core.config import Config, OptimizerConfig
+
+    cfg = Config(optimizer=OptimizerConfig(default_algorithm="random", max_trials=1))
+    with cluster() as api, patch.object(opt, "load_config", return_value=cfg):
+        result = _create()
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert "parallel_trial_count (2) must not exceed max_trial_count (1)" in result["error"]
+    api.create_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["max_trial_count", "parallel_trial_count", "max_failed_trials"],
+)
+@pytest.mark.parametrize("value", [True, False, 1.5, "2"])
+def test_create_rejects_boolean_and_non_int_trial_bounds(field: str, value: object) -> None:
+    with cluster() as api:
+        result = _create(**{field: value})
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert field in result["error"]
+    api.create_namespaced_custom_object.assert_not_called()

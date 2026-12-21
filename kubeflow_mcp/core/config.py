@@ -150,7 +150,7 @@ class OptimizerConfig(BaseModel):
     """Optimizer-specific configuration."""
 
     default_algorithm: str = Field(default="random")
-    max_trials: int = Field(default=10)
+    max_trials: int = Field(default=10, strict=True, ge=1, le=1000)
 
 
 class LoggingConfig(BaseModel):

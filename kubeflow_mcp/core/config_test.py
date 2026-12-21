@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +25,7 @@ from pydantic import ValidationError
 from tests.common import TestCase
 
 from kubeflow_mcp.core.config import (
+    OptimizerConfig,
     ResilienceConfig,
     ServerConfig,
     _find_config_file,
@@ -219,3 +221,40 @@ def test_find_config_file_prefers_project_local_config(tmp_path):
         patch("kubeflow_mcp.core.config.Path.cwd", return_value=tmp_path),
     ):
         assert _find_config_file() == local_config
+
+
+def test_optimizer_config_defaults() -> None:
+    cfg = OptimizerConfig()
+    assert cfg.default_algorithm == "random"
+    assert cfg.max_trials == 10
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, 1001, True, False, 10.5, 10.0, "10", None],
+)
+def test_optimizer_config_rejects_invalid_max_trials(value: object) -> None:
+    with pytest.raises(ValidationError):
+        OptimizerConfig(max_trials=value)  # type: ignore[arg-type]
+
+
+def test_load_config_reads_optimizer_section(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        yaml.safe_dump({"optimizer": {"default_algorithm": "tpe", "max_trials": 25}})
+    )
+
+    cfg = load_config(config_path=config_file)
+    assert cfg.optimizer.default_algorithm == "tpe"
+    assert cfg.optimizer.max_trials == 25
+
+
+@pytest.mark.parametrize("raw_value", ["0", "-5", "1001", "true", '"10"', "10.5", "null"])
+def test_load_config_rejects_invalid_optimizer_max_trials_in_yaml(
+    tmp_path: Path, raw_value: str
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(f"optimizer:\n  max_trials: {raw_value}\n")
+
+    with pytest.raises(ValidationError):
+        load_config(config_path=config_file)
