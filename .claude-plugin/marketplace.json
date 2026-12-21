@@ -2,5 +2,11 @@
   "name": "kubeflow-mcp",
   "description": "Catalog for Kubeflow Agent Skills.",
   "owner": {"name": "Kubeflow contributors"},
-  "plugins": []
+  "plugins": [
+    {
+      "name": "kubeflow-training",
+      "source": "./plugins/kubeflow-training",
+      "description": "Train and fine-tune models on Kubernetes with Kubeflow Trainer through the Kubeflow MCP server."
+    }
+  ]
 }

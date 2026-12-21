@@ -128,18 +128,39 @@ Agent → get_training_logs("train-gemma-abc")       # Streams training progress
 
 ## Agent Skills
 
-[Agent Skills catalog](docs/skills/catalog.md): a skeleton for independently released skill
-plugins. Register the catalog, then install a plugin by replacing `<plugin-name>` with its name:
+Kubeflow workflow [Agent Skills](https://agentskills.io/specification) are published from the
+plugin catalog at [`plugins/`](plugins/) and served by the MCP server with the final
+[SEP-2640 Skills extension](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md).
+The server advertises `io.modelcontextprotocol/skills`, implements `skills/list` and `skills/get`,
+and exposes every skill file through `resources/read` at its `skill://` URI (for example
+`skill://kubeflow-training/SKILL.md` and `skill://kubeflow-training/references/troubleshooting.md`).
+Skill content lives in `plugins/<plugin>/skills/` and is packaged into the wheel, so plugin hosts
+and MCP clients consume the same files.
+
+The initial `kubeflow-training` plugin is listed in the
+[Agent Skills catalog](docs/skills/catalog.md). Install it on hosts that do not support MCP Skills:
 
 ```bash
 # Claude Code
 claude plugin marketplace add kubeflow/mcp-server
-claude plugin install "<plugin-name>@kubeflow-mcp"
+claude plugin install "kubeflow-training@kubeflow-mcp"
 
 # Codex CLI
 codex plugin marketplace add kubeflow/mcp-server
-codex plugin add "<plugin-name>@kubeflow-mcp"
+codex plugin add "kubeflow-training@kubeflow-mcp"
 ```
+
+The plugin's `mcp.json` launches `kubeflow-mcp serve --persona data-scientist` for hosts that load
+Agent Plugins MCP configuration. Otherwise connect `kubeflow-mcp` as usual with
+`--persona data-scientist` (or higher) to allow training submissions; the default `readonly`
+persona can read skill resources but cannot submit jobs.
+
+**MCP Skills compatibility:** this repository supports Python 3.10 and pins FastMCP 4.0.10.
+FastMCP 4.2 requires Python 3.11, and its built-in `SkillsProvider` diverges from the final
+SEP-2640 contract. The server therefore implements SEP-2640 directly on FastMCP's
+`ServerExtension` API: `skills/list`, `skills/get`, and standard `skill://` file resources, with
+no Python floor bump. Revisit adopting upstream skills support once the Python 3.10 floor can move
+and the provider matches final SEP-2640.
 
 ## Available Tools
 

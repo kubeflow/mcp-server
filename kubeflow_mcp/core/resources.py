@@ -16,7 +16,8 @@
 
 Each client module declares a ``CLIENT_RESOURCES`` dict mapping MCP URIs to
 ``(relative_path, description)`` tuples.  Resource files live alongside the
-client module (e.g. ``trainer/resources/*.md``).
+client module (e.g. ``optimizer/resources/*.md``) or in the Agent Skills
+catalog (``skills/<plugin>/...``, packaged at ``kubeflow_mcp/skills``).
 
 Content is cached at server startup — no repeated disk reads.
 """
@@ -25,10 +26,20 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from kubeflow_mcp.core.skills import resolve_skill_catalog_file
+
 if TYPE_CHECKING:
     from fastmcp import FastMCP
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_resource_path(module_file: str | Path, filename: str) -> Path | None:
+    """Resolve a client resource file from the module or skill catalog."""
+    candidate = Path(module_file).parent / filename
+    if candidate.is_file():
+        return candidate
+    return resolve_skill_catalog_file(filename)
 
 
 def register_resources(mcp: "FastMCP", loaded_modules: dict[str, Any]) -> bool:
@@ -47,13 +58,22 @@ def register_resources(mcp: "FastMCP", loaded_modules: dict[str, Any]) -> bool:
 
         resources_dir = Path(module.__file__).parent
         for uri, (filename, description) in client_resources.items():
-            path = resources_dir / filename
-            if not path.exists():
+            path = resolve_resource_path(module.__file__, filename)
+            if path is None:
                 complete = False
-                logger.warning(
-                    f"MCP resource file not found: {path}. "
-                    f"Ensure {filename} exists relative to {resources_dir}"
-                )
+                if filename.startswith("skills/"):
+                    logger.warning(
+                        f"MCP resource file not found: {filename}. "
+                        f"Searched {resources_dir / filename}, kubeflow_mcp/{filename}, "
+                        f"and plugins/*/{filename}. Restore it in the canonical skill "
+                        f"catalog under plugins/<plugin>/{filename} (packaged to "
+                        f"kubeflow_mcp/{filename})."
+                    )
+                else:
+                    logger.warning(
+                        f"MCP resource file not found: {resources_dir / filename}. "
+                        f"Ensure {filename} exists relative to {resources_dir}"
+                    )
                 continue
 
             cache[uri] = path.read_text(encoding="utf-8")
