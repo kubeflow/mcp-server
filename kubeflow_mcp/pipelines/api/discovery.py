@@ -44,9 +44,10 @@ def list_pipelines(
     Returns:
         dict: Response containing ``pipelines`` (``pipeline_id``, ``name``,
         ``description``, ``namespace``, ``created_at``), ``next_page_token``,
-        ``has_more`` and ``total``. Pipelines whose namespace cannot be verified
-        against the requested one are dropped (fail-closed) and counted in
-        ``pipelines_filtered``.
+        ``has_more`` and ``total``. Pipelines in another namespace—or with an
+        empty/missing namespace when a namespace allowlist is configured—are
+        dropped and counted in ``pipelines_filtered``. Without an allowlist,
+        empty/missing namespaces are kept to preserve standalone KFP behavior.
     """
     limit_err = validate_limit(limit)
     if limit_err is not None:
@@ -60,8 +61,8 @@ def list_pipelines(
         response = get_pipelines_client(ns).list_pipelines(
             page_token=page_token or "", page_size=limit
         )
-        # Apply the same fail-closed namespace verification as list_experiments and
-        # delete_pipeline so cross-namespace or unverifiable pipelines are never exposed.
+        # Match list_experiments and delete_pipeline: always drop cross-namespace
+        # pipelines, and drop empty/missing namespaces only when an allowlist is set.
         pipelines: list[dict[str, Any]] = []
         filtered = 0
         for raw in getattr(response, "pipelines", None) or []:
