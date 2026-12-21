@@ -74,8 +74,8 @@ def list_hpo_experiments(
         limit: Maximum experiments to return. Defaults to 50, capped at 500.
 
     Returns:
-        dict: Response containing ``experiments`` (up to ``limit``) and
-        ``total`` (all matches, so truncation is visible).
+        dict: Response containing ``experiments`` (up to ``limit``, newest first by
+        ``creation_timestamp``) and ``total`` (all matches, so truncation is visible).
     """
     ns_err = check_optimizer_namespace(namespace)
     if ns_err is not None:
@@ -99,6 +99,14 @@ def list_hpo_experiments(
         if status:
             want = resolve_status_filter(status)
             experiments = [e for e in experiments if e.get("status") == want]
+
+        # Kubernetes lists by name, so sort newest-first before ``limit`` cuts the list
+        # (as list_training_jobs does, #592). RFC3339 timestamps sort as strings;
+        # experiments without one go last.
+        experiments.sort(
+            key=lambda e: (e["creation_timestamp"] is not None, e["creation_timestamp"] or ""),
+            reverse=True,
+        )
 
         return ToolResponse(
             data={"experiments": experiments[:limit], "total": len(experiments)}
