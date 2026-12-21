@@ -57,6 +57,12 @@ from kubeflow_mcp.core.security import (
 from kubeflow_mcp.pipelines.api._common import INSTALL_HINT
 
 MAX_PIPELINE_CODE_CHARS = 100_000
+# Cap the expanded size and nesting depth of static values (top-level constants,
+# decorator options, parameter defaults) and constant references in a pipeline body
+# so chained or repeated constants cannot amplify small source into an oversized
+# preview payload or compiled spec.
+MAX_EXPANDED_CONSTANT_CHARS = MAX_PIPELINE_CODE_CHARS
+MAX_STATIC_VALUE_DEPTH = 32
 MAX_SPEC_BYTES = 2_000_000
 MAX_EXECUTORS = 50
 MAX_ERRORS = 10
@@ -206,12 +212,63 @@ class _CodeError(Exception):
         super().__init__(f"line {getattr(node, 'lineno', '?')}: {message}")
 
 
+def _limit_error(node: ast.AST, reason: str) -> _CodeError:
+    if reason == "depth":
+        return _CodeError(
+            node,
+            f"static value is nested too deeply (max depth {MAX_STATIC_VALUE_DEPTH})",
+        )
+    return _CodeError(
+        node,
+        f"static values exceed the expanded size limit (max {MAX_EXPANDED_CONSTANT_CHARS} chars)",
+    )
+
+
+def _literal_metrics(value: Any, limit: int, max_depth: int) -> tuple[int, int] | str:
+    """Return ``(expanded_chars, nesting_depth)`` for a literal, or a limit reason string."""
+    cost = 0
+    seen_depth = 0
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if item is None or isinstance(item, bool):
+            cost += 5
+        elif isinstance(item, (str, bytes)):
+            cost += len(item) + 3
+        elif isinstance(item, (list, tuple, set)):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                return "depth"
+            seen_depth = max(seen_depth, next_depth)
+            cost += 2 + 2 * len(item)
+            stack.extend((elem, next_depth) for elem in item)
+        elif isinstance(item, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                return "depth"
+            seen_depth = max(seen_depth, next_depth)
+            cost += 2 + 4 * len(item)
+            for key, val in item.items():
+                stack.append((key, next_depth))
+                stack.append((val, next_depth))
+        else:
+            try:
+                cost += len(repr(item))
+            except ValueError:
+                return "size"
+        if cost > limit:
+            return "size"
+    return cost, seen_depth
+
+
 class _PipelineCodeChecker:
     """Walks the module AST and rejects anything outside the accepted shape."""
 
     def __init__(self) -> None:
         self.aliases: dict[str, str] = {}
         self.constants: dict[str, Any] = {}
+        self.constant_metrics: dict[str, tuple[int, int]] = {}
+        self._total_static_chars = 0
         self.components: dict[str, dict[str, Any]] = {}
         self.pipelines: list[tuple[ast.FunctionDef, dict[str, Any]]] = []
         self.errors: list[str] = []
@@ -230,16 +287,59 @@ class _PipelineCodeChecker:
                 return f"kfp.kubernetes.{node.attr}"
         return None
 
-    def static_value(self, node: ast.AST) -> Any:
-        """Return the value of a literal or a top-level constant, else raise."""
+    def _eval_static_value(
+        self,
+        node: ast.AST,
+        *,
+        limit: int = MAX_EXPANDED_CONSTANT_CHARS,
+        max_depth: int = MAX_STATIC_VALUE_DEPTH,
+    ) -> tuple[Any, int, int]:
+        """Evaluate a literal or top-level constant while bounding expanded size and depth."""
         if isinstance(node, ast.Name) and node.id in self.constants:
-            return self.constants[node.id]
+            cost, depth = self.constant_metrics[node.id]
+            if depth > max_depth:
+                raise _limit_error(node, "depth")
+            if cost > limit:
+                raise _limit_error(node, "size")
+            return self.constants[node.id], cost, depth
         if isinstance(node, (ast.List, ast.Tuple)):
-            return [self.static_value(item) for item in node.elts]
+            if max_depth < 1:
+                raise _limit_error(node, "depth")
+            cost = 2
+            if cost > limit:
+                raise _limit_error(node, "size")
+            items: list[Any] = []
+            max_child_depth = 0
+            for item in node.elts:
+                val, item_cost, item_depth = self._eval_static_value(
+                    item, limit=limit - cost, max_depth=max_depth - 1
+                )
+                cost += item_cost + 2
+                if cost > limit:
+                    raise _limit_error(node, "size")
+                max_child_depth = max(max_child_depth, item_depth)
+                items.append(val)
+            return items, cost, max_child_depth + 1
         try:
-            return ast.literal_eval(node)
+            value = ast.literal_eval(node)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             raise _CodeError(node, "expected a literal value or a top-level constant") from None
+        metrics = _literal_metrics(value, limit=limit, max_depth=max_depth)
+        if isinstance(metrics, str):
+            raise _limit_error(node, metrics)
+        return value, metrics[0], metrics[1]
+
+    def static_value(self, node: ast.AST, *, track_total: bool = True) -> Any:
+        """Return the value of a literal or a top-level constant, else raise."""
+        limit = (
+            MAX_EXPANDED_CONSTANT_CHARS - self._total_static_chars
+            if track_total
+            else MAX_EXPANDED_CONSTANT_CHARS
+        )
+        value, cost, _ = self._eval_static_value(node, limit=limit)
+        if track_total:
+            self._total_static_chars += cost
+        return value
 
     # ── top level ──────────────────────────────────────────────────────────
 
@@ -301,11 +401,12 @@ class _PipelineCodeChecker:
         names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
         if len(names) != len(stmt.targets):
             raise _CodeError(stmt, "top-level assignments must assign to plain names")
-        value = self.static_value(stmt.value)
+        value, cost, depth = self._eval_static_value(stmt.value)
         for name in names:
-            if name in self.aliases or name in self.components:
+            if name in self.aliases or name in self.constants or name in self.components:
                 raise _CodeError(stmt, f"name '{name}' is defined twice")
             self.constants[name] = value
+            self.constant_metrics[name] = (cost, depth)
 
     # ── functions ──────────────────────────────────────────────────────────
 
@@ -417,6 +518,8 @@ class _PipelineBodyChecker:
         self.module = module
         self.scope = set(scope)
         self.loop_vars: set[str] = set()
+        self.local_literal_costs: dict[str, int] = {}
+        self.expanded_constant_chars = 0
 
     def check_block(self, body: list[ast.stmt], *, allow_docstring: bool = False) -> None:
         for index, stmt in enumerate(body):
@@ -438,8 +541,13 @@ class _PipelineBodyChecker:
         elif isinstance(stmt, ast.Assign):
             if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                 raise _CodeError(stmt, "assign each task to one plain name")
-            self.check_assigned_value(stmt.value)
-            self.define(stmt.targets[0].id, stmt)
+            literal_cost = self.check_assigned_value(stmt.value)
+            target_name = stmt.targets[0].id
+            self.define(target_name, stmt)
+            if literal_cost is not None:
+                self.local_literal_costs[target_name] = literal_cost
+            else:
+                self.local_literal_costs.pop(target_name, None)
         elif isinstance(stmt, ast.With):
             self.check_with(stmt)
         else:
@@ -450,7 +558,7 @@ class _PipelineBodyChecker:
                 "dsl.ParallelFor / dsl.ExitHandler'",
             )
 
-    def check_assigned_value(self, value: ast.AST) -> None:
+    def check_assigned_value(self, value: ast.AST) -> int | None:
         """Only tasks, task outputs and literals can be stored in a pipeline variable.
 
         Building a value from other variables (``x = x + x``, ``s = f"{s}{s}"``) would let
@@ -467,12 +575,12 @@ class _PipelineBodyChecker:
                     "subscript; build strings inline in the call that uses them",
                 )
             self.check_expr(value)
-            return
+            return None
         if isinstance(value, (ast.Call, ast.Attribute)):
             self.check_expr(value)
-            return
+            return None
         try:
-            ast.literal_eval(value)
+            literal = ast.literal_eval(value)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             # Report a forbidden expression with its own message first.
             self.check_expr(value)
@@ -481,6 +589,12 @@ class _PipelineBodyChecker:
                 "a pipeline variable can only hold a task, a task output or a literal; "
                 "build strings inline in the call that uses them",
             ) from None
+        metrics = _literal_metrics(
+            literal, limit=MAX_EXPANDED_CONSTANT_CHARS, max_depth=MAX_STATIC_VALUE_DEPTH
+        )
+        if isinstance(metrics, str):
+            raise _limit_error(value, metrics)
+        return metrics[0]
 
     @staticmethod
     def is_output_subscript(node: ast.Subscript) -> bool:
@@ -526,6 +640,7 @@ class _PipelineBodyChecker:
                     raise _CodeError(stmt, "bind the 'with' target to one plain name")
                 self.define(item.optional_vars.id, stmt)
                 self.loop_vars.add(item.optional_vars.id)
+                self.local_literal_costs.pop(item.optional_vars.id, None)
         self.check_block(stmt.body)
 
     def check_arguments(self, call: ast.Call) -> None:
@@ -606,8 +721,24 @@ class _PipelineBodyChecker:
                     raise _CodeError(node, "format specs are not allowed in f-strings here")
                 self.check_expr(value.value)
 
+    def _charge_expanded(self, node: ast.AST, cost: int) -> None:
+        self.expanded_constant_chars += cost
+        if self.expanded_constant_chars > MAX_EXPANDED_CONSTANT_CHARS:
+            raise _CodeError(
+                node,
+                f"constant references in @dsl.pipeline exceed the expanded size limit "
+                f"(max {MAX_EXPANDED_CONSTANT_CHARS} chars)",
+            )
+
     def check_name(self, node: ast.Name) -> None:
-        if node.id in self.scope or node.id in self.module.constants:
+        if node.id in self.scope:
+            cost = self.local_literal_costs.get(node.id)
+            if cost is not None:
+                self._charge_expanded(node, cost)
+            return
+        if node.id in self.module.constants:
+            cost, _ = self.module.constant_metrics[node.id]
+            self._charge_expanded(node, cost)
             return
         resolved = (self.module.aliases.get(node.id) or "").removeprefix("kfp.dsl.")
         if resolved in _DSL_TYPES or resolved in _DSL_PLACEHOLDERS:
@@ -673,7 +804,9 @@ def check_pipeline_code(code: Any) -> tuple[PipelineCodeSummary | None, ToolErro
         {
             "name": arg.arg,
             "type": ast.unparse(arg.annotation) if arg.annotation is not None else None,
-            "default": checker.static_value(default) if default is not None else None,
+            "default": checker.static_value(default, track_total=False)
+            if default is not None
+            else None,
             "required": default is None,
         }
         for arg, default in zip(func.args.args, defaults, strict=True)
