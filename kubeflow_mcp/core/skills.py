@@ -165,22 +165,38 @@ def discover_skill_roots() -> list[Path]:
     return roots
 
 
-def _ensure_json_compatible(value: Any, field_path: str) -> None:
+def _ensure_json_compatible(value: Any, field_path: str, _seen: set[int] | None = None) -> None:
     if value is None or isinstance(value, (str, bool, int)):
         return
     if isinstance(value, float):
         if value != value or value in (float("inf"), float("-inf")):
             raise SkillValidationError(f"{field_path} contains a non-JSON number")
         return
+    if _seen is None:
+        _seen = set()
     if isinstance(value, list):
-        for index, item in enumerate(value):
-            _ensure_json_compatible(item, f"{field_path}[{index}]")
+        obj_id = id(value)
+        if obj_id in _seen:
+            raise SkillValidationError(f"{field_path} contains a cyclic reference")
+        _seen.add(obj_id)
+        try:
+            for index, item in enumerate(value):
+                _ensure_json_compatible(item, f"{field_path}[{index}]", _seen)
+        finally:
+            _seen.remove(obj_id)
         return
     if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise SkillValidationError(f"{field_path} contains a non-string key")
-            _ensure_json_compatible(item, f"{field_path}.{key}")
+        obj_id = id(value)
+        if obj_id in _seen:
+            raise SkillValidationError(f"{field_path} contains a cyclic reference")
+        _seen.add(obj_id)
+        try:
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise SkillValidationError(f"{field_path} contains a non-string key")
+                _ensure_json_compatible(item, f"{field_path}.{key}", _seen)
+        finally:
+            _seen.remove(obj_id)
         return
     raise SkillValidationError(f"{field_path} contains a non-JSON value: {type(value).__name__}")
 

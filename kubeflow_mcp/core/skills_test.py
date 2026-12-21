@@ -116,11 +116,17 @@ class TestFrontmatter:
             ("---\nname: [unterminated\n---\n", "invalid YAML"),
             ("---\nmetadata:\n  when: 2026-01-01\n---\n", "non-JSON"),
             ("---\nmetadata:\n  ratio: .nan\n---\n", "non-JSON"),
+            ("---\nmetadata:\n  x: &x [*x]\n---\n", "cyclic"),
         ],
     )
     def test_rejects_malformed_frontmatter(self, text: str, message: str) -> None:
         with pytest.raises(SkillValidationError, match=message):
             parse_skill_frontmatter(text)
+
+    def test_allows_shared_non_cyclic_yaml_aliases(self) -> None:
+        text = "---\nname: demo\ndescription: Demo\nmetadata:\n  a: &a [1, 2]\n  b: *a\n---\n"
+        frontmatter, _ = parse_skill_frontmatter(text)
+        assert frontmatter["metadata"] == {"a": [1, 2], "b": [1, 2]}
 
     @pytest.mark.parametrize(
         "name",
@@ -418,7 +424,7 @@ class TestRegistration:
         server = server_config["mcpServers"]["kubeflow"]
         assert server["type"] == "stdio"
         assert server["command"] == "kubeflow-mcp"
-        assert server["args"] == ["serve", "--persona", "data-scientist"]
+        assert server["args"] == ["serve", "--transport", "stdio", "--persona", "data-scientist"]
 
         for marketplace_path in (
             REPO_ROOT / ".agents" / "plugins" / "marketplace.json",

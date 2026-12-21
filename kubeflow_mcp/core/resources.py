@@ -61,10 +61,19 @@ def register_resources(mcp: "FastMCP", loaded_modules: dict[str, Any]) -> bool:
             path = resolve_resource_path(module.__file__, filename)
             if path is None:
                 complete = False
-                logger.warning(
-                    f"MCP resource file not found: {resources_dir / filename}. "
-                    f"Ensure {filename} exists relative to {resources_dir}"
-                )
+                if filename.startswith("skills/"):
+                    logger.warning(
+                        f"MCP resource file not found: {filename}. "
+                        f"Searched {resources_dir / filename}, kubeflow_mcp/{filename}, "
+                        f"and plugins/*/{filename}. Restore it in the canonical skill "
+                        f"catalog under plugins/<plugin>/{filename} (packaged to "
+                        f"kubeflow_mcp/{filename})."
+                    )
+                else:
+                    logger.warning(
+                        f"MCP resource file not found: {resources_dir / filename}. "
+                        f"Ensure {filename} exists relative to {resources_dir}"
+                    )
                 continue
 
             cache[uri] = path.read_text(encoding="utf-8")

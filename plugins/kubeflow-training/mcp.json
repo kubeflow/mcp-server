@@ -4,7 +4,7 @@
     "kubeflow": {
       "type": "stdio",
       "command": "kubeflow-mcp",
-      "args": ["serve", "--persona", "data-scientist"]
+      "args": ["serve", "--transport", "stdio", "--persona", "data-scientist"]
     }
   }
 }
