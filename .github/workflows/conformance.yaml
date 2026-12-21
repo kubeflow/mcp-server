@@ -57,7 +57,7 @@ jobs:
             do sleep 1; done'
 
       - name: Run MCP conformance suite
-        uses: modelcontextprotocol/conformance@v0.1.16
+        uses: modelcontextprotocol/conformance@v0.2.0
         with:
           mode: server
           url: http://localhost:8000/mcp
