@@ -49,9 +49,13 @@ from kubeflow_mcp.spark.types import session_info_to_dict
 
 logger = logging.getLogger(__name__)
 
-# RFC 1123 label — SparkConnect names become Kubernetes object + service names.
-_K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
-_MAX_NAME_LEN = 52  # leave headroom for operator-appended suffixes (-svc, -server)
+# DNS-1035 label: the Spark Operator's admission webhook rejects any other
+# SparkConnect name, because the name becomes the server Service name. Unlike
+# RFC 1123 it must start with a letter.
+_K8S_NAME_RE = re.compile(r"^[a-z]([-a-z0-9]*[a-z0-9])?$")
+# The operator names the server pod and Service "<name>-server" and caps names at
+# 56 characters so that fits a 63-character label; 52 keeps extra headroom.
+_MAX_NAME_LEN = 52
 
 # A typo (1000 instead of 100) would otherwise ask the cluster for 1000 executor
 # pods. The ceiling is deliberately generous; it only stops runaway requests.
@@ -105,7 +109,7 @@ def _validate_spark_conf(spark_conf: dict[str, str] | None) -> str | None:
 
 
 def _generate_session_name() -> str:
-    """Generate a unique, RFC 1123-compliant SparkConnect session name."""
+    """Generate a unique, DNS-1035-compliant SparkConnect session name."""
     return f"spark-connect-{uuid.uuid4().hex[:8]}"
 
 
@@ -125,7 +129,7 @@ def _validate_session_name(name: str) -> str | None:
     if not _K8S_NAME_RE.match(name):
         return (
             f"invalid name '{name}': must be lowercase alphanumeric or '-', "
-            "start and end with an alphanumeric character (RFC 1123)"
+            "start with a letter and end with an alphanumeric character (DNS-1035)"
         )
     return None
 
@@ -287,7 +291,7 @@ def create_spark_session(
     RPCs. Requires the ``kubeflow[spark]`` extra on the server host.
 
     Args:
-        name: Session name (RFC 1123). Auto-generated when omitted.
+        name: Session name (DNS-1035: starts with a letter). Auto-generated when omitted.
         num_executors: Number of executor pods.
         executor_resources: Per-executor resources, e.g.
             ``{"cpu": "1", "memory": "2Gi"}``. Only cpu and memory are supported.

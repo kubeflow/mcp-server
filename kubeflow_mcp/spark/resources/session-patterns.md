@@ -42,7 +42,8 @@ create_spark_session(
 - CPU and memory must be positive. The SDK rounds fractional CPU up to whole
   cores (for example `500m` becomes `1`); the preview shows that effective CPU value.
 - GPUs and other extended resources are not supported by this MCP session path.
-- Names must be RFC 1123 (lowercase alphanumeric and `-`); one is generated when omitted.
+- Names must be DNS-1035 labels (lowercase alphanumeric and `-`, starting with a letter),
+  as the Spark Operator requires; one is generated when omitted.
 - Reuse all reviewed configuration, including the generated name, on confirmation.
   `confirmed` must be a JSON boolean; strings such as `"false"` are not confirmation.
 
