@@ -19,6 +19,7 @@ from typing import Any
 from kubeflow_mcp.common.types import ToolResponse
 from kubeflow_mcp.common.utils import get_pipelines_client
 from kubeflow_mcp.pipelines.api._common import (
+    check_resource_namespace,
     page_fields,
     pipelines_error,
     resolve_namespace,
@@ -43,7 +44,9 @@ def list_pipelines(
     Returns:
         dict: Response containing ``pipelines`` (``pipeline_id``, ``name``,
         ``description``, ``namespace``, ``created_at``), ``next_page_token``,
-        ``has_more`` and ``total``.
+        ``has_more`` and ``total``. Pipelines whose namespace cannot be verified
+        against the requested one are dropped (fail-closed) and counted in
+        ``pipelines_filtered``.
     """
     limit_err = validate_limit(limit)
     if limit_err is not None:
@@ -57,10 +60,23 @@ def list_pipelines(
         response = get_pipelines_client(ns).list_pipelines(
             page_token=page_token or "", page_size=limit
         )
-        pipelines = [pipeline_to_dict(p) for p in getattr(response, "pipelines", None) or []]
-        return ToolResponse(
-            data={"pipelines": pipelines, "namespace": ns, **page_fields(response)}
-        ).model_dump()
+        # Apply the same fail-closed namespace verification as list_experiments and
+        # delete_pipeline so cross-namespace or unverifiable pipelines are never exposed.
+        pipelines: list[dict[str, Any]] = []
+        filtered = 0
+        for raw in getattr(response, "pipelines", None) or []:
+            if check_resource_namespace(raw, ns, "Pipeline") is not None:
+                filtered += 1
+                continue
+            pipelines.append(pipeline_to_dict(raw))
+        data: dict[str, Any] = {
+            "pipelines": pipelines,
+            "namespace": ns,
+            **page_fields(response),
+        }
+        if filtered:
+            data["pipelines_filtered"] = filtered
+        return ToolResponse(data=data).model_dump()
     except Exception as e:
         return pipelines_error(e, "list pipelines").model_dump()
 
@@ -91,7 +107,11 @@ def get_pipeline(
 
     try:
         client = get_pipelines_client(ns)
-        data = pipeline_to_dict(client.get_pipeline(name))
+        pipeline = client.get_pipeline(name)
+        pipe_ns_err = check_resource_namespace(pipeline, ns, "Pipeline")
+        if pipe_ns_err is not None:
+            return pipe_ns_err.model_dump()
+        data = pipeline_to_dict(pipeline)
         if include_versions:
             versions = client.list_pipeline_versions(name, page_size=20)
             data["versions"] = [

@@ -104,6 +104,46 @@ class TestListPipelines:
         assert result["error_code"] == "SDK_ERROR"
         assert "kubeflow[pipelines]" in result["hint"]
 
+    def test_pipelines_from_other_namespaces_are_dropped(self, kfp_client: MagicMock) -> None:
+        kfp_client.list_pipelines.return_value = make_page(
+            "pipelines",
+            [make_pipeline(), make_pipeline("other", "p-2", namespace="team-b")],
+        )
+
+        result = list_pipelines()
+
+        assert result["success"] is True
+        data = result["data"]
+        assert [p["name"] for p in data["pipelines"]] == ["churn-prediction"]
+        assert data["pipelines_filtered"] == 1
+
+    def test_empty_namespace_is_dropped_with_allowlist(
+        self, kfp_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "kubeflow_mcp.pipelines.api._common.get_allowed_namespaces", lambda: ["team-a"]
+        )
+        kfp_client.list_pipelines.return_value = make_page(
+            "pipelines",
+            [make_pipeline(), make_pipeline("shared", "p-2", namespace="")],
+        )
+
+        data = list_pipelines()["data"]
+
+        assert [p["name"] for p in data["pipelines"]] == ["churn-prediction"]
+        assert data["pipelines_filtered"] == 1
+
+    def test_empty_namespace_is_kept_without_allowlist(self, kfp_client: MagicMock) -> None:
+        kfp_client.list_pipelines.return_value = make_page(
+            "pipelines",
+            [make_pipeline("shared", "p-2", namespace="")],
+        )
+
+        data = list_pipelines()["data"]
+
+        assert [p["name"] for p in data["pipelines"]] == ["shared"]
+        assert "pipelines_filtered" not in data
+
 
 class TestGetPipeline:
     def test_returns_pipeline_with_versions(self, kfp_client):
@@ -165,3 +205,39 @@ class TestGetPipeline:
 
         assert result["error_code"] == "VALIDATION_ERROR"
         kfp_client.get_pipeline.assert_not_called()
+
+    def test_other_namespace_is_refused_before_loading_versions(
+        self, kfp_client: MagicMock
+    ) -> None:
+        kfp_client.get_pipeline.return_value = make_pipeline(namespace="team-b")
+
+        result = get_pipeline("churn-prediction")
+
+        assert result["error_code"] == "PERMISSION_DENIED"
+        assert "not in namespace 'team-a'" in result["error"]
+        kfp_client.list_pipeline_versions.assert_not_called()
+
+    def test_empty_namespace_is_refused_with_allowlist(
+        self, kfp_client: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "kubeflow_mcp.pipelines.api._common.get_allowed_namespaces", lambda: ["team-a"]
+        )
+        kfp_client.get_pipeline.return_value = make_pipeline(namespace="")
+
+        result = get_pipeline("churn-prediction")
+
+        assert result["error_code"] == "PERMISSION_DENIED"
+        assert "has no namespace" in result["error"]
+        kfp_client.list_pipeline_versions.assert_not_called()
+
+    def test_empty_namespace_is_allowed_without_allowlist(self, kfp_client: MagicMock) -> None:
+        kfp_client.get_pipeline.return_value = make_pipeline(namespace="")
+        kfp_client.list_pipeline_versions.return_value = make_page(
+            "pipeline_versions", [make_version("v1", "pv-1")]
+        )
+
+        result = get_pipeline("churn-prediction")
+
+        assert result["success"] is True
+        assert [v["name"] for v in result["data"]["versions"]] == ["v1"]

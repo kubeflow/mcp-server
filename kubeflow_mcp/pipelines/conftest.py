@@ -79,12 +79,16 @@ def make_experiment(
     )
 
 
-def make_pipeline(name: str = "churn-prediction", pipeline_id: str = "p-1") -> SimpleNamespace:
+def make_pipeline(
+    name: str = "churn-prediction",
+    pipeline_id: str = "p-1",
+    namespace: str = "team-a",
+) -> SimpleNamespace:
     return SimpleNamespace(
         pipeline_id=pipeline_id,
         display_name=name,
         description="Predicts churn",
-        namespace="team-a",
+        namespace=namespace,
         created_at=CREATED,
         pipeline_spec={"huge": "spec"},
     )
