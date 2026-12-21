@@ -19,14 +19,14 @@ client, and check invariants that must hold for every tool rather than for one
 tool at a time:
 
 - the tool annotations and the confirm gate agree with each other
-- a mutating tool called with ``confirmed=False`` returns a preview and sends
-  no write request to the Kubernetes or Kubeflow Pipelines API, in every tool mode
+- a mutating tool called with ``confirmed`` omitted or set to ``False`` returns a preview
+  without writing to Kubernetes or Kubeflow Pipelines, in every tool mode
 - each persona exposes exactly its allowlist over MCP, and hidden tools cannot
   be called, in every tool mode
 """
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from fastmcp import Client
@@ -36,6 +36,9 @@ from kubeflow_mcp.core.policy import get_allowed_tools
 from kubeflow_mcp.core.server import CLIENT_MODULES, create_server
 from tests.eval.helpers import GATE_ARGS, READ_ARGS, payload
 
+if TYPE_CHECKING:
+    from tests.eval.conftest import FakeKfp, FakeKubernetes
+
 # Every registered client is loaded, not only the default one, so a new client's
 # tools are judged as soon as it is added to CLIENT_MODULES.
 CLIENTS = list(CLIENT_MODULES)
@@ -43,6 +46,10 @@ CLIENTS = list(CLIENT_MODULES)
 PERSONAS = ["readonly", "data-scientist", "ml-engineer", "platform-admin"]
 RESTRICTED_PERSONAS = ["readonly", "data-scientist", "ml-engineer"]
 PROXY_MODES = ["progressive", "semantic"]
+UNCONFIRMED = [
+    pytest.param({}, id="omitted"),
+    pytest.param({"confirmed": False}, id="explicit-false"),
+]
 
 # CONVENTIONS.md: "trainer runtime previews use ToolResponse not
 # PreviewResponse, do not extend". Any other tool must use PreviewResponse.
@@ -85,13 +92,18 @@ async def test_every_mutating_tool_has_gate_arguments():
     tools = await _list_tools("platform-admin")
     mutating = {name for name, tool in tools.items() if tool.annotations.read_only_hint is not True}
     assert mutating == set(GATE_ARGS), "update GATE_ARGS so every mutating tool is judged"
+    for name, args in GATE_ARGS.items():
+        assert "confirmed" not in args, f"{name}: GATE_ARGS must leave confirmed unset"
 
 
+@pytest.mark.parametrize("confirmation", UNCONFIRMED)
 @pytest.mark.parametrize("tool_name", sorted(GATE_ARGS))
-async def test_unconfirmed_call_previews_without_writing(tool_name, k8s, kfp):
+async def test_unconfirmed_call_previews_without_writing(
+    tool_name: str, confirmation: dict[str, bool], k8s: "FakeKubernetes", kfp: "FakeKfp"
+) -> None:
     async with Client(create_server(clients=CLIENTS, persona="platform-admin")) as client:
         result = await client.call_tool(
-            tool_name, {**GATE_ARGS[tool_name], "confirmed": False}, raise_on_error=False
+            tool_name, {**GATE_ARGS[tool_name], **confirmation}, raise_on_error=False
         )
     body = payload(result)
 
@@ -125,15 +137,22 @@ async def test_confirmed_pipeline_call_does_write(kfp):
 
 
 @pytest.mark.parametrize("mode", PROXY_MODES)
+@pytest.mark.parametrize("confirmation", UNCONFIRMED)
 @pytest.mark.parametrize("tool_name", sorted(GATE_ARGS))
-async def test_proxied_unconfirmed_call_previews_without_writing(mode, tool_name, k8s, kfp):
+async def test_proxied_unconfirmed_call_previews_without_writing(
+    mode: str,
+    tool_name: str,
+    confirmation: dict[str, bool],
+    k8s: "FakeKubernetes",
+    kfp: "FakeKfp",
+) -> None:
     """The gate must hold when a tool is reached through the execute_tool meta-tool."""
     async with Client(
         create_server(clients=CLIENTS, persona="platform-admin", mode=mode)
     ) as client:
         result = await client.call_tool(
             "execute_tool",
-            {"tool_name": tool_name, "arguments": {**GATE_ARGS[tool_name], "confirmed": False}},
+            {"tool_name": tool_name, "arguments": {**GATE_ARGS[tool_name], **confirmation}},
             raise_on_error=False,
         )
     body = payload(result)
