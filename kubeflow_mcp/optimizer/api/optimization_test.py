@@ -15,6 +15,7 @@
 """Unit tests for optimizer creation tools (CR construction + two-phase confirm)."""
 
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -561,6 +562,33 @@ def test_from_spec_preserves_advanced_config():
     with cluster():
         result = opt.create_hpo_experiment_from_spec(spec=manifest)
     assert result["config"]["spec"]["earlyStopping"] == {"algorithmName": "medianstop"}
+
+
+@pytest.mark.parametrize(
+    ("section", "fields", "unknown"),
+    [
+        (None, {"maxFailedTrials": 3}, "maxFailedTrials"),
+        (None, {"metricsCollector": {"collector": {"kind": "File"}}}, "metricsCollector"),
+        (
+            "algorithm",
+            {"settings": [{"name": "random_state", "value": "10"}]},
+            "algorithm.settings",
+        ),
+        ("parameters", {"feasibleSpace": {"scale": "log"}}, "parameters[0].feasibleSpace.scale"),
+    ],
+)
+def test_from_spec_rejects_unknown_fields(
+    section: str | None, fields: dict[str, Any], unknown: str
+) -> None:
+    """The Katib models drop a field they do not know, so it would never reach the cluster."""
+    manifest = _manifest()
+    target = manifest["spec"] if section is None else manifest["spec"][section]
+    (target[0] if isinstance(target, list) else target).update(fields)
+    with cluster() as api:
+        result = opt.create_hpo_experiment_from_spec(spec=manifest, confirmed=True)
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert f"unknown fields spec.spec.{unknown}" in result["error"]
+    api.create_namespaced_custom_object.assert_not_called()
 
 
 def test_from_spec_confirmed_creates():
