@@ -54,6 +54,7 @@ from kubeflow_mcp.core.policy import (
     get_effective_persona,
     is_read_only,
 )
+from kubeflow_mcp.core.redaction import redact_result
 from kubeflow_mcp.core.resilience import RateLimiter, get_breaker
 from kubeflow_mcp.core.resources import register_resources
 from kubeflow_mcp.core.security import mask_sensitive_data
@@ -77,6 +78,7 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 _rate_limiter: RateLimiter | None = None
+_redact_output: bool = True
 
 
 def configure_resilience(
@@ -86,6 +88,12 @@ def configure_resilience(
     """Initialize the global rate limiter from config. Called once at startup."""
     global _rate_limiter
     _rate_limiter = RateLimiter(rate=rate_limit, capacity=rate_capacity)
+
+
+def configure_redaction(enabled: bool = True) -> None:
+    """Turn tool-result redaction on or off. Called once at startup."""
+    global _redact_output
+    _redact_output = enabled
 
 
 def _is_blocked(result: dict[str, Any]) -> bool:
@@ -256,6 +264,8 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                     if is_dynamic_execute_tool and isinstance(kwargs.get("tool_name"), str)
                     else tool_name
                 )
+                if _redact_output:
+                    result = redact_result(result)
                 return _inject_meta(result, target_tool)
             except Exception as exc:
                 duration_ms = int((time.monotonic() - start) * 1000)

@@ -133,6 +133,8 @@ class SecurityConfig(BaseModel):
     enable_dns_rebinding_protection: bool = Field(default=True)
     allowed_hosts: list[str] = Field(default_factory=list)
     allowed_origins: list[str] = Field(default_factory=list)
+    # Mask secret-shaped strings in tool results (e.g. pod logs) before the model sees them.
+    redact_tool_output: bool = Field(default=True)
 
 
 class ResilienceConfig(BaseModel):
@@ -328,6 +330,7 @@ def load_config(config_path: Path | None = None) -> Config:
         return [item.strip() for item in raw.split(",") if item.strip()]
 
     dns_protect_env = os.getenv("KUBEFLOW_MCP_DNS_REBINDING_PROTECTION")
+    redact_env = os.getenv("KUBEFLOW_MCP_REDACT_TOOL_OUTPUT")
     security = SecurityConfig(
         enable_dns_rebinding_protection=(
             dns_protect_env.strip().lower() not in {"0", "false", "no", "off"}
@@ -339,6 +342,11 @@ def load_config(config_path: Path | None = None) -> Config:
         ),
         allowed_origins=_csv_env(
             "KUBEFLOW_MCP_ALLOWED_ORIGINS", security_file.get("allowed_origins", [])
+        ),
+        redact_tool_output=(
+            redact_env.strip().lower() not in {"0", "false", "no", "off"}
+            if redact_env is not None
+            else security_file.get("redact_tool_output", True)
         ),
     )
 
