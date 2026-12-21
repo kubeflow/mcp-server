@@ -48,13 +48,23 @@ _LOG_TAIL_DEFAULT = 200
 
 _DEFAULT_CONTROLLER_NAMESPACES = ["kubeflow", "kubeflow-system"]
 
+
+class ControllerNamespaceConfigError(RuntimeError):
+    """The controller namespace override exists but could not be read."""
+
+
 _PATCH_ALLOWED_KEYS = frozenset({"spec", "metadata"})
 _CLUSTER_RUNTIME_KIND = "ClusterTrainingRuntime"
 _SPEC_ALLOWED_KEYS = frozenset({"template", "labels", "annotations"})
 
 
 def _get_controller_namespace() -> str | None:
-    """Get controller namespace from env/config override, or None for auto-scan."""
+    """Get controller namespace from env/config override, or None for auto-scan.
+
+    A config that cannot be read is raised, not treated as "no override": falling
+    back to the default namespaces hides the failure, because the scan then looks
+    somewhere the controller is not and reports it as missing.
+    """
     import os
 
     ns = os.getenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE")
@@ -64,10 +74,13 @@ def _get_controller_namespace() -> str | None:
         from kubeflow_mcp.core.config import load_config
 
         cfg = load_config()
-        if cfg.trainer.controller_namespace:
-            return cfg.trainer.controller_namespace
-    except Exception:
-        pass
+    except Exception as e:
+        raise ControllerNamespaceConfigError(
+            f"Could not read the controller namespace from the MCP config: {e}. "
+            "Fix the config, set KUBEFLOW_MCP_CONTROLLER_NAMESPACE, or pass namespace=."
+        ) from e
+    if cfg.trainer.controller_namespace:
+        return cfg.trainer.controller_namespace
     return None
 
 
@@ -83,7 +96,14 @@ def _find_controller_pod(namespace: str | None = None):
     reporting the pod as missing: a failed search is not evidence of absence.
     """
     core = mcp_utils.get_core_v1_api()
-    configured_ns = namespace or _get_controller_namespace()
+    config_error: ControllerNamespaceConfigError | None = None
+    try:
+        configured_ns = namespace or _get_controller_namespace()
+    except ControllerNamespaceConfigError as e:
+        # Keep scanning, so a controller that is really in a default namespace is
+        # still found, but do not report it as missing when nothing turns up.
+        config_error = e
+        configured_ns = None
     namespaces = [configured_ns] if configured_ns else _DEFAULT_CONTROLLER_NAMESPACES
 
     last_error: Exception | None = None
@@ -102,6 +122,9 @@ def _find_controller_pod(namespace: str | None = None):
 
     if last_error is not None:
         raise last_error
+
+    if config_error is not None:
+        raise config_error
 
     searched = configured_ns or ", ".join(_DEFAULT_CONTROLLER_NAMESPACES)
     return None, searched, core

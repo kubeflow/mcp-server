@@ -876,3 +876,43 @@ def test_platform_classifies_api_errors(
     verify_tool_error(result, error_code=expected)
     if tool is delete_runtime and method == "list_cluster_custom_object":
         mock_k8s_apis["custom"].delete_cluster_custom_object.assert_not_called()
+
+
+def test_inspect_controller_reports_config_failure_instead_of_missing_pod(
+    mock_k8s_apis, monkeypatch
+):
+    """A config that cannot be read must not be reported as a missing controller."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+
+    def _broken_config():
+        raise ValueError("invalid TOML in the MCP config file")
+
+    monkeypatch.setattr("kubeflow_mcp.core.config.load_config", _broken_config)
+    mock_k8s_apis["core_v1"].list_namespaced_pod.return_value = MagicMock(items=[])
+
+    result = inspect_controller()
+
+    error = verify_tool_error(result, error_code=KUBERNETES_ERROR)
+    assert "config" in error["error"].lower()
+    assert "No controller pod found" not in error["error"]
+
+
+def test_inspect_controller_still_finds_pod_when_config_fails(mock_k8s_apis, monkeypatch):
+    """A broken config must not stop a controller that is in a default namespace."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "kubeflow_mcp.core.config.load_config",
+        MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
+    )
+    pod = MagicMock()
+    pod.metadata.name = "kubeflow-trainer-controller-manager-abc"
+    pod.metadata.namespace = "kubeflow"
+    pod.status.phase = "Running"
+    mock_k8s_apis["core_v1"].list_namespaced_pod.return_value = MagicMock(items=[pod])
+    mock_k8s_apis["core_v1"].read_namespaced_pod_log.return_value = "controller log line"
+
+    result = inspect_controller()
+
+    data = verify_tool_success(result)
+    assert data["pod"] == "kubeflow-trainer-controller-manager-abc"
+    assert data["namespace"] == "kubeflow"
