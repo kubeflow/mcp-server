@@ -15,6 +15,7 @@
 """Unit tests for optimizer creation tools (CR construction + two-phase confirm)."""
 
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -174,11 +175,35 @@ def test_invalid_input_is_rejected(overrides):
 
 def test_all_advertised_algorithms_are_accepted():
     """Descriptions promise these algorithms; each must build a valid CR."""
+    space = dict.fromkeys(SEARCH_SPACE, {"min": 1, "max": 8, "type": "int"})
     for algorithm in opt.ALGORITHMS:
         with cluster():
-            result = _create(algorithm=algorithm)
+            result = _create(algorithm=algorithm, search_space=space)
         assert result["status"] == "preview", algorithm
         assert result["config"]["spec"]["algorithm"]["algorithmName"] == algorithm
+
+
+_SIX_COMBINATIONS = {
+    "lr": {"choices": [0.01, 0.1]},
+    "batch_size": {"min": 2, "max": 8, "type": "int", "step": 3},
+}
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "space", "trials", "error"),
+    [
+        ("grid", _SIX_COMBINATIONS, 7, "only 6 combinations"),
+        ("grid", _SIX_COMBINATIONS, 6, None),
+        ("grid", SEARCH_SPACE, 1000, None),  # a continuous range is not counted
+        ("cmaes", SEARCH_SPACE, 10, "at least two parameters"),
+    ],
+)
+def test_experiments_katib_always_fails_are_refused(
+    algorithm: str, space: dict[str, Any], trials: int, error: str | None
+) -> None:
+    with cluster():
+        result = _create(algorithm=algorithm, search_space=space, max_trial_count=trials)
+    assert error in result["error"] if error else result["status"] == "preview"
 
 
 # ─── integer parameters ────────────────────────────────────────────────────

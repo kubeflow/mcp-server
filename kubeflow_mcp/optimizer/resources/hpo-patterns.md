@@ -103,11 +103,11 @@ All algorithms below except Hyperband are available directly from
 | Algorithm | `algorithm=` | Best for | Notes |
 |---|---|---|---|
 | Random search | `"random"` | Default. Wide spaces, easy parallelism | Strong baseline; scales with `parallel_trial_count` |
-| Grid search | `"grid"` | Small discrete/categorical spaces | Trial count grows multiplicatively — keep the space tiny |
+| Grid search | `"grid"` | Small discrete/categorical spaces | Trial count grows multiplicatively — keep the space tiny; `max_trial_count` must not exceed it |
 | Bayesian optimization | `"bayesianoptimization"` | Expensive trials, few parameters | Sequential; low `parallel_trial_count` works best |
 | TPE | `"tpe"` | Mixed continuous + categorical | Good general-purpose sequential choice |
 | Multivariate TPE | `"multivariate-tpe"` | Correlated parameters | Models parameter interactions |
-| CMA-ES | `"cmaes"` | Continuous parameters, few dimensions | Continuous only — no categoricals |
+| CMA-ES | `"cmaes"` | Continuous parameters, few dimensions | Continuous only — no categoricals; needs two or more parameters |
 | Sobol | `"sobol"` | Even coverage of a continuous space | Quasi-random; deterministic sequence |
 | Hyperband | `create_hpo_experiment_from_spec()` only | Long trials where early stopping pays | Needs the `resource_name` and `r_l` algorithm settings, which the flat tool cannot pass |
 

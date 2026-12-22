@@ -183,6 +183,30 @@ def _build_int_parameter(name: str, spec: dict[str, Any]) -> models.V1beta1Param
     return param
 
 
+def _check_algorithm(
+    algorithm: str, parameters: list[models.V1beta1ParameterSpec], max_trial_count: int
+) -> None:
+    """Refuse a search space that Katib admits and then fails without running a trial.
+
+    Raises:
+        ValueError: The algorithm cannot run this search space.
+    """
+    spaces = [p.feasible_space for p in parameters]
+    if algorithm == "cmaes" and sum(space.list is None for space in spaces) < 2:
+        raise ValueError("algorithm 'cmaes' needs at least two parameters with 'min' and 'max'")
+    # A continuous range has no count: its step is not passed on to Katib (#671).
+    if algorithm == "grid" and all(p.parameter_type != "double" for p in parameters):
+        combinations = math.prod(
+            len(s.list) if s.list else (int(s.max) - int(s.min)) // int(s.step or 1) + 1
+            for s in spaces
+        )
+        if max_trial_count > combinations:
+            raise ValueError(
+                f"max_trial_count is {max_trial_count}, but this search_space has only "
+                f"{combinations} combinations for algorithm 'grid'"
+            )
+
+
 # Replicas a training-operator job labels training.kubeflow.org/job-role=master,
 # the label Katib defaults primaryPodLabels to for those kinds.
 _PRIMARY_REPLICAS = ("Master", "Chief", "Launcher")
@@ -576,6 +600,7 @@ def create_hpo_experiment(
 
     try:
         parameters = [_build_parameter(key, spec) for key, spec in search_space.items()]
+        _check_algorithm(algorithm, parameters, max_trial_count)
     except (TypeError, ValueError) as e:
         return ToolError(error=str(e), error_code=ErrorCode.VALIDATION_ERROR).model_dump()
 
