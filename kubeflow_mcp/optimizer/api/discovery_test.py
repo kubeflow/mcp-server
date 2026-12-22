@@ -84,19 +84,21 @@ def _created(cr: dict, timestamp: str | None) -> dict:
 
 def test_list_experiments_newest_first_before_limit(katib: FakeKatib) -> None:
     # Kubernetes lists by name; the newest experiment is name-last here.
-    katib.add_experiment(_created(experiment_cr("aaa-old"), "2026-01-01T00:00:00Z"))
+    # Listed out of time order, so reversing the list would not pass.
     katib.add_experiment(_created(experiment_cr("mmm-mid"), "2026-06-01T00:00:00Z"))
     katib.add_experiment(_created(experiment_cr("zzz-new"), "2026-12-01T00:00:00Z"))
+    katib.add_experiment(_created(experiment_cr("aaa-old"), "2026-01-01T00:00:00Z"))
     result = discovery.list_hpo_experiments(limit=2)
     assert [e["name"] for e in result["data"]["experiments"]] == ["zzz-new", "mmm-mid"]
     assert result["data"]["total"] == 3
 
 
 def test_list_experiments_without_timestamp_sort_last(katib: FakeKatib) -> None:
+    katib.add_experiment(_created(experiment_cr("has-old"), "2026-01-01T00:00:00Z"))
     katib.add_experiment(_created(experiment_cr("no-ts"), None))
-    katib.add_experiment(_created(experiment_cr("has-ts"), "2026-05-01T00:00:00Z"))
+    katib.add_experiment(_created(experiment_cr("has-new"), "2026-05-01T00:00:00Z"))
     result = discovery.list_hpo_experiments()
-    assert [e["name"] for e in result["data"]["experiments"]] == ["has-ts", "no-ts"]
+    assert [e["name"] for e in result["data"]["experiments"]] == ["has-new", "has-old", "no-ts"]
 
 
 def test_list_experiments_api_error(katib, monkeypatch):
