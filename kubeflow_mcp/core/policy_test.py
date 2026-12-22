@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import patch
 
 import pytest
@@ -249,6 +250,13 @@ def test_valid_policy_file_is_loaded(tmp_policy_file):
     policy = {"policy": {"read_only": True, "namespaces": ["team-a"]}}
     tmp_policy_file(policy)
     assert _load_policy_file() == policy
+
+
+def test_policy_file_is_read_as_utf8(tmp_policy_file):
+    """The Windows default, cp1252, cannot decode the curly quotes."""
+    tmp_policy_file({}).write_bytes("# “prod” only\npolicy:\n  read_only: true\n".encode())
+    with patch("builtins.open", partial(open, encoding="cp1252")):
+        assert is_read_only() is True
 
 
 def test_malformed_policy_file_fails_closed(tmp_policy_file):
