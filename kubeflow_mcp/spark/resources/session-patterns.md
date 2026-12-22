@@ -48,9 +48,15 @@ create_spark_session(
 
 ## States
 
-`Provisioning` → `Ready`/`Running` are the healthy path. `NotReady` usually means
-the driver pod is still starting; keep polling. `Failed` means the session will not
-become usable — read the logs, then delete and recreate.
+`Provisioning` → `Ready`/`Running` are the healthy path. `NotReady` means the server
+pod is not ready yet. The Spark Operator only ever sets `Ready` or `NotReady`; it does
+not mark a stuck session `Failed`. A server that cannot start (image pull failure, crash
+loop, unschedulable pod) stays `NotReady` indefinitely, so poll for a few minutes only.
+After 5 minutes `get_spark_session` stops suggesting polling and its `next_steps` point
+at the diagnosis instead: check the server pod's events first (an image that cannot be
+pulled leaves no logs), then the logs, then delete and recreate. With no server pod at all,
+check the Spark Operator and namespace quota.
+`Failed` means the session will not become usable — read the logs, then delete and recreate.
 
 ## Driver ServiceAccount and RBAC
 

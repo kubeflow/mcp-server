@@ -124,6 +124,7 @@ def make_spark_session_info(
     state: str = "Ready",
     namespace: str = "default",
     driver_pod: str | None = "drv-0",
+    created: datetime | None = datetime(2026, 7, 9, 12, 0, 0),
 ) -> Any:
     """Build a duck-typed SparkConnectInfo (str-enum state, datetime timestamp).
 
@@ -138,7 +139,7 @@ def make_spark_session_info(
         pod_name=driver_pod,
         pod_ip="10.0.0.5",
         service_name=f"{name}-svc",
-        creation_timestamp=datetime(2026, 7, 9, 12, 0, 0),
+        creation_timestamp=created,
     )
 
 
