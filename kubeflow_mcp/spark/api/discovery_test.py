@@ -189,7 +189,7 @@ class TestStalledSessionHints:
         # Events first: a pod that cannot pull its image has no logs to read.
         assert "10 minutes" in steps[0]
         assert "kubectl describe pod x-server -n default" in steps[0]
-        assert steps[1].startswith("get_spark_session_logs(name='x')")
+        assert steps[1].startswith("get_spark_session_logs(name='x', namespace='default')")
         delete_hints = [s for s in steps if "delete_spark_session" in s]
         assert delete_hints and "preview" in delete_hints[0]
 
@@ -202,7 +202,7 @@ class TestStalledSessionHints:
         assert not any("kubectl describe pod" in s for s in steps)
         # With no pod there is nothing to read logs from.
         assert not any("get_spark_session_logs" in s for s in steps)
-        assert steps[-1].startswith("delete_spark_session(name='x')")
+        assert steps[-1].startswith("delete_spark_session(name='x', namespace='default')")
 
     def test_long_stall_is_reported_in_hours(self, mock_spark_client):
         mock_spark_client.get_session.return_value = make_spark_session_info(
@@ -232,6 +232,47 @@ class TestStalledSessionHints:
             "x", state="Ready", created=_created(self.STALLED)
         )
         assert "next_steps" not in discovery.get_spark_session("x")["data"]
+
+
+class TestHintsCarryTheNamespace:
+    """The tools default to the kubeconfig namespace when it is omitted.
+
+    A name-only hint for a session in another namespace would make the agent
+    read the logs of, or delete, a same-named session in the default namespace.
+    """
+
+    def _steps(self, mock_spark_client, *, namespace="team-b", **kwargs) -> list[str]:
+        mock_spark_client.get_session.return_value = make_spark_session_info(
+            "x", namespace=namespace, **kwargs
+        )
+        return discovery.get_spark_session("x", namespace="team-b")["data"]["next_steps"]
+
+    def _tool_calls(self, steps: list[str]) -> list[str]:
+        return [s for s in steps if s.startswith(("get_spark_session", "delete_spark_session"))]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"state": "Failed"},
+            {"state": "NotReady", "created": _created(30)},
+            {"state": "NotReady", "created": _created(600)},
+            {"state": "Provisioning", "driver_pod": None, "created": _created(600)},
+        ],
+        ids=["failed", "polling", "stalled", "stalled-no-pod"],
+    )
+    def test_every_tool_hint_names_the_namespace(self, mock_spark_client, kwargs):
+        calls = self._tool_calls(self._steps(mock_spark_client, **kwargs))
+        assert calls
+        assert all("(name='x', namespace='team-b')" in c for c in calls)
+
+    def test_pod_events_hint_names_the_namespace(self, mock_spark_client):
+        steps = self._steps(mock_spark_client, state="NotReady", created=_created(600))
+        assert "kubectl describe pod drv-0 -n team-b" in steps[0]
+
+    def test_falls_back_to_the_requested_namespace(self, mock_spark_client):
+        """If the SDK leaves the session's namespace unset, use the one asked about."""
+        steps = self._steps(mock_spark_client, namespace=None, state="Failed")
+        assert all("namespace='team-b'" in c for c in self._tool_calls(steps))
 
 
 def _forbidden() -> Exception:

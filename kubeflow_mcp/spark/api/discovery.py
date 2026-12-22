@@ -63,25 +63,38 @@ def _format_age(age: float) -> str:
     return f"{minutes // 60} hours" if minutes >= 120 else f"{minutes} minutes"
 
 
-def _starting_session_steps(name: str, data: dict[str, Any], age: float | None) -> list[str]:
+def _call_hint(tool: str, name: str, namespace: str | None) -> str:
+    """Render a tool call for ``next_steps``.
+
+    The namespace is spelled out because the tools fall back to the default
+    namespace: a name-only hint for a session in another namespace would read
+    the logs of, or delete, a same-named session elsewhere.
+    """
+    if namespace:
+        return f"{tool}(name='{name}', namespace='{namespace}')"
+    return f"{tool}(name='{name}')"
+
+
+def _starting_session_steps(
+    name: str, namespace: str | None, driver_pod: str | None, age: float | None
+) -> list[str]:
     """Next steps for a session that is not Ready yet: poll, or diagnose once it stalls."""
     if age is None or age < STALLED_SESSION_SECONDS:
         return [
-            f"get_spark_session(name='{name}') — poll until state is Ready. If it is still "
-            f"not Ready after {STALLED_SESSION_SECONDS // 60} minutes it will not recover on "
-            "its own: the operator never marks a stuck session Failed",
+            f"{_call_hint('get_spark_session', name, namespace)} — poll until state is Ready. "
+            f"If it is still not Ready after {STALLED_SESSION_SECONDS // 60} minutes it will "
+            "not recover on its own: the operator never marks a stuck session Failed",
         ]
     stalled_for = _format_age(age)
-    driver_pod = data.get("driver_pod_name")
     if driver_pod:
         # Pod events come first: when the image cannot be pulled or the pod is not
         # scheduled, the container never starts and there are no logs to read.
         steps = [
             f"Not Ready after {stalled_for} — check the server pod's events for image "
-            f"pull or scheduling errors: kubectl describe pod {driver_pod} "
-            f"-n {data.get('namespace')}",
-            f"get_spark_session_logs(name='{name}') — if the container has started, look "
-            "for startup errors or a crash loop in the driver output",
+            f"pull or scheduling errors: kubectl describe pod {driver_pod}"
+            + (f" -n {namespace}" if namespace else ""),
+            f"{_call_hint('get_spark_session_logs', name, namespace)} — if the container "
+            "has started, look for startup errors or a crash loop in the driver output",
         ]
     else:
         # No server pod means nothing to read logs from; the operator is the suspect.
@@ -91,8 +104,8 @@ def _starting_session_steps(name: str, data: dict[str, Any], age: float | None) 
             "server pod",
         ]
     steps.append(
-        f"delete_spark_session(name='{name}') — preview the teardown, then repeat with "
-        "confirmed=True and recreate with corrected settings"
+        f"{_call_hint('delete_spark_session', name, namespace)} — preview the teardown, "
+        "then repeat with confirmed=True and recreate with corrected settings"
     )
     return steps
 
@@ -211,16 +224,19 @@ def get_spark_session(name: str, namespace: str | None = None) -> dict[str, Any]
         data = session_info_to_dict(info)
 
         state = (data.get("state") or "").lower()
+        # The session's own namespace, so the hints target this session.
+        session_ns = data.get("namespace") or namespace
         next_steps: list[str] = []
         if state == "failed":
             next_steps = [
-                f"get_spark_session_logs(name='{name}') — check driver output for the failure",
-                f"delete_spark_session(name='{name}') — preview the teardown, "
-                "then repeat with confirmed=True",
+                f"{_call_hint('get_spark_session_logs', name, session_ns)} — check driver "
+                "output for the failure",
+                f"{_call_hint('delete_spark_session', name, session_ns)} — preview the "
+                "teardown, then repeat with confirmed=True",
             ]
         elif state in ("notready", "provisioning"):
             age = _session_age_seconds(getattr(info, "creation_timestamp", None))
-            next_steps = _starting_session_steps(name, data, age)
+            next_steps = _starting_session_steps(name, session_ns, data.get("driver_pod_name"), age)
         if next_steps:
             data["next_steps"] = next_steps
 
