@@ -18,7 +18,7 @@ import pytest
 
 from kubeflow_mcp.optimizer.api import discovery
 from kubeflow_mcp.optimizer.api.optimization import ALGORITHMS
-from kubeflow_mcp.optimizer.conftest import experiment_cr, metric, trial_cr
+from kubeflow_mcp.optimizer.conftest import FakeKatib, experiment_cr, metric, trial_cr
 
 _COMPLETE = [{"type": "Succeeded", "status": "True", "reason": "ExperimentGoalReached"}]
 _FAILED = [
@@ -82,7 +82,7 @@ def _created(cr: dict, timestamp: str | None) -> dict:
     return cr
 
 
-def test_list_experiments_newest_first_before_limit(katib):
+def test_list_experiments_newest_first_before_limit(katib: FakeKatib) -> None:
     # Kubernetes lists by name; the newest experiment is name-last here.
     katib.add_experiment(_created(experiment_cr("aaa-old"), "2026-01-01T00:00:00Z"))
     katib.add_experiment(_created(experiment_cr("mmm-mid"), "2026-06-01T00:00:00Z"))
@@ -92,7 +92,7 @@ def test_list_experiments_newest_first_before_limit(katib):
     assert result["data"]["total"] == 3
 
 
-def test_list_experiments_without_timestamp_sort_last(katib):
+def test_list_experiments_without_timestamp_sort_last(katib: FakeKatib) -> None:
     katib.add_experiment(_created(experiment_cr("no-ts"), None))
     katib.add_experiment(_created(experiment_cr("has-ts"), "2026-05-01T00:00:00Z"))
     result = discovery.list_hpo_experiments()
