@@ -18,7 +18,7 @@ import pytest
 
 from kubeflow_mcp.optimizer.api import discovery
 from kubeflow_mcp.optimizer.api.optimization import ALGORITHMS
-from kubeflow_mcp.optimizer.conftest import experiment_cr, metric, trial_cr
+from kubeflow_mcp.optimizer.conftest import FakeKatib, experiment_cr, metric, trial_cr
 
 _COMPLETE = [{"type": "Succeeded", "status": "True", "reason": "ExperimentGoalReached"}]
 _FAILED = [
@@ -75,6 +75,30 @@ def test_list_experiments_status_filter_and_alias(katib, wanted):
     katib.add_experiment(experiment_cr("b", conditions=_COMPLETE))
     result = discovery.list_hpo_experiments(status=wanted)
     assert [e["name"] for e in result["data"]["experiments"]] == ["b"]
+
+
+def _created(cr: dict, timestamp: str | None) -> dict:
+    cr["metadata"]["creationTimestamp"] = timestamp
+    return cr
+
+
+def test_list_experiments_newest_first_before_limit(katib: FakeKatib) -> None:
+    # Kubernetes lists by name; the newest experiment is name-last here.
+    # Listed out of time order, so reversing the list would not pass.
+    katib.add_experiment(_created(experiment_cr("mmm-mid"), "2026-06-01T00:00:00Z"))
+    katib.add_experiment(_created(experiment_cr("zzz-new"), "2026-12-01T00:00:00Z"))
+    katib.add_experiment(_created(experiment_cr("aaa-old"), "2026-01-01T00:00:00Z"))
+    result = discovery.list_hpo_experiments(limit=2)
+    assert [e["name"] for e in result["data"]["experiments"]] == ["zzz-new", "mmm-mid"]
+    assert result["data"]["total"] == 3
+
+
+def test_list_experiments_without_timestamp_sort_last(katib: FakeKatib) -> None:
+    katib.add_experiment(_created(experiment_cr("has-old"), "2026-01-01T00:00:00Z"))
+    katib.add_experiment(_created(experiment_cr("no-ts"), None))
+    katib.add_experiment(_created(experiment_cr("has-new"), "2026-05-01T00:00:00Z"))
+    result = discovery.list_hpo_experiments()
+    assert [e["name"] for e in result["data"]["experiments"]] == ["has-new", "has-old", "no-ts"]
 
 
 def test_list_experiments_api_error(katib, monkeypatch):
