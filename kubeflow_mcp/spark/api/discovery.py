@@ -15,6 +15,7 @@
 """Discovery tools for SparkConnect sessions."""
 
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from kubeflow_mcp.common.constants import ErrorCode
@@ -37,6 +38,63 @@ MAX_LIST_LIMIT = 500
 # never match, so it is refused instead of silently returning nothing. Pinned by
 # ``sdk_contracts_test.py``.
 SESSION_STATES = ("Provisioning", "Ready", "Running", "NotReady", "Failed")
+
+# The Spark Operator only ever sets Ready or NotReady on a SparkConnect (checked
+# through v2.6.1), never Failed. A server that cannot start (image pull failure,
+# crash loop, unschedulable pod) therefore stays NotReady indefinitely, and
+# "poll until Ready" would never end. Past this age the hints switch to diagnosis.
+# It matches create_spark_session's default readiness timeout.
+STALLED_SESSION_SECONDS = 300
+
+
+def _session_age_seconds(created: Any) -> float | None:
+    """Seconds since *created*, or None when the timestamp is missing."""
+    if not isinstance(created, datetime):
+        return None
+    if created.tzinfo is None:
+        # Kubernetes timestamps are UTC; treat a naive value the same way.
+        created = created.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - created).total_seconds()
+
+
+def _format_age(age: float) -> str:
+    """Whole minutes, or whole hours once a stalled session is past two hours."""
+    minutes = int(age // 60)
+    return f"{minutes // 60} hours" if minutes >= 120 else f"{minutes} minutes"
+
+
+def _starting_session_steps(name: str, data: dict[str, Any], age: float | None) -> list[str]:
+    """Next steps for a session that is not Ready yet: poll, or diagnose once it stalls."""
+    if age is None or age < STALLED_SESSION_SECONDS:
+        return [
+            f"get_spark_session(name='{name}') — poll until state is Ready. If it is still "
+            f"not Ready after {STALLED_SESSION_SECONDS // 60} minutes it will not recover on "
+            "its own: the operator never marks a stuck session Failed",
+        ]
+    stalled_for = _format_age(age)
+    driver_pod = data.get("driver_pod_name")
+    if driver_pod:
+        # Pod events come first: when the image cannot be pulled or the pod is not
+        # scheduled, the container never starts and there are no logs to read.
+        steps = [
+            f"Not Ready after {stalled_for} — check the server pod's events for image "
+            f"pull or scheduling errors: kubectl describe pod {driver_pod} "
+            f"-n {data.get('namespace')}",
+            f"get_spark_session_logs(name='{name}') — if the container has started, look "
+            "for startup errors or a crash loop in the driver output",
+        ]
+    else:
+        # No server pod means nothing to read logs from; the operator is the suspect.
+        steps = [
+            f"Not Ready after {stalled_for} and no server pod exists yet — check that "
+            "the Spark Operator is running and that the namespace has quota for the "
+            "server pod",
+        ]
+    steps.append(
+        f"delete_spark_session(name='{name}') — preview the teardown, then repeat with "
+        "confirmed=True and recreate with corrected settings"
+    )
+    return steps
 
 
 def list_spark_sessions(
@@ -161,9 +219,8 @@ def get_spark_session(name: str, namespace: str | None = None) -> dict[str, Any]
                 "then repeat with confirmed=True",
             ]
         elif state in ("notready", "provisioning"):
-            next_steps = [
-                f"get_spark_session(name='{name}') — poll until state is Ready",
-            ]
+            age = _session_age_seconds(getattr(info, "creation_timestamp", None))
+            next_steps = _starting_session_steps(name, data, age)
         if next_steps:
             data["next_steps"] = next_steps
 

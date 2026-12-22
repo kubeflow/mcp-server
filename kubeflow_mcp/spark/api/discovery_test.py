@@ -18,6 +18,7 @@ The spark module imports the SDK lazily, so these run without the
 ``kubeflow[spark]`` extra installed; the SparkClient is mocked.
 """
 
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -153,6 +154,84 @@ class TestGetSession:
         mock_spark_client.get_session.return_value = make_spark_session_info("x", state="Failed")
         out = discovery.get_spark_session("x")
         assert "next_steps" in out["data"]
+
+
+def _created(seconds_ago: float) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
+
+
+class TestStalledSessionHints:
+    """The operator never sets Failed, so a server that cannot start stays NotReady.
+
+    Telling the agent to "poll until Ready" forever would loop; past the stall
+    threshold the hints must switch to diagnosis.
+    """
+
+    STALLED = 600  # ten minutes, well past the five-minute stall threshold
+
+    @pytest.mark.parametrize("state", ["NotReady", "Provisioning"])
+    def test_young_session_is_polled_with_a_bound(self, mock_spark_client, state):
+        mock_spark_client.get_session.return_value = make_spark_session_info(
+            "x", state=state, created=_created(30)
+        )
+        steps = discovery.get_spark_session("x")["data"]["next_steps"]
+        assert len(steps) == 1
+        assert "poll until state is Ready" in steps[0]
+        assert "5 minutes" in steps[0]
+
+    @pytest.mark.parametrize("state", ["NotReady", "Provisioning"])
+    def test_stalled_session_points_at_diagnosis_not_polling(self, mock_spark_client, state):
+        mock_spark_client.get_session.return_value = make_spark_session_info(
+            "x", state=state, driver_pod="x-server", created=_created(self.STALLED)
+        )
+        steps = discovery.get_spark_session("x")["data"]["next_steps"]
+        assert not any("poll until" in s for s in steps)
+        # Events first: a pod that cannot pull its image has no logs to read.
+        assert "10 minutes" in steps[0]
+        assert "kubectl describe pod x-server -n default" in steps[0]
+        assert steps[1].startswith("get_spark_session_logs(name='x')")
+        delete_hints = [s for s in steps if "delete_spark_session" in s]
+        assert delete_hints and "preview" in delete_hints[0]
+
+    def test_stalled_session_without_server_pod_points_at_operator(self, mock_spark_client):
+        mock_spark_client.get_session.return_value = make_spark_session_info(
+            "x", state="NotReady", driver_pod=None, created=_created(self.STALLED)
+        )
+        steps = discovery.get_spark_session("x")["data"]["next_steps"]
+        assert "no server pod exists yet" in steps[0]
+        assert not any("kubectl describe pod" in s for s in steps)
+        # With no pod there is nothing to read logs from.
+        assert not any("get_spark_session_logs" in s for s in steps)
+        assert steps[-1].startswith("delete_spark_session(name='x')")
+
+    def test_long_stall_is_reported_in_hours(self, mock_spark_client):
+        mock_spark_client.get_session.return_value = make_spark_session_info(
+            "x", state="NotReady", created=_created(21 * 3600 + 600)
+        )
+        steps = discovery.get_spark_session("x")["data"]["next_steps"]
+        assert "Not Ready after 21 hours" in steps[0]
+
+    def test_naive_timestamp_is_read_as_utc(self, mock_spark_client):
+        """The conftest helper and some SDK paths return naive datetimes."""
+        naive = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=self.STALLED)
+        mock_spark_client.get_session.return_value = make_spark_session_info(
+            "x", state="NotReady", created=naive
+        )
+        steps = discovery.get_spark_session("x")["data"]["next_steps"]
+        assert "kubectl describe pod drv-0" in steps[0]
+
+    def test_missing_timestamp_falls_back_to_bounded_polling(self, mock_spark_client):
+        mock_spark_client.get_session.return_value = make_spark_session_info(
+            "x", state="NotReady", created=None
+        )
+        steps = discovery.get_spark_session("x")["data"]["next_steps"]
+        assert "poll until state is Ready" in steps[0]
+
+    def test_ready_session_has_no_next_steps(self, mock_spark_client):
+        mock_spark_client.get_session.return_value = make_spark_session_info(
+            "x", state="Ready", created=_created(self.STALLED)
+        )
+        assert "next_steps" not in discovery.get_spark_session("x")["data"]
 
 
 def _forbidden() -> Exception:
