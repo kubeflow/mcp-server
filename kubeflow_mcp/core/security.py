@@ -316,6 +316,7 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
 
     def __init__(self) -> None:
         self.warnings: list[str] = []
+        self._module_aliases: dict[str, str] = {}
 
     def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
         if isinstance(node.func, ast.Name):
@@ -331,7 +332,7 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
                             )
         elif isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name):
-                module = node.func.value.id
+                module = self._module_aliases.get(node.func.value.id, node.func.value.id)
                 attr = node.func.attr
                 blocked = _DANGEROUS_ATTR_CALLS.get(module, frozenset())
                 if attr in blocked:
@@ -341,6 +342,8 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
     def visit_Import(self, node: ast.Import) -> None:  # noqa: N802
         for alias in node.names:
             top = alias.name.split(".")[0]
+            if alias.asname and alias.name in _DANGEROUS_ATTR_CALLS:
+                self._module_aliases[alias.asname] = alias.name
             if top in _DANGEROUS_IMPORTS:
                 self.warnings.append(f"Dangerous import: {alias.name} at line {node.lineno}")
         self.generic_visit(node)
@@ -350,6 +353,14 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
             top = node.module.split(".")[0]
             if top in _DANGEROUS_IMPORTS:
                 self.warnings.append(f"Dangerous import: from {node.module} at line {node.lineno}")
+            blocked_attrs = _DANGEROUS_ATTR_CALLS.get(node.module, frozenset())
+            if blocked_attrs:
+                for alias in node.names:
+                    if alias.name in blocked_attrs:
+                        self.warnings.append(
+                            f"Dangerous import: from {node.module} import {alias.name} "
+                            f"at line {node.lineno}"
+                        )
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:  # noqa: N802
