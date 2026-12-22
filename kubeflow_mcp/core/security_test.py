@@ -472,6 +472,29 @@ def test_validate_training_bounds(test_case):
             expected_status=SUCCESS,
             config={"code": "from os import path\npath.join('a', 'b')"},
         ),
+        TestCase(
+            name="ignores relative from-import matching stdlib name",
+            expected_status=SUCCESS,
+            config={"code": "from .os import system\nsystem()"},
+        ),
+        TestCase(
+            name="function parameter shadows outer module alias",
+            expected_status=SUCCESS,
+            config={
+                "code": "import subprocess as runner\ndef train(runner):\n    return runner.run()"
+            },
+        ),
+        TestCase(
+            name="function-local alias does not leak to outer scope",
+            expected_status=SUCCESS,
+            config={"code": "def helper():\n    import subprocess as sp\nsp.run()"},
+        ),
+        TestCase(
+            name="later plain import overrides earlier alias on same name",
+            expected_status=FAILED,
+            config={"code": "import subprocess as os\nimport os\nos.system('id')"},
+            expected_output="os.system",
+        ),
     ],
 )
 def test_is_safe_python_code(test_case):

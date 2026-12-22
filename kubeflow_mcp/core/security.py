@@ -316,7 +316,34 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
 
     def __init__(self) -> None:
         self.warnings: list[str] = []
-        self._module_aliases: dict[str, str] = {}
+        # Stack of per-scope alias maps (name -> canonical module, or None when shadowed).
+        self._alias_scopes: list[dict[str, str | None]] = [{}]
+
+    def _resolve_module(self, name: str) -> str:
+        for scope in reversed(self._alias_scopes):
+            if name in scope:
+                resolved = scope[name]
+                return name if resolved is None else resolved
+        return name
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        args = node.args
+        param_names = [a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
+        if args.vararg:
+            param_names.append(args.vararg.arg)
+        if args.kwarg:
+            param_names.append(args.kwarg.arg)
+        self._alias_scopes.append({name: None for name in param_names})
+        try:
+            self.generic_visit(node)
+        finally:
+            self._alias_scopes.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
+        self._visit_function(node)
 
     def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
         if isinstance(node.func, ast.Name):
@@ -332,7 +359,7 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
                             )
         elif isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name):
-                module = self._module_aliases.get(node.func.value.id, node.func.value.id)
+                module = self._resolve_module(node.func.value.id)
                 attr = node.func.attr
                 blocked = _DANGEROUS_ATTR_CALLS.get(module, frozenset())
                 if attr in blocked:
@@ -340,16 +367,20 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:  # noqa: N802
+        current_scope = self._alias_scopes[-1]
         for alias in node.names:
             top = alias.name.split(".")[0]
+            local_name = alias.asname or top
             if alias.asname and alias.name in _DANGEROUS_ATTR_CALLS:
-                self._module_aliases[alias.asname] = alias.name
+                current_scope[local_name] = alias.name
+            else:
+                current_scope[local_name] = None
             if top in _DANGEROUS_IMPORTS:
                 self.warnings.append(f"Dangerous import: {alias.name} at line {node.lineno}")
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:  # noqa: N802
-        if node.module:
+        if node.level == 0 and node.module:
             top = node.module.split(".")[0]
             if top in _DANGEROUS_IMPORTS:
                 self.warnings.append(f"Dangerous import: from {node.module} at line {node.lineno}")
