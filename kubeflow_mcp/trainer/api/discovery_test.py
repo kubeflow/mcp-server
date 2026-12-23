@@ -443,6 +443,317 @@ class TestGetRuntime:
         mock_fetch_packages.assert_called_once_with("torch-distributed", runtime_obj=mock_rt)
         assert result["data"]["packages"] == [{"name": "torch", "version": "2.0"}]
 
+    def _make_mock_runtime(self):
+        mock_rt = MagicMock()
+        mock_rt.name = "torch-distributed"
+        mock_rt.trainer.framework = "torch"
+        mock_rt.trainer.image = "pytorch/pytorch:2.0"
+        mock_rt.trainer.num_nodes = 2
+        mock_rt.trainer.device = "gpu"
+        mock_rt.trainer.device_count = "1"
+        mock_rt.trainer.trainer_type = "Torch"
+        mock_rt.pretrained_model = None
+        mock_rt.replicated_jobs = None
+        return mock_rt
+
+    def test_get_runtime_include_packages_preserves_metadata_on_pod_poll_errors(self):
+        from kubernetes.client.exceptions import ApiException
+
+        mock_rt = self._make_mock_runtime()
+        mock_client = MagicMock()
+        mock_client.get_runtime.return_value = mock_rt
+
+        with patch(
+            "kubeflow_mcp.trainer.api.discovery.get_trainer_client", return_value=mock_client
+        ):
+            baseline = get_runtime("torch-distributed", include_packages=False)
+        assert baseline["success"] is True
+        expected_meta = baseline["data"]
+
+        cases = [
+            (
+                ApiException(status=404, reason="Not Found"),
+                "deleted or evicted before polling status",
+                ApiException(status=404, reason="Not Found"),
+            ),
+            (
+                ApiException(status=403, reason="Forbidden"),
+                "Permission denied while polling status",
+                None,
+            ),
+            (
+                TimeoutError("pod read timed out"),
+                "Failed while polling status",
+                None,
+            ),
+        ]
+
+        for poll_exc, expected_msg, delete_side_effect in cases:
+            mock_core = MagicMock()
+            mock_core.read_namespaced_pod.side_effect = poll_exc
+            if delete_side_effect is not None:
+                mock_core.delete_namespaced_pod.side_effect = delete_side_effect
+
+            with (
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
+                    return_value=mock_client,
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
+                    return_value="pytorch/pytorch:2.0",
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
+                    return_value="default",
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
+                    return_value=None,
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
+                    return_value="ml-engineer",
+                ),
+                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
+                    return_value=mock_core,
+                ),
+            ):
+                result = get_runtime("torch-distributed", include_packages=True)
+
+            assert result["success"] is True
+            for key, value in expected_meta.items():
+                assert result["data"][key] == value
+            assert expected_msg in result["data"]["packages_error"]
+            assert "Runtime 'torch-distributed' not found" not in str(result)
+            mock_core.delete_namespaced_pod.assert_called_once()
+
+    def test_get_runtime_include_packages_preserves_metadata_on_log_read_errors(self):
+        from kubernetes.client.exceptions import ApiException
+
+        mock_rt = self._make_mock_runtime()
+        mock_client = MagicMock()
+        mock_client.get_runtime.return_value = mock_rt
+
+        with patch(
+            "kubeflow_mcp.trainer.api.discovery.get_trainer_client", return_value=mock_client
+        ):
+            expected_meta = get_runtime("torch-distributed", include_packages=False)["data"]
+
+        cases = [
+            (
+                "Succeeded",
+                ApiException(status=404, reason="Not Found"),
+                None,
+                "deleted or evicted before reading logs",
+            ),
+            (
+                "Succeeded",
+                ApiException(status=403, reason="Forbidden"),
+                None,
+                "Permission denied while reading logs",
+            ),
+            (
+                "Succeeded",
+                TimeoutError("log read timed out"),
+                None,
+                "Failed while reading logs",
+            ),
+            (
+                "Failed",
+                ApiException(status=404, reason="Not Found"),
+                None,
+                "deleted or evicted before reading logs",
+            ),
+            (
+                "Failed",
+                TimeoutError("log read timed out"),
+                None,
+                "Failed while reading logs",
+            ),
+            ("Succeeded", None, None, "returned no log output"),
+            ("Succeeded", None, "", "returned no log output"),
+            ("Succeeded", None, "   \n\t  ", "returned no log output"),
+        ]
+
+        for phase, log_exc, log_value, expected_msg in cases:
+            mock_core = MagicMock()
+            mock_core.read_namespaced_pod.return_value = MagicMock(status=MagicMock(phase=phase))
+            if log_exc is not None:
+                mock_core.read_namespaced_pod_log.side_effect = log_exc
+            else:
+                mock_core.read_namespaced_pod_log.return_value = log_value
+
+            with (
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
+                    return_value=mock_client,
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
+                    return_value="pytorch/pytorch:2.0",
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
+                    return_value="default",
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
+                    return_value=None,
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
+                    return_value="ml-engineer",
+                ),
+                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
+                    return_value=mock_core,
+                ),
+            ):
+                result = get_runtime("torch-distributed", include_packages=True)
+
+            assert result["success"] is True
+            for key, value in expected_meta.items():
+                assert result["data"][key] == value
+            assert expected_msg in result["data"]["packages_error"]
+            if phase == "Failed":
+                assert "pip-list pod failed" in result["data"]["packages_error"]
+            assert "Runtime 'torch-distributed' not found" not in str(result)
+            mock_core.delete_namespaced_pod.assert_called_once()
+
+    def test_get_runtime_include_packages_preserves_metadata_on_setup_errors(self):
+        from kubernetes.client.exceptions import ApiException
+
+        mock_rt = self._make_mock_runtime()
+        mock_client = MagicMock()
+        mock_client.get_runtime.return_value = mock_rt
+
+        with (
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
+                return_value=mock_client,
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
+                return_value="pytorch/pytorch:2.0",
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
+                return_value="ml-engineer",
+            ),
+            patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
+                side_effect=RuntimeError("no kubeconfig"),
+            ),
+        ):
+            ns_err_result = get_runtime("torch-distributed", include_packages=True)
+
+        assert ns_err_result["success"] is True
+        assert ns_err_result["data"]["name"] == "torch-distributed"
+        assert "no kubeconfig" in ns_err_result["data"]["packages_error"]
+
+        with (
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
+                return_value=mock_client,
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
+                return_value="pytorch/pytorch:2.0",
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
+                return_value="default",
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
+                return_value=None,
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
+                return_value="ml-engineer",
+            ),
+            patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
+                side_effect=ApiException(status=403, reason="Forbidden"),
+            ),
+        ):
+            api_err_result = get_runtime("torch-distributed", include_packages=True)
+
+        assert api_err_result["success"] is True
+        assert api_err_result["data"]["name"] == "torch-distributed"
+        assert "Failed to create pip-list pod" in api_err_result["data"]["packages_error"]
+        assert "Forbidden" in api_err_result["data"]["packages_error"]
+
+    def test_get_runtime_include_packages_pod_error_does_not_trip_breaker_or_emit_next(self):
+        from kubernetes.client.exceptions import ApiException
+
+        from kubeflow_mcp.core.resilience import CircuitState, get_breaker, reset_breakers
+        from kubeflow_mcp.core.server import _audit_wrap
+
+        mock_rt = self._make_mock_runtime()
+        mock_client = MagicMock()
+        mock_client.get_runtime.return_value = mock_rt
+        mock_core = MagicMock()
+        mock_core.read_namespaced_pod.side_effect = ApiException(status=404, reason="Not Found")
+
+        wrapped = _audit_wrap(get_runtime)
+        reset_breakers()
+        breaker = get_breaker("get_runtime")
+        try:
+            with (
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
+                    return_value=mock_client,
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
+                    return_value="pytorch/pytorch:2.0",
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
+                    return_value="default",
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
+                    return_value=None,
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
+                    return_value="ml-engineer",
+                ),
+                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
+                    return_value=mock_core,
+                ),
+            ):
+                for _ in range(5):
+                    res = wrapped(name="torch-distributed", include_packages=True)
+                    assert res["success"] is True
+                    assert res["data"]["name"] == "torch-distributed"
+                    assert "packages_error" in res["data"]
+                    assert "next" not in res.get("_meta", {})
+
+                assert breaker.state == CircuitState.CLOSED
+                assert breaker.failure_count == 0
+
+                mock_core.read_namespaced_pod.side_effect = None
+                mock_core.read_namespaced_pod.return_value = MagicMock(
+                    status=MagicMock(phase="Succeeded")
+                )
+                mock_core.read_namespaced_pod_log.return_value = "Package Version\ntorch 2.5.1\n"
+                valid_res = wrapped(name="torch-distributed", include_packages=True)
+                assert valid_res["success"] is True
+                assert valid_res["data"]["packages"] == [{"name": "torch", "version": "2.5.1"}]
+        finally:
+            reset_breakers()
+
 
 class TestGetRuntimeImage:
     @patch("kubeflow_mcp.trainer.api.discovery.get_trainer_client")
@@ -1060,6 +1371,49 @@ class TestFetchPackagesPodLog:
         result = self._fetch(f"Package Version\n{dashes} {dashes}\nnumpy 2.0.0\n")
         assert result["packages"] == [{"name": "numpy", "version": "2.0.0"}]
         assert result["total"] == 1
+
+    def test_poll_handles_none_pod_status_before_succeeding(self):
+        from kubeflow_mcp.trainer.api.discovery import _fetch_packages_via_pod
+
+        mock_rt = MagicMock()
+        mock_rt.trainer.image = "pytorch/pytorch:2.0"
+        mock_core = MagicMock()
+        mock_core.read_namespaced_pod.side_effect = [
+            MagicMock(status=None),
+            MagicMock(status=MagicMock(phase=None)),
+            MagicMock(status=MagicMock(phase="Succeeded")),
+        ]
+        mock_core.read_namespaced_pod_log.return_value = "Package Version\nnumpy 2.0.0\n"
+
+        with (
+            patch(
+                "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
+                return_value="pytorch/pytorch:2.0",
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
+                return_value="default",
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
+                return_value=None,
+            ),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
+                return_value="ml-engineer",
+            ),
+            patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
+            patch(
+                "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
+                return_value=mock_core,
+            ),
+            patch("kubeflow_mcp.trainer.api.discovery.time.sleep", return_value=None),
+        ):
+            result = _fetch_packages_via_pod("torch-distributed", runtime_obj=mock_rt)
+
+        assert result == {"packages": [{"name": "numpy", "version": "2.0.0"}], "total": 1}
+        assert mock_core.read_namespaced_pod.call_count == 3
+        mock_core.delete_namespaced_pod.assert_called_once()
 
 
 @pytest.fixture(autouse=True)
