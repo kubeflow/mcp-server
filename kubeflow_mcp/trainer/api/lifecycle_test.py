@@ -459,6 +459,8 @@ class TestUpdateTrainingJob:
         assert result["success"] is True
         assert result["data"]["action"] == "suspend"
         assert "suspended" in result["data"]["message"]
+        # The update response reports the job as suspended (#836).
+        assert result["data"]["status"] == "Suspended"
         mock_api.patch_namespaced_custom_object.assert_called_once_with(
             group=trainer_constants.GROUP,
             version=trainer_constants.VERSION,
@@ -484,6 +486,8 @@ class TestUpdateTrainingJob:
         assert result["success"] is True
         assert result["data"]["action"] == "resume"
         assert "resumed" in result["data"]["message"]
+        # Unknown until the controller restarts the job (or Kueue admits it).
+        assert "status" not in result["data"]
         mock_api.patch_namespaced_custom_object.assert_called_once_with(
             group=trainer_constants.GROUP,
             version=trainer_constants.VERSION,
@@ -555,3 +559,28 @@ def test_lifecycle_classifies_api_errors(
             result = tool(**kwargs)
     expected = ErrorCode.PERMISSION_DENIED if status in (401, 403) else ErrorCode.SDK_ERROR
     verify_tool_error(result, error_code=expected)
+
+
+@pytest.mark.parametrize(
+    ("conditions", "expected"),
+    [
+        ([], "Suspended"),
+        ([{"type": "Suspended", "status": "True"}], "Suspended"),
+        ([{"type": "Complete", "status": "False"}], "Suspended"),
+        ([{"type": "Complete", "status": "True"}], "Complete"),
+        ([{"type": "Failed", "status": "True"}], "Failed"),
+    ],
+)
+def test_suspend_reports_the_status_reads_will_show(
+    conditions: list[dict[str, str]], expected: str
+) -> None:
+    """A finished job stays finished after a suspend, so the response must not say
+    Suspended for it."""
+    with cluster(persona="platform-admin") as (api, _client, _lookup):
+        api.patch_namespaced_custom_object.return_value = {
+            "spec": {"suspend": True},
+            "status": {"conditions": conditions},
+        }
+        result = update_training_job("some-job", "suspend", confirmed=True)
+
+    assert verify_tool_success(result)["status"] == expected

@@ -29,6 +29,7 @@ from urllib3.response import HTTPResponse
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.failures import FAILURE_PATTERNS, extract_failure_hint
+from kubeflow_mcp.conftest import verify_tool_success
 from kubeflow_mcp.core.resilience import CircuitState, get_breaker
 from kubeflow_mcp.core.server import _audit_wrap
 from kubeflow_mcp.trainer.api import monitoring
@@ -1097,6 +1098,68 @@ class TestWaitForTraining:
         assert result["data"]["status"] == "Running"
         assert result["data"]["reached"] is True
 
+    @pytest.mark.parametrize("target_statuses", ["Suspended", ["Suspended", "Complete"]])
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    @patch("kubeflow_mcp.common.utils.get_custom_objects_api")
+    def test_wait_reaches_suspended(self, mock_api_fn, mock_client_fn, _ns, target_statuses):
+        """Regression for #836: ``Suspended`` was rejected as a target, and SDK 0.5's
+        own wait rejects any status it does not know."""
+        job = SimpleNamespace(name="paused-job", status="Created", num_nodes=2, steps=[])
+        mock_api_fn.return_value.get_namespaced_custom_object.return_value = {
+            "spec": {"suspend": True},
+            "status": {"conditions": [{"type": "Suspended", "status": "True"}]},
+        }
+
+        backend = MagicMock()
+        backend.get_job.return_value = job
+        mock_client_fn.return_value.wait_for_job_status.side_effect = lambda **kwargs: (
+            KubernetesBackend.wait_for_job_status(backend, **kwargs)
+        )
+        result = wait_for_training(
+            "paused-job", target_statuses=target_statuses, namespace="workloads"
+        )
+
+        data = verify_tool_success(result)
+        assert data["status"] == "Suspended"
+        assert data["reached"] is True
+        assert data["message"] == "Job reached 'Suspended'"
+        backend.get_job.assert_called_once_with("paused-job")
+
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
+    @patch("kubeflow_mcp.common.utils.get_custom_objects_api")
+    def test_wait_on_suspended_job_times_out_as_suspended(self, mock_api_fn, mock_client_fn, _ns):
+        """A suspended job is not reported as ``Created`` while waiting for it to finish."""
+        job = SimpleNamespace(name="paused-job", status="Created", num_nodes=1, steps=[])
+        mock_api_fn.return_value.get_namespaced_custom_object.return_value = {
+            "spec": {"suspend": True},
+            "status": {"conditions": [{"type": "Suspended", "status": "True"}]},
+        }
+
+        backend = MagicMock()
+        backend.get_job.return_value = job
+        mock_client_fn.return_value.wait_for_job_status.side_effect = lambda **kwargs: (
+            KubernetesBackend.wait_for_job_status(backend, **kwargs)
+        )
+        with (
+            patch(
+                "kubeflow_mcp.trainer.api.monitoring.get_training_pod_diagnostics", return_value={}
+            ),
+            patch("kubeflow.trainer.backends.kubernetes.backend.time.sleep"),
+        ):
+            result = wait_for_training(
+                "paused-job",
+                target_statuses="Complete",
+                namespace="workloads",
+                timeout_seconds=4,
+                polling_interval=2,
+            )
+
+        data = verify_tool_success(result)
+        assert data["status"] == "Suspended"
+        assert data["reached"] is False
+
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_success(self, mock_client_fn, _ns):
@@ -1155,7 +1218,7 @@ class TestWaitForTraining:
 
     @pytest.mark.parametrize(
         "target_statuses",
-        ["INVALID_STATUS", "Suspended", ["Complete", "INVALID_STATUS"]],
+        ["INVALID_STATUS", "suspended", ["Complete", "INVALID_STATUS"]],
     )
     @patch(PATCH_CLIENT)
     def test_invalid_target_status_rejected_before_sdk_call(self, mock_client_fn, target_statuses):
@@ -1216,7 +1279,7 @@ class TestWaitForTraining:
         def wait_for_job_status(name, status, timeout, polling_interval, callbacks=None):
             for seen in statuses_seen:
                 for callback in callbacks or []:
-                    callback(SimpleNamespace(status=seen))
+                    callback(SimpleNamespace(name=name, status=seen, steps=[]))
             if final is None:
                 raise TimeoutError("timed out")
             return SimpleNamespace(status=final)
@@ -1244,14 +1307,20 @@ class TestWaitForTraining:
 
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
-    def test_keeps_waiting_through_non_terminal_statuses(self, mock_client_fn, _ns):
+    @patch("kubeflow_mcp.common.utils.get_custom_objects_api")
+    def test_keeps_waiting_through_non_terminal_statuses(self, mock_api_fn, mock_client_fn, _ns):
         client = MagicMock()
         client.wait_for_job_status.side_effect = self._sdk_like_wait(
             "Created", "Created", final="Running"
         )
         mock_client_fn.return_value = client
+        # Created is checked against the TrainJob, which is neither suspended nor finished.
+        mock_api_fn.return_value.get_namespaced_custom_object.return_value = {
+            "spec": {},
+            "status": {},
+        }
 
-        result = wait_for_training("my-job", target_statuses="Running")
+        result = wait_for_training("my-job", target_statuses="Running", namespace="workloads")
 
         assert result["data"]["reached"] is True
         assert result["data"]["status"] == "Running"

@@ -365,7 +365,7 @@ MONITORING AND LIFECYCLE:
 - get_training_events(name) -> debug scheduling issues, pending pods, image pull errors
 - wait_for_training(name) -> block until Complete/Failed (caution: blocks MCP connection)
 - All monitoring tools accept optional namespace= to query jobs in a different namespace
-- Suspended jobs show status "Created" in the API — this is a known controller behavior
+- Status "Suspended" -> paused by update_training_job(action="suspend") or held by a queue such as Kueue; it will not reach Running or Complete until resumed or admitted
 - delete_training_job(name, confirmed=True) -> remove job permanently (preview first, non-admin personas can only delete MCP-created jobs)
 - update_training_job(name, action="suspend"|"resume", confirmed=True) -> pause/resume without deleting (preview first, non-admin personas can only modify MCP-created jobs)""",
     },

@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import datetime, timezone
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from kubeflow_mcp.common.constants import JobStatus
 from kubeflow_mcp.common.utils import (
     MCP_MANAGED_LABEL,
     MCP_MANAGED_VALUE,
@@ -32,6 +35,7 @@ from kubeflow_mcp.common.utils import (
     PIPELINES_NAMESPACE_ENV,
     PIPELINES_TOKEN_ENV,
     PIPELINES_URL_ENV,
+    TRAINJOB_SUSPENDED,
     _get_api_client,
     get_core_v1_api,
     get_custom_objects_api,
@@ -44,6 +48,7 @@ from kubeflow_mcp.common.utils import (
     get_trainer_effective_namespace,
     get_trainer_ownership,
     get_training_job_status,
+    list_trainjob_resources,
     reset_clients,
 )
 
@@ -56,8 +61,8 @@ PATCH_TRAINER_CLIENT = "kubeflow_mcp.common.utils.get_trainer_client"
     "suspended,conditions,expected",
     [
         (False, [{"type": "Suspended", "status": "False"}], "Running"),
-        (True, [{"type": "Suspended", "status": "True"}], "Created"),
-        (False, [{"type": "Suspended", "status": "True"}], "Created"),
+        (True, [{"type": "Suspended", "status": "True"}], "Suspended"),
+        (False, [{"type": "Suspended", "status": "True"}], "Suspended"),
         (False, [{"type": "Complete", "status": "True"}], "Complete"),
         (False, [{"type": "Failed", "status": "True"}], "Failed"),
     ],
@@ -89,15 +94,15 @@ def test_reconcile_created_job_with_active_workers(mock_api_fn, suspended, condi
     [
         ("Complete", ["Running"]),
         ("Failed", ["Running"]),
-        ("Created", []),
-        ("Created", ["Pending"]),
-        ("Created", ["Running"]),
+        ("Running", ["Running", "Running"]),
+        ("Suspended", []),
     ],
 )
 @patch(PATCH_CUSTOM_API)
-def test_status_reconciliation_leaves_terminal_or_incomplete_workers_alone(
-    mock_api_fn, status, workers
-):
+def test_status_reconciliation_trusts_any_sdk_status_but_created(
+    mock_api_fn: MagicMock, status: str, workers: list[str]
+) -> None:
+    """Only ``Created`` is ambiguous in SDK 0.5; an SDK that reports ``Suspended`` passes through."""
     job = SimpleNamespace(
         name="job",
         status=status,
@@ -106,6 +111,164 @@ def test_status_reconciliation_leaves_terminal_or_incomplete_workers_alone(
     )
     assert get_training_job_status(job, "workloads") == status
     mock_api_fn.assert_not_called()
+
+
+@pytest.mark.parametrize("workers", [[], ["Pending"], ["Running"], ["Pending", "Running"]])
+@patch(PATCH_CUSTOM_API)
+def test_created_job_without_all_workers_active_stays_created(
+    mock_api_fn: MagicMock, workers: list[str]
+) -> None:
+    job = SimpleNamespace(
+        name="job",
+        status="Created",
+        num_nodes=2,
+        steps=[SimpleNamespace(name=f"node-{i}", status=s) for i, s in enumerate(workers)],
+    )
+    mock_api_fn.return_value.get_namespaced_custom_object.return_value = {
+        "spec": {"suspend": False},
+        "status": {},
+    }
+    assert get_training_job_status(job, "workloads") == "Created"
+
+
+@pytest.mark.parametrize(
+    "spec,conditions",
+    [
+        # Suspended through update_training_job: the controller has set the condition.
+        ({"suspend": True}, [{"type": "Suspended", "status": "True", "reason": "Suspended"}]),
+        # Created suspended (e.g. queued by Kueue) before the controller's first reconcile.
+        ({"suspend": True}, []),
+        # Kueue admitted the job but the controller has not resumed it yet.
+        ({"suspend": False}, [{"type": "Suspended", "status": "True", "reason": "Suspended"}]),
+    ],
+)
+@pytest.mark.parametrize("workers", [[], ["Pending", "Pending"]])
+@patch(PATCH_CUSTOM_API)
+def test_suspended_job_reports_suspended(
+    mock_api_fn: MagicMock,
+    spec: dict[str, Any],
+    conditions: list[dict[str, str]],
+    workers: list[str],
+) -> None:
+    """Regression for #836: SDK 0.5 reports a suspended job as ``Created``.
+
+    Its workers are gone or never started, so it was never checked against the TrainJob.
+    """
+    job = SimpleNamespace(
+        name="paused-job",
+        status="Created",
+        num_nodes=2,
+        steps=[SimpleNamespace(name=f"node-{i}", status=s) for i, s in enumerate(workers)],
+    )
+    mock_api_fn.return_value.get_namespaced_custom_object.return_value = {
+        "spec": spec,
+        "status": {"conditions": conditions},
+    }
+    assert get_training_job_status(job, "workloads") == "Suspended"
+    assert (
+        mock_api_fn.return_value.get_namespaced_custom_object.call_args.kwargs["name"]
+        == "paused-job"
+    )
+
+
+@pytest.mark.parametrize("terminal", ["Complete", "Failed"])
+@patch(PATCH_CUSTOM_API)
+def test_a_finished_job_keeps_its_terminal_status_when_suspended(
+    mock_api_fn: MagicMock, terminal: str
+) -> None:
+    """Trainer accepts spec.suspend on a finished job; it stays finished."""
+    job = SimpleNamespace(name="done-job", status="Created", num_nodes=1, steps=[])
+    mock_api_fn.return_value.get_namespaced_custom_object.return_value = {
+        "spec": {"suspend": True},
+        "status": {
+            "conditions": [
+                {"type": "Suspended", "status": "True"},
+                {"type": terminal, "status": "True"},
+            ]
+        },
+    }
+    assert get_training_job_status(job, "workloads") == terminal
+
+
+@pytest.mark.parametrize(
+    ("trainjobs", "expected"),
+    [
+        ({"paused-job": {"spec": {"suspend": True}}}, "Suspended"),
+        ({"paused-job": {"spec": {}}}, "Created"),
+        # Deleted between the SDK's list and ours: nothing to reconcile with.
+        ({}, "Created"),
+    ],
+)
+@patch(PATCH_CUSTOM_API)
+def test_status_uses_trainjobs_already_read(
+    mock_api_fn: MagicMock, trainjobs: dict[str, dict[str, Any]], expected: str
+) -> None:
+    job = SimpleNamespace(name="paused-job", status="Created", num_nodes=1, steps=[])
+    assert get_training_job_status(job, "workloads", trainjobs) == expected
+    mock_api_fn.assert_not_called()
+
+
+@patch(PATCH_CUSTOM_API)
+def test_list_trainjob_resources_keys_by_name(mock_api_fn: MagicMock) -> None:
+    items = [{"metadata": {"name": "a"}}, {"metadata": {"name": "b"}}, {"metadata": {}}]
+    mock_api_fn.return_value.list_namespaced_custom_object.return_value = {"items": items}
+
+    assert list_trainjob_resources("workloads") == {"a": items[0], "b": items[1]}
+    kwargs = mock_api_fn.return_value.list_namespaced_custom_object.call_args.kwargs
+    assert kwargs["namespace"] == "workloads"
+    assert kwargs["plural"] == "trainjobs"
+
+
+@patch(PATCH_CUSTOM_API)
+def test_list_trainjob_resources_returns_none_when_the_read_fails(
+    mock_api_fn: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """None, not {}: callers then read each job by name instead of leaving all of them
+    unreconciled."""
+    mock_api_fn.return_value.list_namespaced_custom_object.side_effect = TimeoutError("timed out")
+    with caplog.at_level("WARNING", logger="kubeflow_mcp.common.utils"):
+        assert list_trainjob_resources("workloads") is None
+    assert "Could not list TrainJobs in namespace workloads" in caplog.text
+
+
+_CREATED_AT = datetime(2026, 12, 23, 18, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("cr_created", "expected"),
+    [
+        # The TrainJob read is the one the SDK reported.
+        ("2026-12-23T18:00:00Z", "Complete"),
+        # Deleted and recreated under the same name in between: keep the SDK's status
+        # rather than mix the two jobs.
+        ("2026-12-23T18:05:00Z", "Created"),
+        # No creation time to compare: reconcile as before.
+        (None, "Complete"),
+    ],
+)
+@patch(PATCH_CUSTOM_API)
+def test_status_is_not_taken_from_a_job_that_reused_the_name(
+    mock_api_fn: MagicMock, cr_created: str | None, expected: str
+) -> None:
+    job = SimpleNamespace(
+        name="job", status="Created", num_nodes=1, steps=[], creation_timestamp=_CREATED_AT
+    )
+    metadata = (
+        {"name": "job"} if cr_created is None else {"name": "job", "creationTimestamp": cr_created}
+    )
+    mock_api_fn.return_value.get_namespaced_custom_object.return_value = {
+        "metadata": metadata,
+        "spec": {"suspend": True},
+        "status": {"conditions": [{"type": "Complete", "status": "True"}]},
+    }
+    assert get_training_job_status(job, "workloads") == expected
+
+
+def test_suspended_status_matches_the_sdk_constant() -> None:
+    from kubeflow.trainer.constants import constants as trainer_constants
+
+    assert TRAINJOB_SUSPENDED == getattr(trainer_constants, "TRAINJOB_SUSPENDED", "Suspended")
+    assert TRAINJOB_SUSPENDED == JobStatus.SUSPENDED
 
 
 @patch(PATCH_CUSTOM_API)

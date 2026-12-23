@@ -22,11 +22,16 @@ Mirrors kubeflow SDK's client structure:
 import logging
 import os
 import threading
+from collections.abc import Mapping
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal
 
 # Import at module level to avoid import deadlocks when tools are called rapidly
 from kubeflow.trainer import TrainerClient
+from kubeflow.trainer.constants import constants as trainer_constants
+
+from kubeflow_mcp.common.constants import JobStatus
 
 if TYPE_CHECKING:
     from kubernetes import client as k8s_client
@@ -271,6 +276,10 @@ _TRAINJOB_GROUP = "trainer.kubeflow.org"
 _TRAINJOB_VERSION = "v1alpha1"
 _TRAINJOB_PLURAL = "trainjobs"
 
+# SDK 0.5 has no Suspended status and reports a suspended TrainJob as Created
+# (kubeflow/sdk#1145). Use the SDK's constant once it has one.
+TRAINJOB_SUSPENDED: str = getattr(trainer_constants, "TRAINJOB_SUSPENDED", JobStatus.SUSPENDED)
+
 
 def get_training_pod_step(pod: Any) -> str | None:
     """Match the SDK's step names without grouping pods with incomplete labels."""
@@ -284,25 +293,66 @@ def get_training_pod_step(pod: Any) -> str | None:
     return role
 
 
-def get_training_job_status(job: Any, namespace: str | None = None) -> str:
-    """Recover running status when SDK 0.5 skips worker inference after resume."""
+def _is_same_trainjob(job: Any, raw: dict[str, Any]) -> bool:
+    """Whether a TrainJob read by name is the one the SDK reported.
+
+    A name can be reused between the SDK's read and ours; the creation time tells the
+    two jobs apart. Missing or unparsable timestamps are not treated as a mismatch.
+    """
+    sdk_created = getattr(job, "creation_timestamp", None)
+    cr_created = (raw.get("metadata") or {}).get("creationTimestamp")
+    if isinstance(cr_created, str):
+        try:
+            cr_created = datetime.fromisoformat(cr_created.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+    if not isinstance(sdk_created, datetime) or not isinstance(cr_created, datetime):
+        return True
+    if sdk_created.tzinfo is None:
+        sdk_created = sdk_created.replace(tzinfo=timezone.utc)
+    if cr_created.tzinfo is None:
+        cr_created = cr_created.replace(tzinfo=timezone.utc)
+    return sdk_created == cr_created
+
+
+def get_training_job_status(
+    job: Any,
+    namespace: str | None = None,
+    trainjobs: Mapping[str, dict[str, Any]] | None = None,
+) -> str:
+    """Return the status of a TrainJob, resolving what SDK 0.5 reports as ``Created``.
+
+    SDK 0.5 reports ``Created`` both for a suspended job and for a resumed job whose
+    workers are running (it skips worker inference once the job has conditions), so
+    for ``Created`` the TrainJob itself is read. Any other SDK status is returned as is,
+    including ``Suspended`` from an SDK that reports it.
+
+    Args:
+        job: The SDK TrainJob.
+        namespace: The job's namespace, or ``None`` for the default.
+        trainjobs: TrainJobs already read with :func:`list_trainjob_resources`, keyed
+            by name. When given, the job is looked up there instead of read again.
+            ``None`` reads the job by name.
+    """
     status = getattr(job, "status", "Unknown")
     if status != "Created":
         return status
-    workers = [step for step in getattr(job, "steps", []) if step.name.startswith("node-")]
-    if not workers or len(workers) != getattr(job, "num_nodes", None):
-        return status
-    if any(step.status not in {"Running", "Succeeded"} for step in workers):
-        return status
     try:
-        raw = get_custom_objects_api().get_namespaced_custom_object(
-            group=_TRAINJOB_GROUP,
-            version=_TRAINJOB_VERSION,
-            namespace=get_trainer_effective_namespace(namespace),
-            plural=_TRAINJOB_PLURAL,
-            name=job.name,
-            _request_timeout=K8S_TIMEOUT,
-        )
+        if trainjobs is None:
+            raw = get_custom_objects_api().get_namespaced_custom_object(
+                group=_TRAINJOB_GROUP,
+                version=_TRAINJOB_VERSION,
+                namespace=get_trainer_effective_namespace(namespace),
+                plural=_TRAINJOB_PLURAL,
+                name=job.name,
+                _request_timeout=K8S_TIMEOUT,
+            )
+        elif job.name in trainjobs:
+            raw = trainjobs[job.name]
+        else:
+            return status
+        if not _is_same_trainjob(job, raw):
+            return status
         conditions = raw.get("status", {}).get("conditions", [])
         for condition in conditions:
             if (
@@ -314,11 +364,48 @@ def get_training_job_status(job: Any, namespace: str | None = None) -> str:
         suspended = raw.get("spec", {}).get("suspend", False) or any(
             c.get("type") == "Suspended" and c.get("status") == "True" for c in conditions
         )
-        if not suspended:
+        if suspended:
+            return TRAINJOB_SUSPENDED
+        workers = [step for step in getattr(job, "steps", []) if step.name.startswith("node-")]
+        if (
+            workers
+            and len(workers) == getattr(job, "num_nodes", None)
+            and all(step.status in {"Running", "Succeeded"} for step in workers)
+        ):
             return "Running"
     except Exception:
         logger.debug("Could not reconcile SDK status for job %s", job.name, exc_info=True)
     return status
+
+
+def list_trainjob_resources(namespace: str | None = None) -> dict[str, dict[str, Any]] | None:
+    """Read every TrainJob in the namespace in one request, keyed by name.
+
+    Lets a listing resolve the status of many ``Created`` jobs with one read instead
+    of one per job. Returns ``None`` if the read fails, so callers fall back to
+    reading each job.
+    """
+    try:
+        response = get_custom_objects_api().list_namespaced_custom_object(
+            group=_TRAINJOB_GROUP,
+            version=_TRAINJOB_VERSION,
+            namespace=get_trainer_effective_namespace(namespace),
+            plural=_TRAINJOB_PLURAL,
+            _request_timeout=K8S_TIMEOUT,
+        )
+    except Exception:
+        logger.warning(
+            "Could not list TrainJobs in namespace %s; reading Created jobs one by one",
+            namespace or "(default)",
+            exc_info=True,
+        )
+        return None
+    items = (response.get("items") or []) if isinstance(response, dict) else []
+    return {
+        item["metadata"]["name"]: item
+        for item in items
+        if isinstance(item, dict) and (item.get("metadata") or {}).get("name")
+    }
 
 
 # Outcomes of an ownership check. "missing" is kept distinct from "unmanaged"

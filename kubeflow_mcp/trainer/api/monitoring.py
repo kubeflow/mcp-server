@@ -34,6 +34,7 @@ from kubeflow_mcp.common.types import (
 )
 from kubeflow_mcp.common.utils import (
     K8S_TIMEOUT,
+    TRAINJOB_SUSPENDED,
     get_core_v1_api,
     get_trainer_client_for_namespace,
     get_trainer_effective_namespace,
@@ -60,7 +61,17 @@ MAX_EVENT_LIMIT = 500
 MAX_WAIT_TIMEOUT = 3600
 MIN_POLLING_INTERVAL = 1
 _TARGET_STATUS_ALIASES = {"Succeeded": "Complete"}
-_VALID_TARGET_STATUSES = frozenset({"Complete", "Failed", "Running", "Created"})
+# SDK 0.5's wait_for_job_status rejects any other status, so the server matches the
+# rest (Suspended) itself on each poll.
+_SDK_WAIT_STATUSES = frozenset(
+    {
+        trainer_constants.TRAINJOB_CREATED,
+        trainer_constants.TRAINJOB_RUNNING,
+        trainer_constants.TRAINJOB_COMPLETE,
+        trainer_constants.TRAINJOB_FAILED,
+    }
+)
+_VALID_TARGET_STATUSES = _SDK_WAIT_STATUSES | {TRAINJOB_SUSPENDED}
 
 
 def _is_pod_for_step(pod: Any, step: str) -> bool:
@@ -547,6 +558,14 @@ def get_training_events(
         ).model_dump()
 
 
+class _TargetReached(Exception):
+    """Raised from the status callback when the job reaches a target the SDK cannot wait for."""
+
+    def __init__(self, job: Any) -> None:
+        super().__init__(job.status)
+        self.job = job
+
+
 class _JobAlreadyComplete(Exception):
     """Raised from the status callback when the job finished without reaching a target."""
 
@@ -569,6 +588,38 @@ def _stop_when_complete(targets: set[str]) -> Callable[[Any], None]:
             raise _JobAlreadyComplete(status)
 
     return _callback
+
+
+def _wait_for_job_status(
+    client: Any,
+    name: str,
+    targets: set[str],
+    timeout: int,
+    polling_interval: int,
+    observe: Callable[[Any], None],
+) -> Any:
+    """Wait with the SDK, which only accepts ``_SDK_WAIT_STATUSES`` as targets.
+
+    The other targets (``Suspended``) are matched here, on the status ``observe``
+    derives for the job on each poll.
+    """
+    server_targets = targets - _SDK_WAIT_STATUSES
+
+    def callback(job: Any) -> None:
+        observe(job)
+        if job.status in server_targets:
+            raise _TargetReached(job)
+
+    try:
+        return client.wait_for_job_status(
+            name=name,
+            status=targets & _SDK_WAIT_STATUSES,
+            timeout=timeout,
+            polling_interval=polling_interval,
+            callbacks=[callback],
+        )
+    except _TargetReached as reached:
+        return reached.job
 
 
 def _normalize_target_statuses(target_statuses: list[str] | str) -> set[str] | ToolError:
@@ -617,7 +668,8 @@ def wait_for_training(
     Args:
         name: TrainJob name.
         target_statuses: Status string or list of status strings to wait for.
-            Valid values: ``Complete``, ``Failed``, ``Running``, ``Created``.
+            Valid values: ``Complete``, ``Failed``, ``Running``, ``Created``,
+            ``Suspended``.
             Pass a list to stop on the first match, e.g.
             ``["Complete", "Failed"]``. Defaults to ``"Complete"``.
         namespace: K8s namespace. Uses default from kubeconfig when omitted.
@@ -677,12 +729,8 @@ def wait_for_training(
             ).model_dump()
         client = get_trainer_client_for_namespace(namespace)
 
-        job = client.wait_for_job_status(
-            name=name,
-            status=status_set,
-            timeout=timeout_seconds,
-            polling_interval=polling_interval,
-            callbacks=[observe],
+        job = _wait_for_job_status(
+            client, name, status_set, timeout_seconds, polling_interval, observe
         )
 
         final_status = job.status if hasattr(job, "status") else "Unknown"

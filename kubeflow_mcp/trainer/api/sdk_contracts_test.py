@@ -328,6 +328,32 @@ class TestSDKAPISignatures:
         assert result is job
         assert calls == ["resumed-job"]
 
+    def test_wait_accepts_the_sdk_statuses_and_lets_a_callback_end_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Monitoring waits for Suspended, which SDK 0.5 rejects as a target, by passing the
+        SDK only the statuses it accepts and raising from the callback."""
+        from kubeflow.trainer.backends.kubernetes import backend as sdk_backend
+
+        from kubeflow_mcp.trainer.api.monitoring import _SDK_WAIT_STATUSES
+
+        class Stop(Exception):
+            pass
+
+        def stop(_job: SimpleNamespace) -> None:
+            raise Stop
+
+        monkeypatch.setattr(sdk_backend.time, "sleep", lambda _seconds: pytest.fail("no stop"))
+        with pytest.raises(Stop):
+            sdk_backend.KubernetesBackend.wait_for_job_status(
+                SimpleNamespace(get_job=lambda name: SimpleNamespace(status="Created")),
+                name="paused-job",
+                status=set(_SDK_WAIT_STATUSES),
+                timeout=2,
+                polling_interval=1,
+                callbacks=[stop],
+            )
+
     def test_trainer_client_delete_job_signature(self):
         """Verify delete_job() signature."""
         sig = inspect.signature(TrainerClient.delete_job)

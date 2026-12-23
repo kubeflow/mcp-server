@@ -141,10 +141,9 @@ different worker; it does not bypass the cap for the original worker. The MCP
 tool has no `container` argument. Non-cursor tail mode retains its existing SDK
 read path and should not be used as a bounded-download workaround.
 
-### Suspended Jobs Show "Created" Status
+### Suspended Jobs Report "Suspended"
 
-After `update_training_job(name, action="suspend", confirmed=True)`, status becomes "Created" not "Suspended". This is controller behavior.
-**Workaround**: Check `get_training_events()` for the suspend event.
+A job paused with `update_training_job(name, action="suspend", confirmed=True)`, or created suspended and held by a queue such as Kueue, reports status "Suspended". Waiting for `Running` or `Complete` blocks until it is resumed or admitted; `get_training_events()` shows why it is suspended.
 
 ### list_training_jobs Status Filter is Client-Side
 

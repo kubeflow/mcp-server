@@ -31,12 +31,14 @@ from kubeflow_mcp.common.types import (
     is_k8s_not_found,
 )
 from kubeflow_mcp.common.utils import (
+    TRAINJOB_SUSPENDED,
     get_core_v1_api,
     get_custom_objects_api,
     get_trainer_client,
     get_trainer_client_for_namespace,
     get_trainer_effective_namespace,
     get_training_job_status,
+    list_trainjob_resources,
 )
 from kubeflow_mcp.core.policy import (
     apply_policy_filters,
@@ -66,14 +68,15 @@ _PIP_NOT_FOUND = "pip not found"
 _JOB_STATUS_FILTER_ALIASES: dict[str, str] = {
     "Succeeded": "Complete",
 }
-# The statuses the Trainer SDK reports, taken from its constants so the list cannot
-# go stale. There is no "Suspended": a suspended job reports "Created".
+# The statuses get_training_job_status reports, taken from the SDK's constants so the
+# list cannot go stale.
 _VALID_JOB_STATUSES = frozenset(
     {
         trainer_constants.TRAINJOB_CREATED,
         trainer_constants.TRAINJOB_RUNNING,
         trainer_constants.TRAINJOB_COMPLETE,
         trainer_constants.TRAINJOB_FAILED,
+        TRAINJOB_SUSPENDED,
     }
 )
 
@@ -153,8 +156,9 @@ def list_training_jobs(
     Args:
         runtime: Filter by ClusterTrainingRuntime name (e.g., ``torch-tune``).
         status: Filter by TrainJob status: ``Created``, ``Running``, ``Complete``,
-            ``Failed``. ``Succeeded`` is accepted as an alias for ``Complete``.
-            Suspended jobs report ``Created``.
+            ``Failed``, ``Suspended``. ``Succeeded`` is accepted as an alias for
+            ``Complete``. Suspended jobs, including those Kueue has not admitted yet,
+            report ``Suspended``.
         namespace: K8s namespace. Uses default from kubeconfig when omitted.
         limit: Maximum jobs to return. Defaults to 50.
 
@@ -217,12 +221,19 @@ def list_training_jobs(
         else:
             jobs = client.list_jobs()
 
+        # SDK 0.5 reports suspended jobs as Created; read their TrainJobs in one request
+        # (None if that fails: each Created job is then read by name).
+        trainjobs = (
+            list_trainjob_resources(namespace)
+            if any(getattr(job, "status", None) == "Created" for job in jobs)
+            else {}
+        )
         job_list = []
         for job in jobs:
             jr = job.runtime if hasattr(job, "runtime") else None
             job_data = {
                 "name": job.name,
-                "status": get_training_job_status(job, namespace),
+                "status": get_training_job_status(job, namespace, trainjobs),
                 "runtime": _trainjob_runtime_to_mcp(jr),
                 "created_at": _trainjob_created_at_to_mcp(job),
             }
@@ -305,7 +316,7 @@ def get_training_job(name: str, namespace: str | None = None) -> dict[str, Any]:
             ]
         elif status == "Running":
             next_steps = [f"get_training_logs(name='{name}') — check progress"]
-        elif status == "Created":
+        elif status in ("Created", TRAINJOB_SUSPENDED):
             next_steps = [
                 f"get_training_events(name='{name}') — check if scheduling or suspended",
             ]
