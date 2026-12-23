@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import datetime, timezone
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -219,9 +220,48 @@ def test_list_trainjob_resources_keys_by_name(mock_api_fn: MagicMock) -> None:
 
 
 @patch(PATCH_CUSTOM_API)
-def test_list_trainjob_resources_returns_empty_when_the_read_fails(mock_api_fn: MagicMock) -> None:
-    mock_api_fn.return_value.list_namespaced_custom_object.side_effect = RuntimeError("Forbidden")
-    assert list_trainjob_resources("workloads") == {}
+def test_list_trainjob_resources_returns_none_when_the_read_fails(
+    mock_api_fn: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """None, not {}: callers then read each job by name instead of leaving all of them
+    unreconciled."""
+    mock_api_fn.return_value.list_namespaced_custom_object.side_effect = TimeoutError("timed out")
+    with caplog.at_level("WARNING", logger="kubeflow_mcp.common.utils"):
+        assert list_trainjob_resources("workloads") is None
+    assert "Could not list TrainJobs in namespace workloads" in caplog.text
+
+
+_CREATED_AT = datetime(2026, 12, 23, 18, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("cr_created", "expected"),
+    [
+        # The TrainJob read is the one the SDK reported.
+        ("2026-12-23T18:00:00Z", "Complete"),
+        # Deleted and recreated under the same name in between: keep the SDK's status
+        # rather than mix the two jobs.
+        ("2026-12-23T18:05:00Z", "Created"),
+        # No creation time to compare: reconcile as before.
+        (None, "Complete"),
+    ],
+)
+@patch(PATCH_CUSTOM_API)
+def test_status_is_not_taken_from_a_job_that_reused_the_name(
+    mock_api_fn: MagicMock, cr_created: str | None, expected: str
+) -> None:
+    job = SimpleNamespace(
+        name="job", status="Created", num_nodes=1, steps=[], creation_timestamp=_CREATED_AT
+    )
+    metadata = (
+        {"name": "job"} if cr_created is None else {"name": "job", "creationTimestamp": cr_created}
+    )
+    mock_api_fn.return_value.get_namespaced_custom_object.return_value = {
+        "metadata": metadata,
+        "spec": {"suspend": True},
+        "status": {"conditions": [{"type": "Complete", "status": "True"}]},
+    }
+    assert get_training_job_status(job, "workloads") == expected
 
 
 def test_suspended_status_matches_the_sdk_constant() -> None:

@@ -308,6 +308,41 @@ def test_discovery_reports_and_filters_suspended_jobs(
 @patch("kubeflow_mcp.common.utils.get_custom_objects_api")
 @patch("kubeflow_mcp.trainer.api.discovery.get_trainer_client_for_namespace")
 @patch("kubeflow_mcp.trainer.api.discovery.check_namespace_allowed", return_value=None)
+def test_list_training_jobs_reads_each_job_when_the_bulk_read_fails(
+    _ns: MagicMock, mock_client_fn: MagicMock, mock_api_fn: MagicMock
+) -> None:
+    """A failed namespace-wide read must not cost every Created job its reconciliation."""
+    resumed = SimpleNamespace(
+        name="resumed-job",
+        status="Created",
+        num_nodes=1,
+        runtime=None,
+        steps=[SimpleNamespace(name="node-0", status="Running")],
+    )
+    paused = SimpleNamespace(
+        name="paused-job", status="Created", num_nodes=1, runtime=None, steps=[]
+    )
+    crs = {
+        "resumed-job": {"spec": {"suspend": False}, "status": {}},
+        "paused-job": {"spec": {"suspend": True}, "status": {}},
+    }
+    api = mock_api_fn.return_value
+    mock_client_fn.return_value.list_jobs.return_value = [resumed, paused]
+    api.list_namespaced_custom_object.side_effect = TimeoutError("timed out")
+    api.get_namespaced_custom_object.side_effect = lambda **kw: crs[kw["name"]]
+
+    listing = verify_tool_success(list_training_jobs(namespace="workloads"))
+
+    assert {job["name"]: job["status"] for job in listing["jobs"]} == {
+        "resumed-job": "Running",
+        "paused-job": "Suspended",
+    }
+    assert api.get_namespaced_custom_object.call_count == 2
+
+
+@patch("kubeflow_mcp.common.utils.get_custom_objects_api")
+@patch("kubeflow_mcp.trainer.api.discovery.get_trainer_client_for_namespace")
+@patch("kubeflow_mcp.trainer.api.discovery.check_namespace_allowed", return_value=None)
 def test_list_training_jobs_skips_the_trainjob_read_without_created_jobs(
     _ns: MagicMock, mock_client_fn: MagicMock, mock_api_fn: MagicMock
 ) -> None:

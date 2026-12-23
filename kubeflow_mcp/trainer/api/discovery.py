@@ -221,7 +221,8 @@ def list_training_jobs(
         else:
             jobs = client.list_jobs()
 
-        # SDK 0.5 reports suspended jobs as Created; read their TrainJobs in one request.
+        # SDK 0.5 reports suspended jobs as Created; read their TrainJobs in one request
+        # (None if that fails: each Created job is then read by name).
         trainjobs = (
             list_trainjob_resources(namespace)
             if any(getattr(job, "status", None) == "Created" for job in jobs)

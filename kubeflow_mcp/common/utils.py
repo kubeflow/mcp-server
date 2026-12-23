@@ -23,6 +23,7 @@ import logging
 import os
 import threading
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -292,6 +293,28 @@ def get_training_pod_step(pod: Any) -> str | None:
     return role
 
 
+def _is_same_trainjob(job: Any, raw: dict[str, Any]) -> bool:
+    """Whether a TrainJob read by name is the one the SDK reported.
+
+    A name can be reused between the SDK's read and ours; the creation time tells the
+    two jobs apart. Missing or unparsable timestamps are not treated as a mismatch.
+    """
+    sdk_created = getattr(job, "creation_timestamp", None)
+    cr_created = (raw.get("metadata") or {}).get("creationTimestamp")
+    if isinstance(cr_created, str):
+        try:
+            cr_created = datetime.fromisoformat(cr_created.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+    if not isinstance(sdk_created, datetime) or not isinstance(cr_created, datetime):
+        return True
+    if sdk_created.tzinfo is None:
+        sdk_created = sdk_created.replace(tzinfo=timezone.utc)
+    if cr_created.tzinfo is None:
+        cr_created = cr_created.replace(tzinfo=timezone.utc)
+    return sdk_created == cr_created
+
+
 def get_training_job_status(
     job: Any,
     namespace: str | None = None,
@@ -309,6 +332,7 @@ def get_training_job_status(
         namespace: The job's namespace, or ``None`` for the default.
         trainjobs: TrainJobs already read with :func:`list_trainjob_resources`, keyed
             by name. When given, the job is looked up there instead of read again.
+            ``None`` reads the job by name.
     """
     status = getattr(job, "status", "Unknown")
     if status != "Created":
@@ -326,6 +350,8 @@ def get_training_job_status(
         elif job.name in trainjobs:
             raw = trainjobs[job.name]
         else:
+            return status
+        if not _is_same_trainjob(job, raw):
             return status
         conditions = raw.get("status", {}).get("conditions", [])
         for condition in conditions:
@@ -352,12 +378,12 @@ def get_training_job_status(
     return status
 
 
-def list_trainjob_resources(namespace: str | None = None) -> dict[str, dict[str, Any]]:
+def list_trainjob_resources(namespace: str | None = None) -> dict[str, dict[str, Any]] | None:
     """Read every TrainJob in the namespace in one request, keyed by name.
 
     Lets a listing resolve the status of many ``Created`` jobs with one read instead
-    of one per job. Returns an empty dict if the read fails, which leaves those jobs
-    ``Created``, as a failed read of a single job does.
+    of one per job. Returns ``None`` if the read fails, so callers fall back to
+    reading each job.
     """
     try:
         response = get_custom_objects_api().list_namespaced_custom_object(
@@ -368,8 +394,12 @@ def list_trainjob_resources(namespace: str | None = None) -> dict[str, dict[str,
             _request_timeout=K8S_TIMEOUT,
         )
     except Exception:
-        logger.debug("Could not list TrainJobs to reconcile SDK statuses", exc_info=True)
-        return {}
+        logger.warning(
+            "Could not list TrainJobs in namespace %s; reading Created jobs one by one",
+            namespace or "(default)",
+            exc_info=True,
+        )
+        return None
     items = (response.get("items") or []) if isinstance(response, dict) else []
     return {
         item["metadata"]["name"]: item
