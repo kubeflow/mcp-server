@@ -246,8 +246,10 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
     else:
         wrapped = f"def {func_name}():\n"
     for number, line in enumerate(lines, start=1):
+        # Python counts the indentation from zero again after a form feed: drop all up to it.
+        indented = "    " + re.sub(r"^[ \t\f]*\f", "", line)
         # Indenting a line that begins inside a string would change the string.
-        wrapped += f"{line}\n" if number in in_string else f"    {line}\n"
+        wrapped += f"{line}\n" if number in in_string else f"{indented}\n"
 
     for tl in train_lines:
         wrapped += f"    {tl}\n"
@@ -564,7 +566,9 @@ def _validate_script_lines(script: str) -> ToolError | None:
     exactly ``EOM``. Only a line inside a string can be one: _make_train_func indents
     all others.
     """
-    if not re.search(r"[\r\n]EOM[\r\n]", textwrap.dedent(script)):
+    text = re.sub(r"\r\n?", "\n", textwrap.dedent(script))
+    # Bash first joins a line that ends in a backslash with the next one.
+    if "\nEOM\n" not in re.sub(r"(\\[^\n])|\\\n", r"\1", text):
         return None
     return ToolError(
         error="The script has a line that is exactly 'EOM'. The Kubeflow SDK would end the "
