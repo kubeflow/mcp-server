@@ -10,9 +10,9 @@ for the security model and RBAC YAML see [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 | Requirement | Notes |
 |-------------|-------|
-| **Python** 3.10 – 3.12 | Python 3.13 is not yet supported; check the [compatibility matrix](../README.md#requirements) for exact SDK versions |
+| **Python** 3.10 – 3.12 | Python 3.13 is not yet supported; check the [compatibility matrix](../README.md#compatibility) for exact SDK versions |
 | **Kubernetes** ≥ 1.27 | `kubectl` configured and pointing at your cluster (`kubectl cluster-info`) |
-| **Kubeflow Trainer** | Version depends on the MCP server release, see the [compatibility matrix](../README.md#requirements). CRD must be installed; verify with `kubectl get crd trainjobs.trainer.kubeflow.org` |
+| **Kubeflow Trainer** | Version depends on the MCP server release, see the [compatibility matrix](../README.md#compatibility). CRD must be installed; verify with `kubectl get crd trainjobs.trainer.kubeflow.org` |
 | **MCP client** | Cursor, Claude Code, VS Code, or any client that speaks MCP |
 
 > **Note:** The server itself does not need GPU resources — only the training jobs it submits do.
@@ -174,6 +174,10 @@ server:
 
 auth:
   auth_token: my-secret-token   # dev/staging bearer token
+  # Production JWT/OIDC instead; jwks_uri needs both issuer and audience:
+  # jwks_uri: https://auth.example.com/.well-known/jwks.json
+  # issuer: https://auth.example.com
+  # audience: kubeflow-mcp
 
 logging:
   level: INFO
@@ -187,7 +191,7 @@ Config file locations searched in order:
 3. `~/.kubeflow-mcp.yml`
 4. `~/.config/kubeflow-mcp/config.yaml`
 
-For the full environment variable reference see the [README env vars table](../README.md#run-with-docker).
+For the full environment variable reference see the [README env vars table](../README.md#cli-reference-kubeflow-mcp-serve).
 
 ### Persona selection
 
@@ -233,6 +237,13 @@ export KUBEFLOW_MCP_JWT_ISSUER=https://auth.example.com
 export KUBEFLOW_MCP_JWT_AUDIENCE=kubeflow-mcp
 kubeflow-mcp serve --transport http
 ```
+
+All three are required: with a JWKS URI but no issuer or audience the server refuses to start,
+because it would otherwise accept any token the identity provider signs, including tokens issued
+to other applications. Set the audience to the value your identity provider puts in the `aud`
+claim of tokens meant for this server (for example the client ID or API identifier you registered
+for it), not one shared with other applications. Tokens must also carry an `exp` claim, and tokens
+whose `nbf` or `iat` is in the future are rejected (60 seconds of clock skew is allowed).
 
 For a defence-in-depth setup, place the server behind an authenticating reverse proxy with TLS in
 addition to the built-in token/JWT check. See
@@ -336,6 +347,8 @@ make inspector
 | `HTTP 421 Misdirected Request` | DNS rebinding protection blocked the `Host` header | Add the hostname to `KUBEFLOW_MCP_ALLOWED_HOSTS` (see [Authentication](#authentication)) |
 | `HTTP 403` from a browser-based client | `Origin` header not in allowlist | Add to `KUBEFLOW_MCP_ALLOWED_ORIGINS`; host and origin allowlists are independent |
 | `HTTP 401 Unauthorized` | Wrong bearer token | Verify `KUBEFLOW_MCP_AUTH_TOKEN` matches the token sent by the client |
+| `HTTP 401 Unauthorized` with a JWT | The token was issued for another audience or by another issuer, has no `exp`, or is expired or not yet valid | Compare the token's `iss` and `aud` claims with `KUBEFLOW_MCP_JWT_ISSUER` and `KUBEFLOW_MCP_JWT_AUDIENCE`, and check its `exp` and `nbf` |
+| Server exits with `JWT auth needs an issuer and an audience` | `KUBEFLOW_MCP_JWKS_URI` is set without `KUBEFLOW_MCP_JWT_ISSUER` and `KUBEFLOW_MCP_JWT_AUDIENCE` | Set both to the `iss` and `aud` values your identity provider puts in tokens for this server |
 | Connection refused on port 8000 | Server started with `stdio` not `http` | Restart with `--transport http` |
 | Agent says "no tools available" | Client config points to wrong URL | Check client URL; test with `curl http://localhost:8000/health` |
 | Pod stuck in `CreateContainerConfigError` | `kubeflow-mcp-auth` Secret not created | Create the Secret before applying manifests (see [`examples/kubernetes/`](../examples/kubernetes/)) |
@@ -347,7 +360,7 @@ make inspector
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | `"kubernetes": false` in `health_check` | Server cannot reach the K8s API | Check `kubectl cluster-info`; verify kubeconfig or ServiceAccount permissions |
-| `Trainer CRD not found` | Kubeflow Trainer not installed or wrong version | Install the Trainer version the [compatibility matrix](../README.md#requirements) lists for your MCP server release |
+| `Trainer CRD not found` | Kubeflow Trainer not installed or wrong version | Install the Trainer version the [compatibility matrix](../README.md#compatibility) lists for your MCP server release |
 | `/ready` returns `503` (`{"status": "not_ready"}`) | A client module failed to load or a packaged resource file is missing | Check server logs; reinstall the package if a resource file is missing |
 | Agent has no tool for submitting a job | Persona is `readonly` | Set `KUBEFLOW_MCP_PERSONA=data-scientist` or higher |
 | `"was not created by MCP"` when deleting | Job was not submitted through MCP tools | Use `platform-admin` persona, or re-create the job via MCP tools |
@@ -380,4 +393,4 @@ For GPU memory sizing, batch size guidance, and additional scheduling parameters
 - [ARCHITECTURE.md](../ARCHITECTURE.md) — security model, trust boundaries, RBAC YAML, hardening checklist
 - [examples/kubernetes/](../examples/kubernetes/) — complete in-cluster deployment with manifests
 - [CONTRIBUTING.md](../CONTRIBUTING.md) — development workflow, running tests, adding a new client module
-- [Kubeflow Slack](https://www.kubeflow.org/docs/about/community/#kubeflow-slack-channels) — `#kubeflow-ml-experience` for questions
+- [Kubeflow Slack](https://www.kubeflow.org/docs/about/community/#kubeflow-slack-channels) — [#kubeflow-mcp-server](https://app.slack.com/client/T08PSQ7BQ/C0BSRBPNDHP) for questions
