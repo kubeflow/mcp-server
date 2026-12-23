@@ -14,8 +14,10 @@
 
 """Bounded pod-log transport tests (no cluster or eager SDK log iterator)."""
 
+from collections.abc import Callable
 from io import BytesIO
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -103,23 +105,31 @@ def test_byte_cap_does_not_advance_over_partial_lines(data, expected, truncated,
     pool._put_conn.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "reader", [monitoring._read_bounded_log_lines, monitoring._read_tail_log_lines]
+)
 @pytest.mark.parametrize("error", [OSError("connection reset"), KeyboardInterrupt()])
-def test_read_failure_closes_and_releases(error):
+def test_read_failure_closes_and_releases(
+    error: BaseException, reader: Callable[[Any], Any]
+) -> None:
     response, body, pool = response_for(b"logs")
     connection = response.connection
     with patch.object(response, "read", side_effect=error):
         with pytest.raises(type(error)):
-            monitoring._read_bounded_log_lines(response)
+            reader(response)
     assert body.closed
     connection.close.assert_called_once()
     pool._put_conn.assert_called_once_with(connection)
 
 
-def test_release_is_attempted_even_if_close_raises():
+@pytest.mark.parametrize(
+    "reader", [monitoring._read_bounded_log_lines, monitoring._read_tail_log_lines]
+)
+def test_release_is_attempted_even_if_close_raises(reader: Callable[[Any], Any]) -> None:
     response, _, pool = response_for(b"")
     with patch.object(response, "close", side_effect=OSError("close failed")):
         with pytest.raises(OSError, match="close failed"):
-            monitoring._read_bounded_log_lines(response)
+            reader(response)
     pool._put_conn.assert_called_once()
 
 
@@ -177,11 +187,15 @@ def test_pending_or_missing_step_does_not_read_logs(status):
 @pytest.mark.parametrize(
     "error, code",
     [
+        (ApiException(status=403), "PERMISSION_DENIED"),
         (ApiException(status=404), "RESOURCE_NOT_FOUND"),
         (OSError("read timeout"), "SDK_ERROR"),
     ],
 )
-def test_cursor_transport_errors_use_existing_tool_errors(error, code):
+@pytest.mark.parametrize("since_line", [None, 0])
+def test_transport_errors_use_existing_tool_errors(
+    error: Exception, code: str, since_line: int | None
+) -> None:
     client = MagicMock()
     client.get_job.return_value = SimpleNamespace(
         steps=[
@@ -194,7 +208,7 @@ def test_cursor_transport_errors_use_existing_tool_errors(error, code):
         patch.object(monitoring, "check_namespace_allowed", return_value=None),
     ):
         core.return_value.read_namespaced_pod_log.side_effect = error
-        result = monitoring.get_training_logs("job", namespace="ns", since_line=0)
+        result = monitoring.get_training_logs("job", namespace="ns", since_line=since_line)
     assert not result["success"]
     assert result["error_code"] == code
 
@@ -241,3 +255,92 @@ def test_previous_logs_are_bounded_and_cannot_be_used_as_cursor(monkeypatch):
         _preload_content=False,
         _request_timeout=monitoring.K8S_TIMEOUT,
     )
+
+
+def _tail_logs(data: bytes, **kwargs: Any) -> tuple[dict[str, Any], MagicMock, CountingBody]:
+    """Call get_training_logs in tail mode against one running pod with this log."""
+    client = MagicMock()
+    client.get_job_logs.side_effect = AssertionError("must not eagerly load SDK logs")
+    client.get_job.return_value = SimpleNamespace(
+        steps=[SimpleNamespace(name="node-0", pod_name="pod", status="Running")]
+    )
+    response, body, _ = response_for(data)
+    with (
+        patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client),
+        patch.object(monitoring, "get_core_v1_api") as core,
+        patch.object(monitoring, "check_namespace_allowed", return_value=None),
+    ):
+        core.return_value.read_namespaced_pod_log.return_value = response
+        result = monitoring.get_training_logs("job", namespace="ns", **kwargs)
+    return result, core.return_value, body
+
+
+def test_tail_mode_asks_the_api_server_for_the_tail() -> None:
+    result, api, body = _tail_logs(b"first\nsecond\n")
+    assert result["data"] == {
+        "job": "job",
+        "step": "node-0",
+        "logs": "first\nsecond",
+        "lines": 2,
+    }
+    # No limit_bytes: with tail_lines it would cut the newest lines, not the oldest.
+    api.read_namespaced_pod_log.assert_called_once_with(
+        name="pod",
+        namespace="ns",
+        container="node",
+        follow=False,
+        tail_lines=monitoring.MAX_LOG_LINES,
+        _preload_content=False,
+        _request_timeout=monitoring.K8S_TIMEOUT,
+    )
+    assert body.closed
+
+
+def test_tail_mode_keeps_the_newest_bytes_of_oversized_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(monitoring, "MAX_LOG_BUFFER_BYTES", 20_000)
+    error = b"RuntimeError: CUDA out of memory"
+    result, _, body = _tail_logs(b"x" * 100_000 + b"\n" + error + b"\n")
+    data = result["data"]
+    assert data["logs"].startswith("... (truncated")
+    assert data["logs"].endswith(error.decode())
+    assert data["failure_hint"]["category"] == "OOM"
+    assert body.closed
+
+
+@pytest.mark.parametrize("size", [7, 8, 9, 100])
+def test_tail_reader_retains_at_most_the_byte_cap(
+    size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitoring, "MAX_LOG_BUFFER_BYTES", 8)
+    data = bytes(ord("a") + i % 26 for i in range(size))
+    response, _, pool = response_for(data)
+    assert monitoring._read_tail_log_lines(response) == [data[-8:].decode()]
+    pool._put_conn.assert_called_once()
+
+
+def test_tail_reader_tolerates_a_character_split_by_the_byte_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(monitoring, "MAX_LOG_BUFFER_BYTES", 8)
+    response, _, _ = response_for("🚀\nerror\n".encode())
+    assert monitoring._read_tail_log_lines(response)[-1] == "error"
+
+
+@pytest.mark.parametrize(
+    "log, expected",
+    [
+        pytest.param(b'{"loss": 0.5, "done": true}', '{"loss": 0.5, "done": true}', id="json"),
+        pytest.param(b"loss=0.5 \xff", "loss=0.5 \ufffd", id="invalid_utf8"),
+    ],
+)
+def test_tail_mode_returns_the_log_text_as_written(log: bytes, expected: str) -> None:
+    result, _, _ = _tail_logs(log)
+    assert result["data"]["logs"] == expected
+
+
+def test_tail_mode_max_lines_counts_carriage_return_updates() -> None:
+    """Progress bars redraw with a bare CR, so one server-side line can hold many."""
+    result, _, _ = _tail_logs(b"\r".join(b"step %d" % i for i in range(5000)), max_lines=2)
+    assert result["data"]["logs"] == "step 4998\nstep 4999"

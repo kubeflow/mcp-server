@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -47,7 +48,7 @@ from kubeflow_mcp.trainer.api.monitoring import (
 @pytest.mark.parametrize(
     ("tool_name", "method"),
     [
-        ("get_training_logs", "get_job_logs"),
+        ("get_training_logs", "get_job"),
         ("get_training_events", "get_job_events"),
         ("wait_for_training", "wait_for_job_status"),
     ],
@@ -81,7 +82,7 @@ def test_monitoring_classifies_api_errors(
 @pytest.mark.parametrize(
     ("tool_name", "method", "success"),
     [
-        ("get_training_logs", "get_job_logs", ["Training output"]),
+        ("get_training_logs", "get_job", SimpleNamespace(steps=[])),
         ("get_training_events", "get_job_events", []),
         ("wait_for_training", "wait_for_job_status", SimpleNamespace(status="Complete")),
     ],
@@ -96,7 +97,10 @@ def test_monitoring_breaker_distinguishes_denials_from_outages(
     client = MagicMock()
     getattr(client, method).side_effect = [error] * breaker.failure_threshold + [success]
     wrapped = _audit_wrap(getattr(monitoring, tool_name))
-    with patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client):
+    with (
+        patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client),
+        patch.object(monitoring, "get_core_v1_api"),
+    ):
         for _ in range(breaker.failure_threshold):
             result = wrapped(name="job-a", namespace="team-b")
             expected = ErrorCode.PERMISSION_DENIED if status == 403 else ErrorCode.SDK_ERROR
@@ -311,7 +315,34 @@ def _make_mock_client(**method_returns):
     return client
 
 
-class TestGetTrainingLogs:
+def _log_response(text: str) -> HTTPResponse:
+    return HTTPResponse(body=BytesIO(text.encode()), preload_content=False)
+
+
+class _PodLogApi:
+    @pytest.fixture(autouse=True)
+    def pod_log_api(self) -> Iterator[None]:
+        with (
+            patch(PATCH_CORE_V1) as core,
+            patch(PATCH_EFF_NS, return_value="default"),
+        ):
+            self.core = core.return_value
+            yield
+
+    def _set_logs(self, mock_client_fn: MagicMock, lines: list[str]) -> MagicMock:
+        client = MagicMock()
+        client.get_job.return_value = SimpleNamespace(
+            steps=[SimpleNamespace(name="node-0", pod_name="job-node-0", status="Running")]
+        )
+        client.get_job_logs.side_effect = AssertionError("SDK eagerly loads logs")
+        mock_client_fn.return_value = client
+        self.core.read_namespaced_pod_log.side_effect = lambda **kwargs: _log_response(
+            "\n".join(lines)
+        )
+        return client
+
+
+class TestGetTrainingLogs(_PodLogApi):
     @pytest.mark.parametrize("since_line", [None, 0])
     @pytest.mark.parametrize("pods_present", [False, True])
     @patch(PATCH_CORE_V1)
@@ -321,11 +352,11 @@ class TestGetTrainingLogs:
     def test_missing_pods_are_distinguished_from_empty_output(
         self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, pods_present, since_line
     ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
         mock_v1_fn.return_value.list_namespaced_pod.return_value = SimpleNamespace(
             items=[_trainjob_pod("job", "node", index=0)] if pods_present else []
         )
-        mock_v1_fn.return_value.read_namespaced_pod_log.return_value = ""
+        mock_v1_fn.return_value.read_namespaced_pod_log.return_value = _log_response("")
         result = get_training_logs("job", since_line=since_line)
         assert result["success"] is True
         data = result["data"]
@@ -342,8 +373,8 @@ class TestGetTrainingLogs:
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_success(self, mock_client_fn, _ns):
-        mock_client_fn.return_value = _make_mock_client(
-            get_job_logs=["epoch 1/3 loss=0.5", "epoch 2/3 loss=0.3", "epoch 3/3 loss=0.1"]
+        self._set_logs(
+            mock_client_fn, ["epoch 1/3 loss=0.5", "epoch 2/3 loss=0.3", "epoch 3/3 loss=0.1"]
         )
         result = get_training_logs("my-job", step="node-0")
         assert result["success"] is True
@@ -356,7 +387,7 @@ class TestGetTrainingLogs:
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_empty_logs_report_zero_lines(self, mock_client_fn, _ns, _eff_ns):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
 
         result = get_training_logs("empty-job")
 
@@ -373,8 +404,8 @@ class TestGetTrainingLogs:
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_failure_hint_injected(self, mock_client_fn, _ns):
-        mock_client_fn.return_value = _make_mock_client(
-            get_job_logs=["RuntimeError: CUDA out of memory. Tried to allocate 4.00 GiB"]
+        self._set_logs(
+            mock_client_fn, ["RuntimeError: CUDA out of memory. Tried to allocate 4.00 GiB"]
         )
         result = get_training_logs("oom-job")
         assert result["success"] is True
@@ -385,7 +416,7 @@ class TestGetTrainingLogs:
     @patch(PATCH_CLIENT)
     def test_log_truncation(self, mock_client_fn, _ns):
         lines = [f"line {i}" for i in range(MAX_LOG_LINES + 500)]
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=lines)
+        self._set_logs(mock_client_fn, lines)
         result = get_training_logs("big-job")
         assert result["success"] is True
         assert "line 499" not in result["data"]["logs"]
@@ -397,7 +428,7 @@ class TestGetTrainingLogs:
     def test_failure_at_end_survives_char_truncation(self, mock_client_fn, _ns):
         lines = [f"[{i:05d}] downloading shard {i}" for i in range(900)]
         lines.append("torch.cuda.OutOfMemoryError: CUDA out of memory")
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=lines)
+        self._set_logs(mock_client_fn, lines)
         result = get_training_logs("oom-at-end-job")
         assert result["success"] is True
         assert result["data"]["failure_hint"]["category"] == "OOM"
@@ -405,23 +436,9 @@ class TestGetTrainingLogs:
 
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
-    def test_log_truncation_with_generator(self, mock_client_fn, _ns):
-        def _log_generator():
-            for i in range(MAX_LOG_LINES + 500):
-                yield f"g{i}"
-
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=_log_generator())
-        result = get_training_logs("big-generator-job")
-        assert result["success"] is True
-        assert "g499\n" not in result["data"]["logs"]
-        assert f"g{MAX_LOG_LINES + 499}" in result["data"]["logs"]
-        assert result["data"]["lines"] == MAX_LOG_LINES
-
-    @patch(PATCH_NS_CHECK, return_value=None)
-    @patch(PATCH_CLIENT)
     def test_tail_mode_custom_max_lines(self, mock_client_fn, _ns):
         lines = [f"line {i}" for i in range(200)]
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=lines)
+        self._set_logs(mock_client_fn, lines)
         result = get_training_logs("my-job", max_lines=50)
         assert result["success"] is True
         assert result["data"]["lines"] == 50
@@ -433,7 +450,7 @@ class TestGetTrainingLogs:
     @patch(PATCH_CLIENT)
     def test_tail_mode_max_lines_clamping(self, mock_client_fn, _ns):
         lines = [f"line {i}" for i in range(1500)]
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=lines)
+        self._set_logs(mock_client_fn, lines)
 
         result_large = get_training_logs("my-job", max_lines=2000)
         assert result_large["success"] is True
@@ -449,7 +466,7 @@ class TestGetTrainingLogs:
         from kubernetes.client.exceptions import ApiException
 
         mock_client_fn.return_value = _make_mock_client(
-            get_job_logs=ApiException(status=404, reason="Not Found")
+            get_job=ApiException(status=404, reason="Not Found")
         )
         result = get_training_logs("missing-job")
         assert result["success"] is False
@@ -459,9 +476,7 @@ class TestGetTrainingLogs:
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_generic_sdk_error(self, mock_client_fn, _ns):
-        mock_client_fn.return_value = _make_mock_client(
-            get_job_logs=RuntimeError("connection reset")
-        )
+        mock_client_fn.return_value = _make_mock_client(get_job=RuntimeError("connection reset"))
         result = get_training_logs("err-job")
         assert result["success"] is False
         assert result["error_code"] == "SDK_ERROR"
@@ -485,11 +500,11 @@ class TestGetTrainingLogs:
     def test_fallback_to_previous_pod_logs(
         self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, _validate
     ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
         pod = _trainjob_pod("crash-job", "node", index=0, name="crash-job-node-0-0")
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
-        mock_v1.read_namespaced_pod_log.return_value = "previous crash output"
+        mock_v1.read_namespaced_pod_log.return_value = _log_response("previous crash output")
         mock_v1_fn.return_value = mock_v1
         result = get_training_logs("crash-job", step="node-0")
         assert result["success"] is True
@@ -504,6 +519,8 @@ class TestGetTrainingLogs:
             container="node",
             previous=True,
             tail_lines=MAX_LOG_LINES,
+            _preload_content=False,
+            _request_timeout=monitoring.K8S_TIMEOUT,
         )
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)
@@ -514,11 +531,11 @@ class TestGetTrainingLogs:
     def test_fallback_reads_only_the_requested_node(
         self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, _validate
     ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
         pods = [_trainjob_pod("crash-job", "node", index=i) for i in range(3)]
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=pods)
-        mock_v1.read_namespaced_pod_log.return_value = "node-1 crash output"
+        mock_v1.read_namespaced_pod_log.return_value = _log_response("node-1 crash output")
         mock_v1_fn.return_value = mock_v1
         result = get_training_logs("crash-job", step="node-1")
         assert result["success"] is True
@@ -529,6 +546,8 @@ class TestGetTrainingLogs:
             container="node",
             previous=True,
             tail_lines=MAX_LOG_LINES,
+            _preload_content=False,
+            _request_timeout=monitoring.K8S_TIMEOUT,
         )
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)
@@ -539,11 +558,11 @@ class TestGetTrainingLogs:
     def test_fallback_reads_initializer_container(
         self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, _validate
     ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
         pod = _trainjob_pod("crash-job", "model-initializer", name="crash-job-model-init")
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
-        mock_v1.read_namespaced_pod_log.return_value = "download failed"
+        mock_v1.read_namespaced_pod_log.return_value = _log_response("download failed")
         mock_v1_fn.return_value = mock_v1
         result = get_training_logs("crash-job", step="model-initializer")
         assert result["data"]["logs"] == "download failed"
@@ -553,6 +572,8 @@ class TestGetTrainingLogs:
             container="model-initializer",
             previous=True,
             tail_lines=MAX_LOG_LINES,
+            _preload_content=False,
+            _request_timeout=monitoring.K8S_TIMEOUT,
         )
 
     @patch(PATCH_VALIDATE_NAME, return_value=None)
@@ -563,7 +584,7 @@ class TestGetTrainingLogs:
     def test_fallback_pod_log_read_error_is_swallowed(
         self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, _validate
     ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
         pod = _trainjob_pod("crash-job", "node", index=0)
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
@@ -588,12 +609,12 @@ class TestGetTrainingLogs:
     def test_fallback_skips_non_matching_pods(
         self, mock_client_fn, _ns, _eff_ns, mock_v1_fn, _validate
     ):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
         non_matching = _trainjob_pod("my-job", "dataset-initializer", name="job-dataset-init")
         matching = _trainjob_pod("my-job", "node", index=0, name="job-node-0-0")
         mock_v1 = MagicMock()
         mock_v1.list_namespaced_pod.return_value = SimpleNamespace(items=[non_matching, matching])
-        mock_v1.read_namespaced_pod_log.return_value = "recovered logs"
+        mock_v1.read_namespaced_pod_log.return_value = _log_response("recovered logs")
         mock_v1_fn.return_value = mock_v1
         result = get_training_logs("my-job", step="node-0")
         assert result["success"] is True
@@ -604,7 +625,7 @@ class TestGetTrainingLogs:
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_fallback_outer_error_is_swallowed(self, mock_client_fn, _ns, _eff_ns):
-        mock_client_fn.return_value = _make_mock_client(get_job_logs=[])
+        mock_client_fn.return_value = _make_mock_client(get_job=SimpleNamespace(steps=[]))
         result = get_training_logs("crash-job", step="node-0")
         assert result["success"] is True
         assert result["data"]["logs"] == ""
@@ -613,28 +634,7 @@ class TestGetTrainingLogs:
 # ─── get_training_logs cursor mode ──────────────────────────────────────
 
 
-class TestGetTrainingLogsCursor:
-    @pytest.fixture(autouse=True)
-    def cursor_api(self):
-        with (
-            patch(PATCH_CORE_V1) as core,
-            patch(PATCH_EFF_NS, return_value="default"),
-        ):
-            self.core = core.return_value
-            yield
-
-    def _set_logs(self, mock_client_fn, lines):
-        client = MagicMock()
-        client.get_job.return_value = SimpleNamespace(
-            steps=[SimpleNamespace(name="node-0", pod_name="job-node-0", status="Running")]
-        )
-        client.get_job_logs.side_effect = AssertionError("SDK eagerly loads logs")
-        mock_client_fn.return_value = client
-        self.core.read_namespaced_pod_log.side_effect = lambda **kwargs: HTTPResponse(
-            body=BytesIO("\n".join(lines).encode()), preload_content=False
-        )
-        return client
-
+class TestGetTrainingLogsCursor(_PodLogApi):
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
     def test_lines_past_1000_reachable(self, mock_client_fn, _ns):
@@ -1472,7 +1472,6 @@ def test_empty_logs_distinguish_unknown_steps_from_absent_pods(
     cursor: bool, pods_exist: bool
 ) -> None:
     client = MagicMock()
-    client.get_job_logs.return_value = iter(())
     client.get_job.return_value = SimpleNamespace(steps=[])
     api = MagicMock()
     api.list_namespaced_pod.return_value.items = (

@@ -138,8 +138,10 @@ For recent output, identify the requested step's pod and container and use
 `kubectl logs -n <namespace> <pod> -c <container> --tail=1000 --limit-bytes=8388608`.
 For continuous output use an external streaming client. Changing `step` reads a
 different worker; it does not bypass the cap for the original worker. The MCP
-tool has no `container` argument. Non-cursor tail mode retains its existing SDK
-read path and should not be used as a bounded-download workaround.
+tool has no `container` argument.
+
+Tail mode (no `since_line`) asks the API server for only the last 1,000 lines, so it
+stays cheap on long logs. If those lines exceed 8 MiB, the newest 8 MiB are kept.
 
 ### Suspended Jobs Show "Created" Status
 
