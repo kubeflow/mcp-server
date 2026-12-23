@@ -927,6 +927,54 @@ def test_inspect_controller_config_failure_keeps_the_cause_out_of_the_response(
     assert "line 4" not in rendered
 
 
+def test_config_failure_keeps_the_loader_detail_out_of_the_server_logs(mock_k8s_apis, monkeypatch):
+    """get_server_logs must not carry the config path or a token from the loader error."""
+    import logging
+
+    from kubeflow_mcp.core.health import get_server_logs
+    from kubeflow_mcp.core.logging import BufferingHandler
+
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+
+    def _broken_config():
+        raise ValueError(
+            "while parsing a block mapping in /etc/kubeflow/mcp/config.yaml, line 4, column 12: "
+            "auth_token: s3cr3t-token"
+        )
+
+    monkeypatch.setattr("kubeflow_mcp.core.config.load_config", _broken_config)
+
+    handler = BufferingHandler()
+    platform_logger = logging.getLogger("kubeflow_mcp.trainer.api.platform")
+    platform_logger.addHandler(handler)
+    try:
+        inspect_controller()
+        logs = verify_tool_success(get_server_logs())
+    finally:
+        platform_logger.removeHandler(handler)
+
+    rendered = " ".join(entry["message"] for entry in logs["logs"])
+    assert "Could not read the MCP config (ValueError)" in rendered
+    assert "/etc/kubeflow" not in rendered
+    assert "s3cr3t-token" not in rendered
+
+
+def test_config_failure_is_reported_before_the_client_is_created(mock_k8s_apis, monkeypatch):
+    """A broken kubeconfig must not mask the config failure and be counted as infrastructure."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "kubeflow_mcp.core.config.load_config",
+        MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
+    )
+    get_core = MagicMock(side_effect=RuntimeError("could not load kubeconfig"))
+    monkeypatch.setattr("kubeflow_mcp.common.utils.get_core_v1_api", get_core)
+
+    result = inspect_controller()
+
+    verify_tool_error(result, error_code=CONFIG_ERROR)
+    get_core.assert_not_called()
+
+
 def test_config_failures_do_not_open_the_breaker(mock_k8s_apis, monkeypatch):
     """A config refusal is not an infrastructure failure, so it must not open the breaker."""
     monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)

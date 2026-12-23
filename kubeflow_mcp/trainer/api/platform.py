@@ -77,8 +77,9 @@ def _get_controller_namespace() -> str | None:
     except Exception as e:
         # The loader error carries the config path and, for a parse failure, the
         # offending line and a snippet of the document, which can include the
-        # auth_token. Keep it in the server log and give the caller a safe message.
-        logger.warning("Could not read the MCP config: %s", e, exc_info=True)
+        # auth_token. It reaches neither the caller nor the log buffer that
+        # get_server_logs returns to a read-only caller: only its type is logged.
+        logger.warning("Could not read the MCP config (%s)", type(e).__name__)
         raise ControllerNamespaceConfigError(
             "Could not read the controller namespace from the MCP config. "
             "Fix the config, set KUBEFLOW_MCP_CONTROLLER_NAMESPACE, or pass namespace=."
@@ -104,9 +105,11 @@ def _find_controller_pod(namespace: str | None = None):
     If a lookup itself failed, the last error is raised instead of reporting the pod
     as missing: a failed search is not evidence of absence.
     """
-    core = mcp_utils.get_core_v1_api()
+    # Resolved before the client is created: a broken kubeconfig would otherwise raise
+    # first and a config failure would be reported, and counted, as an infrastructure one.
     configured_ns = namespace or _get_controller_namespace()
     namespaces = [configured_ns] if configured_ns else _DEFAULT_CONTROLLER_NAMESPACES
+    core = mcp_utils.get_core_v1_api()
 
     last_error: Exception | None = None
     for ns in namespaces:
