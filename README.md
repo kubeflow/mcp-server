@@ -130,12 +130,12 @@ Agent → get_training_logs("train-gemma-abc")       # Streams training progress
 
 The guided workflows are also MCP prompts, which most clients offer as slash commands.
 Arguments complete from the cluster as you type. A prompt is listed only when the persona
-and policy allow every tool it uses.
+and policy allow every tool it uses; if a policy denies any of them, the prompt is hidden.
 
-| Prompt | Arguments | Workflow |
-|--------|-----------|----------|
-| `fine-tune` | `model`, `dataset`, `runtime` (completes) | `pre_flight` → `list_runtimes` → `fine_tune` preview → approval → submit |
-| `debug-failed-job` | `job_name` (completes), `namespace` | `get_training_job` → `get_training_events` → `get_training_logs`, with the troubleshooting guide embedded |
+| Prompt | Arguments | Tools it uses (all must be allowed) |
+|--------|-----------|-------------------------------------|
+| `fine-tune` | `model`, `dataset`, `runtime` (completes) | `pre_flight` → `estimate_resources` (if `pre_flight` cannot size the model) → `list_runtimes` → `fine_tune` preview → approval → submit → `get_training_job` |
+| `debug-failed-job` | `job_name` (completes), `namespace` | `get_training_job` → `get_training_events` → `get_training_logs`, with the troubleshooting guide embedded; `list_training_jobs` for completion and unknown names |
 
 ## Agent Skills
 

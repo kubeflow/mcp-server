@@ -29,12 +29,19 @@ import difflib
 import json
 import os
 import pathlib
+from collections.abc import Iterator
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fastmcp import Client
 
-from kubeflow_mcp.core.policy import PERSONAS, get_effective_persona, set_effective_persona
+from kubeflow_mcp.core.policy import (
+    PERSONAS,
+    _get_cached_policy,
+    get_effective_persona,
+    set_effective_persona,
+)
 from kubeflow_mcp.core.server import create_server
 
 SNAPSHOT_PATH = pathlib.Path(__file__).parent / "snapshots" / "prompts_list.json"
@@ -43,11 +50,20 @@ _UPDATE_ENV = "UPDATE_SCHEMA_SNAPSHOT"
 
 
 @pytest.fixture
-def _restore_persona():
+def _restore_persona() -> Iterator[None]:
     """create_server() mutates the process-global persona; restore it."""
     previous = get_effective_persona()
     yield
     set_effective_persona(previous)
+
+
+@pytest.fixture
+def _no_policy_file() -> Iterator[None]:
+    """Ignore the developer's ~/.kf-mcp-policy.yaml so it cannot reshape the baseline."""
+    _get_cached_policy.cache_clear()
+    with patch("kubeflow_mcp.core.policy._get_policy_paths", return_value=[]):
+        yield
+    _get_cached_policy.cache_clear()
 
 
 async def _build_snapshot() -> dict[str, Any]:
@@ -69,7 +85,7 @@ async def _build_snapshot() -> dict[str, Any]:
     return snapshot
 
 
-async def test_prompt_list_matches_snapshot(_restore_persona):
+async def test_prompt_list_matches_snapshot(_restore_persona: None, _no_policy_file: None) -> None:
     """Fail with a diff if the prompts/list surface drifts from the baseline."""
     current = json.dumps(await _build_snapshot(), indent=2, sort_keys=True) + "\n"
 

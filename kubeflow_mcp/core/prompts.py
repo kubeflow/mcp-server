@@ -53,7 +53,8 @@ logger = logging.getLogger(__name__)
 
 # Clients request completions as the user types, so one list call is reused for
 # the following keystrokes instead of reaching the cluster (and the rate limiter)
-# on every one of them.
+# on every one of them. The TTL also bounds how long names fetched before an RBAC
+# or policy change can still be suggested.
 COMPLETION_CACHE_TTL_SECONDS = 5.0
 
 

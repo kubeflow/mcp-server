@@ -17,7 +17,9 @@
 import importlib
 import re
 import string
-from types import SimpleNamespace
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -107,12 +109,14 @@ async def _complete(mcp: FastMCP, prompt: str, arg: str, value: str, **context: 
     ],
     ids=["all", "no-submit", "no-list", "none"],
 )
-async def test_prompt_listed_only_when_all_its_tools_are_allowed(allowed, expected):
+async def test_prompt_listed_only_when_all_its_tools_are_allowed(
+    allowed: set[str], expected: set[str]
+) -> None:
     async with Client(_server(DEBUG, SUBMIT, allowed=allowed)) as client:
         assert {p.name for p in await client.list_prompts()} == expected
 
 
-async def test_listed_prompt_carries_title_description_and_arguments():
+async def test_listed_prompt_carries_title_description_and_arguments() -> None:
     async with Client(_server(DEBUG)) as client:
         (prompt,) = await client.list_prompts()
     assert prompt.title == "Debug a job"
@@ -123,7 +127,7 @@ async def test_listed_prompt_carries_title_description_and_arguments():
     ]
 
 
-def test_module_without_prompts_registers_nothing():
+def test_module_without_prompts_registers_nothing() -> None:
     mcp = MagicMock()
     count = register_prompts(mcp, {"stub": SimpleNamespace()}, {"get_job"}, call_tool=MagicMock())
     assert count == 0
@@ -131,7 +135,7 @@ def test_module_without_prompts_registers_nothing():
     mcp.add_completion_handler.assert_not_called()
 
 
-def test_duplicate_prompt_name_fails_fast():
+def test_duplicate_prompt_name_fails_fast() -> None:
     with pytest.raises(ValueError, match="Duplicate MCP prompt name 'debug-job'"):
         register_prompts(
             FastMCP("test"),
@@ -141,7 +145,7 @@ def test_duplicate_prompt_name_fails_fast():
         )
 
 
-def test_completion_source_must_be_one_of_the_prompt_tools():
+def test_completion_source_must_be_one_of_the_prompt_tools() -> None:
     """A completion may only call a tool that already gates the prompt's visibility."""
     leaky = ClientPrompt(
         name="leaky",
@@ -155,7 +159,7 @@ def test_completion_source_must_be_one_of_the_prompt_tools():
         register_prompts(FastMCP("test"), {"t": _module(leaky)}, {"get_job"}, call_tool=MagicMock())
 
 
-async def test_completions_capability_only_when_a_visible_prompt_completes():
+async def test_completions_capability_only_when_a_visible_prompt_completes() -> None:
     async with Client(_server(SUBMIT)) as client:
         assert client.server_capabilities.completions is None
     async with Client(_server(DEBUG, SUBMIT, allowed={"submit_job"})) as client:
@@ -167,7 +171,7 @@ async def test_completions_capability_only_when_a_visible_prompt_completes():
 # ─── Rendering ───────────────────────────────────────────────────────────────
 
 
-async def test_render_substitutes_arguments_and_defaults():
+async def test_render_substitutes_arguments_and_defaults() -> None:
     async with Client(_server(DEBUG)) as client:
         given = await client.get_prompt("debug-job", {"job_name": "j1", "namespace": "team-a"})
         default = await client.get_prompt("debug-job", {"job_name": "j1"})
@@ -176,13 +180,13 @@ async def test_render_substitutes_arguments_and_defaults():
 
 
 @pytest.mark.parametrize("arguments", [{}, {"job_name": ""}], ids=["absent", "empty"])
-async def test_render_rejects_missing_required_argument(arguments):
+async def test_render_rejects_missing_required_argument(arguments: dict[str, str]) -> None:
     async with Client(_server(DEBUG)) as client:
         with pytest.raises(McpError):
             await client.get_prompt("debug-job", arguments)
 
 
-async def test_render_appends_suffix():
+async def test_render_appends_suffix() -> None:
     async with Client(_server(SUBMIT, suffix="TOOL ACCESS:\n- use execute_tool\n")) as client:
         result = await client.get_prompt("submit-job", {"model": "m"})
     assert result.messages[0].content.text == (
@@ -190,7 +194,7 @@ async def test_render_appends_suffix():
     )
 
 
-async def test_render_embeds_client_resources_after_the_steps():
+async def test_render_embeds_client_resources_after_the_steps() -> None:
     guided = ClientPrompt(
         name="guided",
         title="Guided",
@@ -216,7 +220,7 @@ async def test_render_embeds_client_resources_after_the_steps():
     assert embedded.content.resource.text == "# Troubleshooting\n| Error | Fix |"
 
 
-async def test_render_without_an_unavailable_resource():
+async def test_render_without_an_unavailable_resource() -> None:
     guided = ClientPrompt(
         name="guided",
         title="Guided",
@@ -233,14 +237,14 @@ async def test_render_without_an_unavailable_resource():
 # ─── Completion ──────────────────────────────────────────────────────────────
 
 
-async def test_completion_filters_candidates_by_typed_prefix():
+async def test_completion_filters_candidates_by_typed_prefix() -> None:
     call_tool = MagicMock(return_value=_jobs("llama-ft", "llama-eval", "qwen-ft"))
     result = await _complete(_server(DEBUG, call_tool=call_tool), "debug-job", "job_name", "lla")
     assert result.values == ["llama-ft", "llama-eval"]
     call_tool.assert_called_once_with("list_jobs")
 
 
-async def test_completion_forwards_typed_context_arguments():
+async def test_completion_forwards_typed_context_arguments() -> None:
     call_tool = MagicMock(return_value=_jobs("a"))
     mcp = _server(DEBUG, call_tool=call_tool)
     await _complete(mcp, "debug-job", "job_name", "", namespace="team-a")
@@ -268,7 +272,9 @@ PICK = ClientPrompt(
     ],
     ids=["unknown-prompt", "no-source", "unknown-arg", "hidden-prompt"],
 )
-async def test_completion_is_empty_without_calling_tools(prompt, arg, allowed):
+async def test_completion_is_empty_without_calling_tools(
+    prompt: str, arg: str, allowed: set[str] | None
+) -> None:
     """A hidden prompt never completes, so completion cannot reveal what a persona can't."""
     call_tool = MagicMock(return_value=_jobs("a"))
     mcp = _server(DEBUG, PICK, allowed=allowed, call_tool=call_tool)
@@ -277,7 +283,7 @@ async def test_completion_is_empty_without_calling_tools(prompt, arg, allowed):
     call_tool.assert_not_called()
 
 
-async def test_completion_ignores_resource_template_references():
+async def test_completion_ignores_resource_template_references() -> None:
     call_tool = MagicMock(return_value=_jobs("a"))
     async with Client(_server(DEBUG, call_tool=call_tool)) as client:
         result = await client.complete(
@@ -299,7 +305,7 @@ async def test_completion_ignores_resource_template_references():
     ],
     ids=["tool-error", "no-items", "malformed-items", "non-dict", "exception"],
 )
-async def test_completion_failure_yields_empty_completion(outcome):
+async def test_completion_failure_yields_empty_completion(outcome: object) -> None:
     call_tool = MagicMock(side_effect=[outcome] if isinstance(outcome, Exception) else None)
     if not isinstance(outcome, Exception):
         call_tool.return_value = outcome
@@ -307,7 +313,7 @@ async def test_completion_failure_yields_empty_completion(outcome):
     assert result.values == []
 
 
-async def test_completion_reuses_results_within_ttl(monkeypatch):
+async def test_completion_reuses_results_within_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [100.0]
     monkeypatch.setattr(prompts_module.time, "monotonic", lambda: clock[0])
     call_tool = MagicMock(return_value=_jobs("a1", "a2", "b1"))
@@ -325,7 +331,7 @@ async def test_completion_reuses_results_within_ttl(monkeypatch):
     assert call_tool.call_count == 3  # expired
 
 
-async def test_completion_is_capped_at_the_protocol_limit():
+async def test_completion_is_capped_at_the_protocol_limit() -> None:
     names = [f"job-{i:03d}" for i in range(150)]
     call_tool = MagicMock(return_value=_jobs(*names))
     result = await _complete(_server(DEBUG, call_tool=call_tool), "debug-job", "job_name", "")
@@ -338,7 +344,7 @@ async def test_completion_is_capped_at_the_protocol_limit():
 
 
 @pytest.fixture
-def _restore_persona():
+def _restore_persona() -> Iterator[None]:
     previous = get_effective_persona()
     yield
     set_effective_persona(previous)
@@ -356,27 +362,33 @@ def _restore_persona():
     ids=["readonly", "data-scientist", "read_only-policy", "deny-fine_tune", "deny-logs"],
 )
 async def test_server_prompts_follow_persona_and_policy(
-    _restore_persona, tmp_policy_file, persona, policy, expected
-):
+    _restore_persona: None,
+    tmp_policy_file: Callable[[dict[str, Any]], Path],
+    persona: str,
+    policy: dict[str, Any] | None,
+    expected: set[str],
+) -> None:
     tmp_policy_file({"policy": policy} if policy else {})
     async with Client(create_server(persona=persona)) as client:
         assert {p.name for p in await client.list_prompts()} == expected
 
 
 @pytest.mark.parametrize("mode", ["progressive", "semantic"])
-async def test_dynamic_modes_explain_tool_access_in_prompts(_restore_persona, mode):
+async def test_dynamic_modes_explain_tool_access_in_prompts(
+    _restore_persona: None, mode: str
+) -> None:
     async with Client(create_server(persona="readonly", mode=mode)) as client:
         result = await client.get_prompt("debug-failed-job", {"job_name": "j1"})
     assert f"TOOL ACCESS ({mode} mode)" in result.messages[0].content.text
 
 
-async def test_full_mode_prompt_has_no_tool_access_note(_restore_persona):
+async def test_full_mode_prompt_has_no_tool_access_note(_restore_persona: None) -> None:
     async with Client(create_server(persona="readonly")) as client:
         result = await client.get_prompt("debug-failed-job", {"job_name": "j1"})
     assert "TOOL ACCESS" not in result.messages[0].content.text
 
 
-async def test_debug_prompt_embeds_the_served_troubleshooting_guide(_restore_persona):
+async def test_debug_prompt_embeds_the_served_troubleshooting_guide(_restore_persona: None) -> None:
     async with Client(create_server(persona="readonly")) as client:
         prompt = await client.get_prompt("debug-failed-job", {"job_name": "j1"})
         guide = await client.read_resource("trainer://guides/troubleshooting")
@@ -386,8 +398,8 @@ async def test_debug_prompt_embeds_the_served_troubleshooting_guide(_restore_per
 
 
 async def test_server_completes_job_names_from_list_training_jobs(
-    _restore_persona, mock_trainer_client
-):
+    _restore_persona: None, mock_trainer_client: MagicMock
+) -> None:
     jobs = []
     for name in ("llama-ft-1", "llama-ft-2", "qwen-ft-1"):
         job = MagicMock()
@@ -400,7 +412,9 @@ async def test_server_completes_job_names_from_list_training_jobs(
     assert result.values == ["llama-ft-1", "llama-ft-2"]
 
 
-async def test_server_completes_runtimes_from_list_runtimes(_restore_persona, mock_trainer_client):
+async def test_server_completes_runtimes_from_list_runtimes(
+    _restore_persona: None, mock_trainer_client: MagicMock
+) -> None:
     runtimes = []
     for name in ("torchtune-llama", "torchtune-qwen", "torch-distributed"):
         runtime = MagicMock()
@@ -414,8 +428,10 @@ async def test_server_completes_runtimes_from_list_runtimes(_restore_persona, mo
 
 
 async def test_server_completion_honours_namespace_policy(
-    _restore_persona, tmp_policy_file, mock_trainer_client
-):
+    _restore_persona: None,
+    tmp_policy_file: Callable[[dict[str, Any]], Path],
+    mock_trainer_client: MagicMock,
+) -> None:
     """Completion runs the real tool, so its namespace allowlist applies."""
     tmp_policy_file({"policy": {"namespaces": ["team-a"]}})
     job = MagicMock()
@@ -449,48 +465,53 @@ _MODULES = _client_modules()
 _ALL_TOOLS = {f.__name__ for m in _MODULES.values() for f in getattr(m, "TOOLS", [])} | {
     f.__name__ for f in HEALTH_TOOLS
 }
-_PROMPTS = [
-    pytest.param(module, spec, id=f"{client}:{spec.name}")
+_SPECS: list[tuple[str, ModuleType, ClientPrompt]] = [
+    (client, module, spec)
     for client, module in _MODULES.items()
     for spec in getattr(module, "CLIENT_PROMPTS", [])
 ]
+_PROMPTS = [
+    pytest.param(module, spec, id=f"{client}:{spec.name}") for client, module, spec in _SPECS
+]
 
 
-def test_some_client_ships_prompts():
+def test_some_client_ships_prompts() -> None:
     assert _PROMPTS
 
 
-def test_prompt_names_are_unique_across_clients():
-    names = [spec.name for _, spec in (p.values for p in _PROMPTS)]
+def test_prompt_names_are_unique_across_clients() -> None:
+    names = [spec.name for _, _, spec in _SPECS]
     assert len(names) == len(set(names))
 
 
 @pytest.mark.parametrize(("module", "spec"), _PROMPTS)
-def test_prompt_name_is_kebab_case(module, spec):
+def test_prompt_name_is_kebab_case(module: ModuleType, spec: ClientPrompt) -> None:
     assert _KEBAB.match(spec.name), spec.name
 
 
 @pytest.mark.parametrize(("module", "spec"), _PROMPTS)
-def test_prompt_tools_exist_in_its_client(module, spec):
+def test_prompt_tools_exist_in_its_client(module: ModuleType, spec: ClientPrompt) -> None:
     own = {f.__name__ for f in module.TOOLS}
     assert set(spec.tools) <= own, set(spec.tools) - own
 
 
 @pytest.mark.parametrize(("module", "spec"), _PROMPTS)
-def test_every_tool_named_in_template_is_declared(module, spec):
+def test_every_tool_named_in_template_is_declared(module: ModuleType, spec: ClientPrompt) -> None:
     """Visibility is gated on ``tools``, so the template may not name any other tool."""
     named = set(re.findall(r"\b\w+\b", spec.template)) & _ALL_TOOLS
     assert named == set(spec.tools)
 
 
 @pytest.mark.parametrize(("module", "spec"), _PROMPTS)
-def test_template_fields_match_arguments(module, spec):
+def test_template_fields_match_arguments(module: ModuleType, spec: ClientPrompt) -> None:
     fields = {f for _, f, _, _ in string.Formatter().parse(spec.template) if f is not None}
     assert fields == {arg.name for arg in spec.arguments}
 
 
 @pytest.mark.parametrize(("module", "spec"), _PROMPTS)
-def test_completion_sources_are_read_only_prompt_tools(module, spec):
+def test_completion_sources_are_read_only_prompt_tools(
+    module: ModuleType, spec: ClientPrompt
+) -> None:
     for arg in spec.arguments:
         if arg.complete is None:
             continue
@@ -500,7 +521,7 @@ def test_completion_sources_are_read_only_prompt_tools(module, spec):
 
 
 @pytest.mark.parametrize(("module", "spec"), _PROMPTS)
-def test_prompt_resources_are_client_resources(module, spec):
+def test_prompt_resources_are_client_resources(module: ModuleType, spec: ClientPrompt) -> None:
     """Embedded and mentioned guides must be URIs this client actually serves."""
     served = set(getattr(module, "CLIENT_RESOURCES", {}))
     assert set(spec.resources) <= served
