@@ -215,17 +215,20 @@ def _get_script_dir() -> str:
 def _is_parameter_name(key: Any) -> bool:
     """True when *key* can name a keyword parameter of the generated ``train``.
 
-    Python NFKC-normalizes identifiers in source, so the check runs on the
-    normalized form: a fullwidth spelling such as ``__ｄｅｂｕｇ__`` normalizes to
-    ``__debug__``. ``__debug__`` is an identifier and not a keyword, but Python
-    forbids assigning to it, so ``def train(__debug__=None)`` fails to compile;
-    reject it (and its normalized spellings) here too.
+    The key must already be in NFKC form. Python NFKC-normalizes identifiers in
+    source, so a key that normalization changes does not name the parameter it
+    spells: a fullwidth ``ｌｒ`` becomes ``lr`` and no longer matches the raw key
+    when the arguments are forwarded, ``ﬁle`` and ``file`` collapse into a
+    duplicate parameter, and ``__ｄｅｂｕｇ__`` becomes ``__debug__``.
+    ``__debug__`` is an identifier and not a keyword, but Python forbids
+    assigning to it, so ``def train(__debug__=None)`` fails to compile.
     """
     if not isinstance(key, str):
         return False
     normalized = unicodedata.normalize("NFKC", key)
     return (
-        normalized.isidentifier()
+        key == normalized
+        and normalized.isidentifier()
         and not keyword.iskeyword(normalized)
         and normalized != "__debug__"
     )
