@@ -53,8 +53,9 @@ logger = logging.getLogger(__name__)
 
 # Clients request completions as the user types, so one list call is reused for
 # the following keystrokes instead of reaching the cluster (and the rate limiter)
-# on every one of them. The TTL also bounds how long names fetched before an RBAC
-# or policy change can still be suggested.
+# on every one of them. Only successful lists are cached, and a refused list drops
+# the tool's cached names, so a permission change is honoured on the next miss and
+# never outlives the TTL.
 COMPLETION_CACHE_TTL_SECONDS = 5.0
 
 
@@ -205,17 +206,23 @@ class _Completer:
 
         values = await asyncio.to_thread(self._fetch, source, kwargs)
         self._cache = {k: v for k, v in self._cache.items() if v[0] > now}
+        if values is None:
+            # A refused or failed list may mean access was revoked: stop suggesting names
+            # this tool returned earlier, and retry live on the next keystroke.
+            self._cache = {k: v for k, v in self._cache.items() if k[0] != source.tool}
+            return []
         self._cache[key] = (now + self._ttl, values)
         return values
 
-    def _fetch(self, source: CompletionSource, kwargs: dict[str, str]) -> list[str]:
+    def _fetch(self, source: CompletionSource, kwargs: dict[str, str]) -> list[str] | None:
+        """Return the candidate names, or None when the list call failed or was refused."""
         try:
             result = self._call_tool(source.tool, **kwargs)
         except Exception:
             logger.debug("completion_source_failed", extra={"tool": source.tool}, exc_info=True)
-            return []
+            return None
         if not isinstance(result, dict) or "error" in result:
-            return []
+            return None
         items = (result.get("data") or {}).get(source.items) or []
         return [
             item[source.field]

@@ -331,6 +331,35 @@ async def test_completion_reuses_results_within_ttl(monkeypatch: pytest.MonkeyPa
     assert call_tool.call_count == 3  # expired
 
 
+async def test_completion_does_not_cache_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rate-limit or breaker refusal must not blank suggestions for the whole TTL."""
+    monkeypatch.setattr(prompts_module.time, "monotonic", lambda: 100.0)
+    refused = {"success": False, "error": "Rate limit exceeded.", "error_code": "RATE_LIMITED"}
+    call_tool = MagicMock(side_effect=[refused, _jobs("a1")])
+    mcp = _server(DEBUG, call_tool=call_tool)
+
+    assert (await _complete(mcp, "debug-job", "job_name", "a")).values == []
+    assert (await _complete(mcp, "debug-job", "job_name", "a")).values == ["a1"]
+    assert call_tool.call_count == 2
+
+
+async def test_refused_list_drops_cached_names_of_that_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once a live list is refused, names fetched before the refusal are not replayed."""
+    monkeypatch.setattr(prompts_module.time, "monotonic", lambda: 100.0)
+    forbidden = {"success": False, "error": "Forbidden", "error_code": "PERMISSION_DENIED"}
+    call_tool = MagicMock(side_effect=[_jobs("old-job"), forbidden, forbidden])
+    mcp = _server(DEBUG, call_tool=call_tool)
+
+    assert (await _complete(mcp, "debug-job", "job_name", "", namespace="a")).values == ["old-job"]
+    # Access revoked: a different namespace misses the cache and is refused live ...
+    assert (await _complete(mcp, "debug-job", "job_name", "", namespace="b")).values == []
+    # ... which evicts namespace "a" too, so it is asked live again and refused.
+    assert (await _complete(mcp, "debug-job", "job_name", "", namespace="a")).values == []
+    assert call_tool.call_count == 3
+
+
 async def test_completion_is_capped_at_the_protocol_limit() -> None:
     names = [f"job-{i:03d}" for i in range(150)]
     call_tool = MagicMock(return_value=_jobs(*names))
