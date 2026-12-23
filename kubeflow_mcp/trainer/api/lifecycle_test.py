@@ -459,6 +459,8 @@ class TestUpdateTrainingJob:
         assert result["success"] is True
         assert result["data"]["action"] == "suspend"
         assert "suspended" in result["data"]["message"]
+        # The status get_training_job and wait_for_training report from now on (#836).
+        assert result["data"]["status"] == "Suspended"
         mock_api.patch_namespaced_custom_object.assert_called_once_with(
             group=trainer_constants.GROUP,
             version=trainer_constants.VERSION,
@@ -484,6 +486,8 @@ class TestUpdateTrainingJob:
         assert result["success"] is True
         assert result["data"]["action"] == "resume"
         assert "resumed" in result["data"]["message"]
+        # Unknown until the controller restarts the job (or Kueue admits it).
+        assert "status" not in result["data"]
         mock_api.patch_namespaced_custom_object.assert_called_once_with(
             group=trainer_constants.GROUP,
             version=trainer_constants.VERSION,

@@ -51,7 +51,7 @@ class TestJobStatusFilterAliases:
         assert _JOB_STATUS_FILTER_ALIASES["Succeeded"] == "Complete"
 
 
-@pytest.mark.parametrize("status", ["", "INVALID_STATUS", "completed", "Suspended"])
+@pytest.mark.parametrize("status", ["", "INVALID_STATUS", "completed", "suspended"])
 def test_list_training_jobs_rejects_invalid_status_before_sdk_call(status):
     with patch(
         "kubeflow_mcp.trainer.api.discovery.get_trainer_client_for_namespace"
@@ -67,7 +67,7 @@ def test_list_training_jobs_invalid_status_lists_supported_values():
 
     error = verify_tool_error(result, error_code=ErrorCode.VALIDATION_ERROR)
     assert error["details"] == {
-        "supported_statuses": ["Complete", "Created", "Failed", "Running"],
+        "supported_statuses": ["Complete", "Created", "Failed", "Running", "Suspended"],
         "aliases": {"Succeeded": "Complete"},
     }
 
@@ -250,6 +250,42 @@ def test_discovery_uses_reconciled_status_for_details_and_filters(_ns, mock_clie
     listing = list_training_jobs(status="Running", namespace="workloads")
     assert listing["data"]["total"] == 1
     assert listing["data"]["jobs"][0]["status"] == "Running"
+
+
+@patch("kubeflow_mcp.common.utils.get_custom_objects_api")
+@patch("kubeflow_mcp.trainer.api.discovery.get_trainer_client_for_namespace")
+@patch("kubeflow_mcp.trainer.api.discovery.check_namespace_allowed", return_value=None)
+def test_discovery_reports_and_filters_suspended_jobs(_ns, mock_client_fn, mock_api_fn):
+    """Regression for #836: a suspended job was reported as ``Created`` and the
+    ``Suspended`` filter was rejected."""
+    suspended = SimpleNamespace(
+        name="paused-job", status="Created", num_nodes=2, runtime=None, steps=[]
+    )
+    pending = SimpleNamespace(name="new-job", status="Created", num_nodes=2, runtime=None, steps=[])
+    crs = {
+        "paused-job": {
+            "spec": {"suspend": True},
+            "status": {"conditions": [{"type": "Suspended", "status": "True"}]},
+        },
+        "new-job": {"spec": {}, "status": {}},
+    }
+    mock_client_fn.return_value.get_job.return_value = suspended
+    mock_client_fn.return_value.list_jobs.return_value = [suspended, pending]
+    mock_api_fn.return_value.get_namespaced_custom_object.side_effect = lambda **kw: crs[kw["name"]]
+
+    with patch.object(discovery, "get_training_pod_diagnostics", return_value={}):
+        details = verify_tool_success(get_training_job("paused-job", namespace="workloads"))
+    assert details["status"] == "Suspended"
+    assert details["next_steps"] == [
+        "get_training_events(name='paused-job') — check if scheduling or suspended"
+    ]
+
+    listing = verify_tool_success(list_training_jobs(status="Suspended", namespace="workloads"))
+    assert [job["name"] for job in listing["jobs"]] == ["paused-job"]
+    assert listing["jobs"][0]["status"] == "Suspended"
+
+    created = verify_tool_success(list_training_jobs(status="Created", namespace="workloads"))
+    assert [job["name"] for job in created["jobs"]] == ["new-job"]
 
 
 def test_get_training_job_not_found(mock_trainer_client):
@@ -869,7 +905,16 @@ def _get_job(job):
         patch("kubeflow_mcp.trainer.api.discovery.get_trainer_client_for_namespace") as client,
     ):
         client.return_value.get_job.return_value = job
-        return get_training_job(name="job-a")
+
+        # A Created job is checked against its TrainJob for suspension.
+        with (
+            patch(
+                "kubeflow_mcp.common.utils.get_trainer_effective_namespace", return_value="default"
+            ),
+            patch("kubeflow_mcp.common.utils.get_custom_objects_api") as api,
+        ):
+            api.return_value.get_namespaced_custom_object.return_value = {"spec": {}, "status": {}}
+            return get_training_job(name="job-a")
 
 
 def test_get_training_job_reports_steps_sorted_with_summary():
@@ -1085,7 +1130,9 @@ def test_job_details_include_pod_diagnostics():
             "kubeflow_mcp.trainer.api.discovery.get_training_pod_diagnostics",
             return_value=diagnostics,
         ) as read,
+        patch("kubeflow_mcp.common.utils.get_custom_objects_api") as api,
     ):
+        api.return_value.get_namespaced_custom_object.return_value = {"spec": {}, "status": {}}
         result = get_training_job("job-a", namespace="workloads")
     assert result["data"]["pods"] == diagnostics["pods"]
     assert result["data"]["blocking_reasons"] == ["Unschedulable"]

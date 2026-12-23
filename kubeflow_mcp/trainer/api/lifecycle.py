@@ -159,7 +159,8 @@ def update_training_job(
         confirmed: Set ``True`` to update. ``False`` returns a preview.
 
     Returns:
-        dict: Response containing ``job``, ``namespace``, ``action``, ``message``.
+        dict: Response containing ``job``, ``namespace``, ``action``, ``message``,
+        and, after a suspend, ``status`` (``Suspended``).
 
     Raises:
         ToolError: If job not found or invalid action.
@@ -210,14 +211,17 @@ def update_training_job(
         )
 
         past = "suspended" if action == "suspend" else "resumed"
-        return ToolResponse(
-            data={
-                "job": name,
-                "namespace": ns,
-                "action": action,
-                "message": f"Training job '{name}' {past}",
-            }
-        ).model_dump()
+        data = {
+            "job": name,
+            "namespace": ns,
+            "action": action,
+            "message": f"Training job '{name}' {past}",
+        }
+        # A resumed job's status is unknown until the controller restarts it (or Kueue
+        # admits it), so only a suspend reports one.
+        if action == "suspend":
+            data["status"] = mcp_utils.TRAINJOB_SUSPENDED
+        return ToolResponse(data=data).model_dump()
 
     except Exception as e:
         logger.warning("update_training_job(%s, %s) failed: %s", name, action, e, exc_info=True)

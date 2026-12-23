@@ -534,7 +534,7 @@ async def test_e2e_job_lifecycle(mcp_session: ClientSession) -> None:
         assert suspend_resp.get("data", {}).get("action") == "suspend"
         assert "suspended" in suspend_resp.get("data", {}).get("message", "")
 
-        # Verify job is accessible (suspended jobs show status 'Created' in the API, known controller behavior)
+        # Verify job is accessible after the suspend
         get_resp = await _call_tool(
             mcp_session,
             "get_training_job",
