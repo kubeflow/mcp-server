@@ -601,6 +601,14 @@ class TestPerCallerRateLimit:
         assert self._call_as(monkeypatch, "alice")["error_code"] == "RATE_LIMITED"
         assert self._call_as(monkeypatch, "bob")["success"] is True
 
+    def test_fractional_rate_without_capacity_still_allows_a_call(self, monkeypatch):
+        from kubeflow_mcp.core import server as server_mod
+
+        # Capacity used to default to the rate (0.5), below the one token a call takes.
+        server_mod.configure_resilience(100.0, 100.0, per_caller_rate_limit=0.5)
+        assert self._call_as(monkeypatch, "alice")["success"] is True
+        assert self._call_as(monkeypatch, "alice")["error_code"] == "RATE_LIMITED"
+
     def test_without_a_verified_caller_only_the_global_bucket_applies(self, monkeypatch):
         from kubeflow_mcp.core import server as server_mod
 

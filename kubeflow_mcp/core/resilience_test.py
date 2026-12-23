@@ -547,7 +547,7 @@ class TestCallerRateLimiter:
         assert set(limiter._buckets) == {"alice", "carol"}
         assert limiter.acquire("bob") is True  # back with a full bucket
 
-    @pytest.mark.parametrize(("rate", "capacity"), [(0.0, 1.0), (1.0, 0.0)])
+    @pytest.mark.parametrize(("rate", "capacity"), [(0.0, 1.0), (1.0, 0.0), (0.5, 0.5)])
     def test_rejects_non_positive_configuration(self, rate, capacity):
         with pytest.raises(ValueError):
             CallerRateLimiter(rate=rate, capacity=capacity)

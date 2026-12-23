@@ -222,6 +222,15 @@ def test_per_caller_rate_limit_from_file_and_env(tmp_path):
     )
 
 
+def test_per_caller_rate_capacity_below_one_is_rejected(tmp_path):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        yaml.dump({"resilience": {"per_caller_rate_limit": 0.5, "per_caller_rate_capacity": 0.5}})
+    )
+    with pytest.raises(ValueError):
+        load_config(config_path=config_file)
+
+
 @pytest.mark.parametrize("value", [0, -1])
 def test_non_positive_per_caller_rate_limit_is_rejected(tmp_path, value):
     config_file = tmp_path / "config.yaml"

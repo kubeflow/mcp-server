@@ -349,6 +349,9 @@ class CallerRateLimiter:
 
     def __init__(self, rate: float, capacity: float, max_callers: int = 10_000) -> None:
         RateLimiter(rate=rate, capacity=capacity)  # validate like the global bucket
+        if capacity < 1:
+            # acquire() takes one whole token, so a smaller bucket refuses every call.
+            raise ValueError(f"capacity must be at least 1, got {capacity}")
         self.rate = rate
         self.capacity = capacity
         self.max_callers = max_callers

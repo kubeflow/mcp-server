@@ -142,12 +142,12 @@ class ResilienceConfig(BaseModel):
     rate_limit: float = Field(default=10.0, gt=0, description="Requests/second refill rate")
     rate_capacity: float = Field(default=20.0, gt=0, description="Max burst capacity")
     # Per caller (verified token's ``sub``), checked before the global bucket. Off when
-    # unset; capacity defaults to the rate (one second of burst).
+    # unset; capacity defaults to the rate (one second of burst), but at least one token.
     per_caller_rate_limit: float | None = Field(
         default=None, gt=0, description="Requests/second refill rate for each caller"
     )
     per_caller_rate_capacity: float | None = Field(
-        default=None, gt=0, description="Max burst capacity for each caller"
+        default=None, ge=1.0, description="Max burst capacity for each caller (at least 1)"
     )
     cb_failure_threshold: int = Field(default=5, gt=0, description="Failures before circuit opens")
     cb_recovery_timeout: float = Field(

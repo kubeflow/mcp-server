@@ -89,12 +89,18 @@ def configure_resilience(
     """Initialize the rate limiters from config. Called once at startup.
 
     With ``per_caller_rate_limit`` each verified caller also gets a bucket of their own,
-    checked first; ``per_caller_rate_capacity`` defaults to the rate.
+    checked first; ``per_caller_rate_capacity`` defaults to the rate, but at least one
+    token, so a fractional rate still lets each caller make a call.
     """
     global _rate_limiter, _caller_rate_limiter
     _rate_limiter = RateLimiter(rate=rate_limit, capacity=rate_capacity)
     _caller_rate_limiter = (
-        CallerRateLimiter(per_caller_rate_limit, per_caller_rate_capacity or per_caller_rate_limit)
+        CallerRateLimiter(
+            per_caller_rate_limit,
+            per_caller_rate_capacity
+            if per_caller_rate_capacity is not None
+            else max(per_caller_rate_limit, 1.0),
+        )
         if per_caller_rate_limit is not None
         else None
     )
