@@ -92,18 +92,16 @@ def _find_controller_pod(namespace: str | None = None):
     2. KUBEFLOW_MCP_CONTROLLER_NAMESPACE env var / config file
     3. Scan default namespaces: kubeflow, kubeflow-system
 
-    If no pod is found and any lookup failed, the last error is raised instead of
-    reporting the pod as missing: a failed search is not evidence of absence.
+    A config that cannot be read stops the search: scanning the default namespaces
+    would return a controller the caller did not ask for, and reporting the pod as
+    missing would hide the config failure. The default scan applies only when the
+    config loads and simply has no namespace override.
+
+    If a lookup itself failed, the last error is raised instead of reporting the pod
+    as missing: a failed search is not evidence of absence.
     """
     core = mcp_utils.get_core_v1_api()
-    config_error: ControllerNamespaceConfigError | None = None
-    try:
-        configured_ns = namespace or _get_controller_namespace()
-    except ControllerNamespaceConfigError as e:
-        # Keep scanning, so a controller that is really in a default namespace is
-        # still found, but do not report it as missing when nothing turns up.
-        config_error = e
-        configured_ns = None
+    configured_ns = namespace or _get_controller_namespace()
     namespaces = [configured_ns] if configured_ns else _DEFAULT_CONTROLLER_NAMESPACES
 
     last_error: Exception | None = None
@@ -122,9 +120,6 @@ def _find_controller_pod(namespace: str | None = None):
 
     if last_error is not None:
         raise last_error
-
-    if config_error is not None:
-        raise config_error
 
     searched = configured_ns or ", ".join(_DEFAULT_CONTROLLER_NAMESPACES)
     return None, searched, core

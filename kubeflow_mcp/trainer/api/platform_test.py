@@ -38,6 +38,8 @@ from kubeflow_mcp.common import utils as mcp_utils
 from kubeflow_mcp.conftest import create_mock_trainjob, verify_tool_error, verify_tool_success
 from kubeflow_mcp.core.policy import get_allowed_tools
 from kubeflow_mcp.trainer.api.platform import (
+    ControllerNamespaceConfigError,
+    _find_controller_pod,
     create_runtime,
     delete_runtime,
     inspect_controller,
@@ -895,15 +897,53 @@ def test_inspect_controller_reports_config_failure_instead_of_missing_pod(
     error = verify_tool_error(result, error_code=KUBERNETES_ERROR)
     assert "config" in error["error"].lower()
     assert "No controller pod found" not in error["error"]
+    # Discovery stops at the config failure instead of scanning the default namespaces.
+    mock_k8s_apis["core_v1"].list_namespaced_pod.assert_not_called()
 
 
-def test_inspect_controller_still_finds_pod_when_config_fails(mock_k8s_apis, monkeypatch):
-    """A broken config must not stop a controller that is in a default namespace."""
+def test_find_controller_pod_raises_config_error_without_scanning(mock_k8s_apis, monkeypatch):
+    """The config failure leaves _find_controller_pod directly, not after a scan."""
     monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
     monkeypatch.setattr(
         "kubeflow_mcp.core.config.load_config",
         MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
     )
+
+    with pytest.raises(ControllerNamespaceConfigError):
+        _find_controller_pod()
+
+    mock_k8s_apis["core_v1"].list_namespaced_pod.assert_not_called()
+
+
+def test_inspect_controller_stops_discovery_when_config_fails(mock_k8s_apis, monkeypatch):
+    """A controller in a default namespace is not used when the config cannot be read."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "kubeflow_mcp.core.config.load_config",
+        MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
+    )
+    pod = MagicMock()
+    pod.metadata.name = "kubeflow-trainer-controller-manager-abc"
+    pod.metadata.namespace = "kubeflow"
+    pod.status.phase = "Running"
+    mock_k8s_apis["core_v1"].list_namespaced_pod.return_value = MagicMock(items=[pod])
+    mock_k8s_apis["core_v1"].read_namespaced_pod_log.return_value = "controller log line"
+
+    result = inspect_controller()
+
+    error = verify_tool_error(result, error_code=KUBERNETES_ERROR)
+    assert "config" in error["error"].lower()
+    mock_k8s_apis["core_v1"].read_namespaced_pod_log.assert_not_called()
+
+
+def test_inspect_controller_scans_defaults_when_config_loads_without_override(
+    mock_k8s_apis, monkeypatch
+):
+    """A config that loads and sets no namespace keeps the default discovery."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    cfg = MagicMock()
+    cfg.trainer.controller_namespace = None
+    monkeypatch.setattr("kubeflow_mcp.core.config.load_config", lambda: cfg)
     pod = MagicMock()
     pod.metadata.name = "kubeflow-trainer-controller-manager-abc"
     pod.metadata.namespace = "kubeflow"
