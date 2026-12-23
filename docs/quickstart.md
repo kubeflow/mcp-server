@@ -247,8 +247,8 @@ whose `nbf` or `iat` is in the future are rejected (60 seconds of clock skew is 
 
 For a defence-in-depth setup, place the server behind an authenticating reverse proxy with TLS in
 addition to the built-in token/JWT check. See
-[ARCHITECTURE.md — HTTP Transport](../ARCHITECTURE.md#2-http-transport--authentication) for the
-full threat model.
+[ARCHITECTURE.md — Security Model](../ARCHITECTURE.md#security-model) for the security boundaries
+and runtime controls.
 
 ### DNS rebinding protection
 
@@ -285,8 +285,8 @@ before starting the server locally.
 ### Minimum RBAC
 
 The server needs read access to nodes, namespaces, and the Trainer CRD to function, plus TrainJob
-lifecycle permissions for write personas. The full `ClusterRole` YAML is in
-[ARCHITECTURE.md — RBAC Configuration](../ARCHITECTURE.md#rbac-configuration).
+lifecycle permissions for write personas. The example [Kubernetes deployment](../examples/kubernetes/README.md#what-gets-created)
+documents the included ServiceAccount and RBAC resources.
 
 For a quick connectivity check, the `health_check` tool probes `list_namespace` — if Kubernetes is
 unreachable it returns `"status": "degraded"`.
@@ -390,7 +390,7 @@ For GPU memory sizing, batch size guidance, and additional scheduling parameters
 ## Next Steps
 
 - [README](../README.md) — full CLI reference, env var table, tool list, observability setup
-- [ARCHITECTURE.md](../ARCHITECTURE.md) — security model, trust boundaries, RBAC YAML, hardening checklist
+- [ARCHITECTURE.md](../ARCHITECTURE.md) — current architecture and security boundaries
 - [examples/kubernetes/](../examples/kubernetes/) — complete in-cluster deployment with manifests
 - [CONTRIBUTING.md](../CONTRIBUTING.md) — development workflow, running tests, adding a new client module
 - [Kubeflow Slack](https://www.kubeflow.org/docs/about/community/#kubeflow-slack-channels) — [#kubeflow-mcp-server](https://app.slack.com/client/T08PSQ7BQ/C0BSRBPNDHP) for questions
