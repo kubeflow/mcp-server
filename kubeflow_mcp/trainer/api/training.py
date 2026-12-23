@@ -282,27 +282,45 @@ def _uncalled_train_call(script: str, func_args: dict[str, Any] | None = None) -
 
 
 def _has_train_call(nodes: list[ast.stmt]) -> bool:
-    """Return True when the script runs ``train`` itself, directly or through other code.
+    """Return True when the script runs its ``train()`` itself.
 
-    Follows the functions and classes that module-level code uses, such as ``main()``:
-    code that nothing uses never runs. Handing ``train`` on counts too, as in
-    ``fire.Fire(train)``, but a parameter or variable of the same name does not.
+    Follows the functions that module-level code calls, such as ``main()``, or passes to a
+    call, as in ``fire.Fire(train)``. Anything else counts as not called, also a call from a
+    method: training twice is better than a job that succeeds without training.
     """
-    kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-    definitions = {node.name: node for node in nodes if isinstance(node, kinds)}
-    # A decorator such as ``@app.command()`` can run a function that nothing calls by name.
-    pending = [node for node in nodes if not isinstance(node, kinds) or node.decorator_list]
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    pending: list[ast.Module | ast.FunctionDef | ast.AsyncFunctionDef] = [
+        ast.Module(body=nodes, type_ignores=[])
+    ]
     while pending:
-        node = pending.pop()
-        names = [child for child in ast.walk(node) if isinstance(child, ast.Name)]
-        used = {name.id for name in names if isinstance(name.ctx, ast.Load)}
-        if isinstance(node, kinds):
-            used -= {name.id for name in names if not isinstance(name.ctx, ast.Load)}
-            used -= {child.arg for child in ast.walk(node) if isinstance(child, ast.arg)}
+        scope = pending.pop()
+        code: list[ast.AST] = list(scope.body)
+        for node in code:  # grows while it is read
+            # The code inside a function or class does not run with the code around it.
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions[node.name] = node
+            elif not isinstance(node, ast.ClassDef):
+                code.extend(ast.iter_child_nodes(node))
+        used = {name for node in code if isinstance(node, ast.Call) for name in _names_run(node)}
+        if not isinstance(scope, ast.Module):
+            # A parameter or a variable of the same name is not the function.
+            used -= {arg.arg for arg in ast.walk(scope.args) if isinstance(arg, ast.arg)}
+            used -= {n.id for n in code if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
         if "train" in used:
             return True
-        pending += [definitions.pop(name) for name in used & definitions.keys()]
+        pending += [functions.pop(name) for name in sorted(used & functions.keys())]
     return False
+
+
+def _names_run(call: ast.Call) -> set[str]:
+    """Names of the functions a call may run: the called one and those passed to it."""
+    called = call.func
+    parts = [called, getattr(called, "value", None)]  # train() and train.remote()
+    # Printing or logging a function does not run it.
+    name = getattr(called, "attr", getattr(called, "id", None))
+    if name not in {"print", "debug", "info", "warning", "error"}:
+        parts += [*call.args, *(keyword.value for keyword in call.keywords)]
+    return {part.id for part in parts if isinstance(part, ast.Name)}
 
 
 def _has_required_params(
