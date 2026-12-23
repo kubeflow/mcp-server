@@ -51,6 +51,7 @@ kubeflow_mcp/                    # Main Python package (unit tests co-located as
 │   ├── middleware.py            # Audit identity ContextVars
 │   ├── config.py                # Config precedence (CLI > env > file)
 │   ├── logging.py               # Structured logging
+│   ├── prompts.py               # MCP prompt registration and argument completion
 │   └── resources.py             # MCP resource registration
 ├── trainer/                     # Trainer client (implemented)
 │   ├── api/                     # Tools by phase (planning, discovery, …)
@@ -65,8 +66,8 @@ kubeflow_mcp/                    # Main Python package (unit tests co-located as
 
 - **Plugin clients**: Every client module exports `TOOLS`. The implemented `trainer` client also
  exports `CLIENT_TOOL_DESCRIPTIONS`, `CLIENT_TOOL_ANNOTATIONS`, `INSTRUCTION_SECTIONS`,
- and `CLIENT_RESOURCES`, as does the `optimizer` client; `hub` is currently a stub. `core/server.py`
- loads selected clients dynamically.
+ and `CLIENT_RESOURCES`, as does the `optimizer` client; `trainer` also exports the optional
+ `CLIENT_PROMPTS`. `hub` is currently a stub. `core/server.py` loads selected clients dynamically.
 - **Workflow phases**: Plan → Discover → Train → Monitor → Lifecycle / Platform / Health.
 - **Confirm gate**: All mutating tools must preview when `confirmed=False` and execute only with
   `confirmed=True`.

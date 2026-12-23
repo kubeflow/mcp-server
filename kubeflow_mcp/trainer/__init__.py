@@ -21,6 +21,7 @@ Structure mirrors kubeflow/trainer/:
 """
 
 from kubeflow_mcp.common.constants import KUBEFLOW_SDK_VERSION_SPEC
+from kubeflow_mcp.core.prompts import ClientPrompt, CompletionSource, PromptArg
 from kubeflow_mcp.trainer.api.discovery import (
     get_runtime,
     get_training_job,
@@ -409,12 +410,117 @@ PLATFORM ADMINISTRATION:
 }
 
 
+# ─── Prompts (owned by this client module) ─────────────────────────────────
+# User-invoked entry points into the workflows above. The steps stay short:
+# reference content is embedded from CLIENT_RESOURCES, never copied here.
+
+CLIENT_PROMPTS: list[ClientPrompt] = [
+    ClientPrompt(
+        name="fine-tune",
+        title="Fine-tune a model",
+        description=(
+            "Fine-tune a HuggingFace model with LoRA: pre-flight checks, runtime choice, "
+            "then a preview you approve before anything is submitted."
+        ),
+        tools=(
+            "pre_flight",
+            "estimate_resources",
+            "list_runtimes",
+            "fine_tune",
+            "get_training_job",
+        ),
+        arguments=(
+            PromptArg(
+                "model",
+                "HuggingFace model ID without hf://, e.g. Qwen/Qwen2.5-1.5B-Instruct.",
+                required=True,
+            ),
+            PromptArg(
+                "dataset",
+                "HuggingFace dataset ID without hf://, e.g. tatsu-lab/alpaca.",
+                required=True,
+            ),
+            PromptArg(
+                "runtime",
+                "ClusterTrainingRuntime to use. Leave empty to choose one from list_runtimes().",
+                default=(
+                    "choose the torchtune runtime that matches the model family "
+                    "(runtime names encode it, so a llama runtime fails on a qwen model)"
+                ),
+                complete=CompletionSource(tool="list_runtimes", items="runtimes"),
+            ),
+        ),
+        template="""\
+Fine-tune the HuggingFace model {model} on the dataset {dataset} with Kubeflow Trainer.
+Work through these steps in order and stop at the first blocker.
+
+1. pre_flight(model="{model}") checks compatibility, cluster GPUs, the model's memory \
+estimate and the installed runtimes in one call. If it reports blockers, or gpu_total is \
+0, stop and tell me what is missing: fine_tune needs GPUs.
+2. If pre_flight could not size the model, call estimate_resources(model="{model}").
+3. list_runtimes() and confirm the runtime exists. Runtime: {runtime}.
+4. fine_tune(model="hf://{model}", dataset="hf://{dataset}", runtime=<runtime>, \
+confirmed=False) returns a preview. Show it to me and wait for my approval.
+5. Only after I approve, repeat the same call with confirmed=True.
+6. get_training_job(name=<job name>) to confirm that the pods are scheduled.
+
+If pre_flight reports platform=openshift, read trainer://guides/platform-fixes before \
+step 4.""",
+    ),
+    ClientPrompt(
+        name="debug-failed-job",
+        title="Debug a training job",
+        description=(
+            "Find the root cause of a failed or stuck TrainJob from its status, events and "
+            "logs, using the troubleshooting guide. Read-only: changes nothing."
+        ),
+        tools=(
+            "list_training_jobs",
+            "get_training_job",
+            "get_training_events",
+            "get_training_logs",
+        ),
+        arguments=(
+            PromptArg(
+                "job_name",
+                "TrainJob name.",
+                required=True,
+                complete=CompletionSource(
+                    tool="list_training_jobs", items="jobs", context=("namespace",)
+                ),
+            ),
+            PromptArg(
+                "namespace",
+                "Namespace of the job. Leave empty for the kubeconfig default.",
+                default="the kubeconfig default",
+            ),
+        ),
+        resources=("trainer://guides/troubleshooting",),
+        template="""\
+Find out why the training job {job_name} failed or is stuck, and propose a fix.
+Namespace: {namespace}. Pass it as namespace= to each call below unless it is the default.
+
+1. get_training_job(name="{job_name}") reports the status, each step's pods, restarts, \
+termination reasons and blocking_reasons. Start from the first failed step. If the job \
+is not found, list_training_jobs() shows the jobs that exist.
+2. get_training_events(name="{job_name}") shows scheduling, image pull and quota \
+problems. Use it when pods are Pending or never started.
+3. get_training_logs(name="{job_name}") shows the trainer output with detected failure \
+patterns. For a failed step other than node-0, pass step=<that step>.
+4. Match what you found against the troubleshooting guide below, then tell me the root \
+cause, the evidence and the fix. Do not delete, resubmit or change anything without \
+asking me first.""",
+    ),
+]
+
+
 __all__ = [
     "MODULE_INFO",
     "TOOLS",
     "CLIENT_TOOL_DESCRIPTIONS",
     "CLIENT_TOOL_ANNOTATIONS",
     "CLIENT_RESOURCES",
+    "CLIENT_PROMPTS",
     "INSTRUCTION_SECTIONS",
     "SECTION_ORDER",
     "PHASE_TO_SECTION",

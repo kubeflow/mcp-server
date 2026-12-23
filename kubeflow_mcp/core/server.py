@@ -54,6 +54,7 @@ from kubeflow_mcp.core.policy import (
     get_effective_persona,
     is_read_only,
 )
+from kubeflow_mcp.core.prompts import register_prompts
 from kubeflow_mcp.core.resilience import RateLimiter, get_breaker
 from kubeflow_mcp.core.resources import register_resources
 from kubeflow_mcp.core.security import mask_sensitive_data
@@ -601,5 +602,15 @@ def create_server(  # noqa: C901
     # Register MCP resources from client modules (all resources, always)
     resources_ready = register_resources(mcp, loaded_modules)
     register_probe_routes(mcp, is_ready=clients_ready and resources_ready)
+
+    # Register MCP prompts from client modules: only those whose tools all survived
+    # the filters above. Argument completion runs those tools through _audit_wrap.
+    register_prompts(
+        mcp,
+        loaded_modules,
+        final_allowed,
+        call_tool=lambda name, **kwargs: _audit_wrap(tools_by_name[name])(**kwargs),
+        suffix=_DYNAMIC_MODE_TOOL_ACCESS.get(mode, ""),
+    )
 
     return mcp
