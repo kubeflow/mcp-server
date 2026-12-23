@@ -389,12 +389,23 @@ class _PipelineCodeChecker:
         )
 
     def _is_typed_call(self, node: ast.Call) -> bool:
-        """``NamedTuple("Outputs", [("x", float)])`` or ``InputPath("Dataset")``."""
+        """Annotation calls: NamedTuple, and InputPath / OutputPath with a string or a type.
+
+        ``NamedTuple("Outputs", [("x", float)])``, ``InputPath("Dataset")``, ``OutputPath(str)``.
+        Types inside the call go through ``check_annotation``.
+        """
         name = (self.qualified(node.func) or "").rsplit(".", 1)[-1]
         if node.keywords or not node.args:
             return False
         if name in ("InputPath", "OutputPath"):
-            return len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+            if len(node.args) != 1:
+                return False
+            arg = node.args[0]
+            if isinstance(arg, ast.Constant):
+                return isinstance(arg.value, str)
+            # The argument is a type, such as str or Dataset: check it like any annotation.
+            self.check_annotation(arg, name)
+            return True
         if name != "NamedTuple" or len(node.args) != 2:
             return False
         if not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[1], ast.List):
