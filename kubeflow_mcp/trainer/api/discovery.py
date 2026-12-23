@@ -23,7 +23,13 @@ from typing import Any
 from kubeflow.trainer.constants import constants as trainer_constants
 
 from kubeflow_mcp.common.constants import TOOL_PHASES, ErrorCode
-from kubeflow_mcp.common.types import ToolError, ToolResponse, exception_details, is_k8s_not_found
+from kubeflow_mcp.common.types import (
+    ToolError,
+    ToolResponse,
+    exception_details,
+    is_k8s_forbidden,
+    is_k8s_not_found,
+)
 from kubeflow_mcp.common.utils import (
     get_core_v1_api,
     get_custom_objects_api,
@@ -155,7 +161,8 @@ def list_training_jobs(
     Returns:
         dict: Response containing:
 
-        - ``jobs`` (list): List of jobs with ``name``, ``status``, ``runtime``, and ``created_at``
+        - ``jobs`` (list): Matching jobs newest-first by ``created_at`` (jobs without a
+          creation time last), each with ``name``, ``status``, ``runtime`` and ``created_at``
         - ``total`` (int): Total matching jobs
         - ``returned`` (int): Number of jobs included in the response
         - ``has_more`` (bool): Whether matching jobs were omitted by ``limit``
@@ -224,6 +231,15 @@ def list_training_jobs(
         if normalized_status is not None:
             job_list = [j for j in job_list if j.get("status") == normalized_status]
 
+        # Kubernetes lists custom objects by name, so without ordering ``limit`` would
+        # keep an arbitrary name-ordered page and drop the most recent jobs. Sort
+        # newest-first before truncating; jobs without a creation time sort last.
+        # (Same reasoning as get_training_events in #439 and health.py log tailing.)
+        job_list.sort(
+            key=lambda j: (j["created_at"] is not None, j["created_at"] or ""),
+            reverse=True,
+        )
+
         truncated_jobs = job_list[:limit]
         return ToolResponse(
             data={
@@ -237,7 +253,7 @@ def list_training_jobs(
     except Exception as e:
         return ToolError(
             error=str(e),
-            error_code=ErrorCode.SDK_ERROR,
+            error_code=ErrorCode.PERMISSION_DENIED if is_k8s_forbidden(e) else ErrorCode.SDK_ERROR,
             details=exception_details(e),
         ).model_dump()
 
@@ -332,7 +348,7 @@ def get_training_job(name: str, namespace: str | None = None) -> dict[str, Any]:
             ).model_dump()
         return ToolError(
             error=str(e),
-            error_code=ErrorCode.SDK_ERROR,
+            error_code=ErrorCode.PERMISSION_DENIED if is_k8s_forbidden(e) else ErrorCode.SDK_ERROR,
             details=exception_details(e),
         ).model_dump()
 
@@ -372,7 +388,7 @@ def list_runtimes() -> dict[str, Any]:
     except Exception as e:
         return ToolError(
             error=str(e),
-            error_code=ErrorCode.SDK_ERROR,
+            error_code=ErrorCode.PERMISSION_DENIED if is_k8s_forbidden(e) else ErrorCode.SDK_ERROR,
             details=exception_details(e),
         ).model_dump()
 
@@ -540,7 +556,7 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
         packages = []
         for line in logs.strip().splitlines():
             parts = line.split()
-            if len(parts) >= 2 and parts[0] not in ("Package", "---"):
+            if len(parts) >= 2 and parts[0] != "Package" and parts[0].strip("-"):
                 packages.append({"name": parts[0], "version": parts[1]})
         return {"packages": packages, "total": len(packages)}
 
@@ -644,6 +660,6 @@ def get_runtime(name: str, include_packages: bool = False) -> dict[str, Any]:
             ).model_dump()
         return ToolError(
             error=str(e),
-            error_code=ErrorCode.SDK_ERROR,
+            error_code=ErrorCode.PERMISSION_DENIED if is_k8s_forbidden(e) else ErrorCode.SDK_ERROR,
             details=exception_details(e),
         ).model_dump()
