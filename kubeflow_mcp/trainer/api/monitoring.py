@@ -17,7 +17,6 @@
 import codecs
 import logging
 import re
-from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -61,6 +60,11 @@ MAX_WAIT_TIMEOUT = 3600
 MIN_POLLING_INTERVAL = 1
 _TARGET_STATUS_ALIASES = {"Succeeded": "Complete"}
 _VALID_TARGET_STATUSES = frozenset({"Complete", "Failed", "Running", "Created"})
+
+_LOGS_UNVERIFIED_HINT = (
+    "No logs were retrieved and pod log availability could not be verified. "
+    "Check namespace permissions and get_training_events before inferring a cause."
+)
 
 
 def _is_pod_for_step(pod: Any, step: str) -> bool:
@@ -119,22 +123,63 @@ def _read_bounded_log_lines(response: Any) -> tuple[list[str], bool]:
             response.release_conn()
 
 
-def _collect_cursor_log_lines(
-    client: Any, name: str, step: str, namespace: str | None
-) -> tuple[list[str], bool]:
-    """Resolve the same step as the SDK, but stream its pod logs directly."""
+def _read_tail_log_lines(response: Any) -> list[str]:
+    """Read a tail_lines response, keeping only its newest MAX_LOG_BUFFER_BYTES.
+
+    tail_lines bounds the number of lines but not their length. limit_bytes is not
+    used for that: the kubelet applies it from the start of the selected tail, so it
+    would drop the newest lines, which is where a failure lands.
+    """
+    tail = bytearray()
+    try:
+        while chunk := response.read(amt=LOG_READ_CHUNK_BYTES):
+            tail += chunk
+            if len(tail) > MAX_LOG_BUFFER_BYTES:
+                del tail[:-MAX_LOG_BUFFER_BYTES]
+    finally:
+        try:
+            response.close()
+        finally:
+            response.release_conn()
+    return tail.decode("utf-8", errors="replace").splitlines()
+
+
+def _open_step_log(
+    client: Any, name: str, step: str, namespace: str | None, **read_options: Any
+) -> Any | None:
+    """Open the active log of the pod the SDK would read for this step, unread.
+
+    Returns None when the step has no pod that has started.
+    """
     for job_step in client.get_job(name=name).steps:
         if job_step.name == step and job_step.status != trainer_constants.POD_PENDING:
-            response = get_core_v1_api().read_namespaced_pod_log(
+            return get_core_v1_api().read_namespaced_pod_log(
                 name=job_step.pod_name,
                 namespace=get_trainer_effective_namespace(namespace),
                 container=re.sub(r"-\d+$", "", step),
                 follow=False,
                 _preload_content=False,
                 _request_timeout=K8S_TIMEOUT,
+                **read_options,
             )
-            return _read_bounded_log_lines(response)
-    return [], False
+    return None
+
+
+def _collect_cursor_log_lines(
+    client: Any, name: str, step: str, namespace: str | None
+) -> tuple[list[str], bool]:
+    """Resolve the same step as the SDK, but stream its pod logs directly."""
+    response = _open_step_log(client, name, step, namespace)
+    return _read_bounded_log_lines(response) if response is not None else ([], False)
+
+
+def _collect_tail_log_lines(client: Any, name: str, step: str, namespace: str | None) -> list[str]:
+    """Return the newest lines of a step's log without downloading the rest of it.
+
+    The SDK's get_job_logs(follow=False) has no tail option and loads the full log.
+    """
+    response = _open_step_log(client, name, step, namespace, tail_lines=MAX_LOG_LINES)
+    return _read_tail_log_lines(response) if response is not None else []
 
 
 def _collect_log_lines(
@@ -153,9 +198,7 @@ def _collect_log_lines(
         if log_lines or truncated:
             return log_lines, False, truncated, None
     else:
-        log_lines = list(
-            deque(client.get_job_logs(name=name, step=step, follow=False), maxlen=MAX_LOG_LINES)
-        )
+        log_lines = _collect_tail_log_lines(client, name, step, namespace)
 
     if log_lines:
         return log_lines, False, False, None
@@ -190,30 +233,25 @@ def _collect_log_lines(
             )
         for pod in matching_pods:
             try:
-                if cursor_mode:
-                    response = v1.read_namespaced_pod_log(
-                        name=pod.metadata.name,
-                        namespace=eff_ns,
-                        container=container,
-                        previous=True,
-                        tail_lines=MAX_LOG_LINES,
-                        _preload_content=False,
-                        _request_timeout=K8S_TIMEOUT,
-                    )
-                    log_lines, truncated = _read_bounded_log_lines(response)
-                    if log_lines or truncated:
-                        return log_lines, True, truncated, None
-                    continue
-                raw = v1.read_namespaced_pod_log(
+                response = v1.read_namespaced_pod_log(
                     name=pod.metadata.name,
                     namespace=eff_ns,
                     container=container,
                     previous=True,
                     tail_lines=MAX_LOG_LINES,
+                    _preload_content=False,
+                    _request_timeout=K8S_TIMEOUT,
                 )
-                if raw:
-                    log_lines.extend(raw.splitlines())
+                if cursor_mode:
+                    log_lines, truncated = _read_bounded_log_lines(response)
+                    if log_lines or truncated:
+                        return log_lines, True, truncated, None
+                    continue
+                log_lines.extend(_read_tail_log_lines(response))
             except Exception as e:
+                # 400 is the normal answer for a container that never restarted.
+                if getattr(e, "status", None) != 400:
+                    availability_hint = _LOGS_UNVERIFIED_HINT
                 logger.debug(
                     "Failed to read previous pod logs for pod %s/%s: %s",
                     eff_ns,
@@ -221,17 +259,14 @@ def _collect_log_lines(
                     e,
                 )
     except Exception as e:
-        availability_hint = (
-            "No logs were retrieved and pod log availability could not be verified. "
-            "Check namespace permissions and get_training_events before inferring a cause."
-        )
+        availability_hint = _LOGS_UNVERIFIED_HINT
         logger.debug(
             "Previous-log fallback failed for job %s (namespace=%s): %s",
             name,
             namespace,
             e,
         )
-    return log_lines, True, False, availability_hint
+    return log_lines, True, False, None if log_lines else availability_hint
 
 
 def _cursor_response(
