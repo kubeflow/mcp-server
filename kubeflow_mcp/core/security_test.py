@@ -848,7 +848,9 @@ class TestValidateImageReference:
         assert "has an invalid registry port (expected 1-65535)" in err.error
 
 
-def test_is_sensitive_key_safe_keys_comprehensive():
+def test_is_sensitive_key_safe_keys_comprehensive() -> None:
     for key in _SAFE_KEYS:
         assert is_sensitive_key(key) is False
         assert is_sensitive_key(key.upper()) is False
+    for key in ("Content-Type", "User-Agent"):
+        assert is_sensitive_key(key) is False

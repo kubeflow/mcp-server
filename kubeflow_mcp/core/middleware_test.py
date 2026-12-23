@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastmcp import Client, FastMCP
@@ -185,59 +186,68 @@ class TestAuditIdentityMiddleware:
 
         class _FaultyContext:
             @property
-            def fastmcp_context(self):
+            def fastmcp_context(self) -> Any:
                 raise RuntimeError("fastmcp_context access failed")
 
             request_context = None
 
-        mw = AuditIdentityMiddleware()
+        seen: dict[str, Any] = {}
 
-        async def call_next(_ctx):
+        async def call_next(_ctx: Any) -> str:
+            seen["request_id"] = get_mcp_request_id()
+            seen["user_id"] = get_user_id()
             return "ok"
 
+        mw = AuditIdentityMiddleware()
         result = await mw(_FaultyContext(), call_next)
         assert result == "ok"
-        assert get_mcp_request_id() is None
+        assert seen == {"request_id": None, "user_id": None}
 
     async def test_handles_exception_accessing_request_id(self) -> None:
         """Exceptions raised when reading request_id are swallowed."""
 
         class _FaultyFastMCPContext:
             @property
-            def request_id(self):
+            def request_id(self) -> Any:
                 raise RuntimeError("request_id access failed")
 
         context = SimpleNamespace(
             fastmcp_context=_FaultyFastMCPContext(),
             request_context=None,
         )
-        mw = AuditIdentityMiddleware()
+        seen: dict[str, Any] = {}
 
-        async def call_next(_ctx):
+        async def call_next(_ctx: Any) -> str:
+            seen["request_id"] = get_mcp_request_id()
+            seen["user_id"] = get_user_id()
             return "ok"
 
+        mw = AuditIdentityMiddleware()
         result = await mw(context, call_next)
         assert result == "ok"
-        assert get_mcp_request_id() is None
+        assert seen == {"request_id": None, "user_id": None}
 
     async def test_handles_exception_accessing_request_context(self) -> None:
-        """Exceptions raised when reading request_context are swallowed."""
+        """Exceptions raised when reading request_context keep request_id intact."""
 
         class _FaultyContext:
-            fastmcp_context = None
+            fastmcp_context = SimpleNamespace(request_id=7)
 
             @property
-            def request_context(self):
+            def request_context(self) -> Any:
                 raise RuntimeError("request_context access failed")
 
-        mw = AuditIdentityMiddleware()
+        seen: dict[str, Any] = {}
 
-        async def call_next(_ctx):
+        async def call_next(_ctx: Any) -> str:
+            seen["request_id"] = get_mcp_request_id()
+            seen["user_id"] = get_user_id()
             return "ok"
 
+        mw = AuditIdentityMiddleware()
         result = await mw(_FaultyContext(), call_next)
         assert result == "ok"
-        assert get_user_id() is None
+        assert seen == {"request_id": "7", "user_id": None}
 
     async def test_no_request_context_for_user_id(self) -> None:
         """When request_context is None, user_id stays None."""
