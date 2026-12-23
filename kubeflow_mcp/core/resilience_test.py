@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from kubeflow_mcp.core.resilience import (
+    CallerRateLimiter,
     CircuitBreaker,
     CircuitState,
     RateLimiter,
@@ -525,3 +526,28 @@ class TestSessionManager:
     def test_not_stale_when_empty(self):
         sm = SessionManager()
         assert sm.is_stale() is False
+
+
+# ─── CallerRateLimiter ───────────────────────────────────────────────────────
+
+
+class TestCallerRateLimiter:
+    def test_each_caller_has_their_own_budget(self):
+        limiter = CallerRateLimiter(rate=0.001, capacity=1.0)
+        assert limiter.acquire("alice") is True
+        assert limiter.acquire("alice") is False
+        assert limiter.acquire("bob") is True
+
+    def test_least_recently_seen_caller_is_dropped_past_the_cap(self):
+        limiter = CallerRateLimiter(rate=0.001, capacity=1.0, max_callers=2)
+        limiter.acquire("alice")
+        limiter.acquire("bob")
+        limiter.acquire("alice")  # alice is now the most recent, bob the oldest
+        limiter.acquire("carol")
+        assert set(limiter._buckets) == {"alice", "carol"}
+        assert limiter.acquire("bob") is True  # back with a full bucket
+
+    @pytest.mark.parametrize(("rate", "capacity"), [(0.0, 1.0), (1.0, 0.0), (0.5, 0.5)])
+    def test_rejects_non_positive_configuration(self, rate, capacity):
+        with pytest.raises(ValueError):
+            CallerRateLimiter(rate=rate, capacity=capacity)
