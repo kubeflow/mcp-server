@@ -43,7 +43,7 @@ To implement:
        ```
     3. Implement tools in api/ subdirectory
     4. Update TOOLS list below
-    5. Add MCP prompts in core/prompts.py
+    5. Optionally export CLIENT_PROMPTS (see core/prompts.py)
 
 See: docs/CONVENTIONS.md and CONTRIBUTING.md
 """

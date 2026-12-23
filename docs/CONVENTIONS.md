@@ -25,6 +25,7 @@ kubeflow_mcp/<client>/
 | `CLIENT_TOOL_DESCRIPTIONS` | First tool ships |
 | `CLIENT_TOOL_ANNOTATIONS` | First tool ships |
 | `CLIENT_RESOURCES` | When guides exist |
+| `CLIENT_PROMPTS` | Optional: user-invoked workflows (`core/prompts.py`) |
 | `INSTRUCTION_SECTIONS` | When agent workflow text exists |
 | `PHASE_TO_SECTION` | When instructions map from `TOOL_PHASES` |
 

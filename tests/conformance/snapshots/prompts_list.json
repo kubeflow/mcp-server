@@ -1,0 +1,104 @@
+{
+  "data-scientist": {
+    "completions": true,
+    "prompts": {
+      "debug-failed-job": [
+        {
+          "name": "job_name",
+          "required": true
+        },
+        {
+          "name": "namespace",
+          "required": false
+        }
+      ],
+      "fine-tune": [
+        {
+          "name": "model",
+          "required": true
+        },
+        {
+          "name": "dataset",
+          "required": true
+        },
+        {
+          "name": "runtime",
+          "required": false
+        }
+      ]
+    }
+  },
+  "ml-engineer": {
+    "completions": true,
+    "prompts": {
+      "debug-failed-job": [
+        {
+          "name": "job_name",
+          "required": true
+        },
+        {
+          "name": "namespace",
+          "required": false
+        }
+      ],
+      "fine-tune": [
+        {
+          "name": "model",
+          "required": true
+        },
+        {
+          "name": "dataset",
+          "required": true
+        },
+        {
+          "name": "runtime",
+          "required": false
+        }
+      ]
+    }
+  },
+  "platform-admin": {
+    "completions": true,
+    "prompts": {
+      "debug-failed-job": [
+        {
+          "name": "job_name",
+          "required": true
+        },
+        {
+          "name": "namespace",
+          "required": false
+        }
+      ],
+      "fine-tune": [
+        {
+          "name": "model",
+          "required": true
+        },
+        {
+          "name": "dataset",
+          "required": true
+        },
+        {
+          "name": "runtime",
+          "required": false
+        }
+      ]
+    }
+  },
+  "readonly": {
+    "completions": true,
+    "prompts": {
+      "debug-failed-job": [
+        {
+          "name": "job_name",
+          "required": true
+        },
+        {
+          "name": "namespace",
+          "required": false
+        }
+      ]
+    }
+  }
+}

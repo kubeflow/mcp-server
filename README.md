@@ -126,6 +126,17 @@ Agent → fine_tune(..., confirmed=True)             # TrainJob "train-gemma-abc
 Agent → get_training_logs("train-gemma-abc")       # Streams training progress
 ```
 
+### Prompts
+
+The guided workflows are also MCP prompts, which most clients offer as slash commands.
+Arguments complete from the cluster as you type. A prompt is listed only when the persona
+and policy allow every tool it uses.
+
+| Prompt | Arguments | Workflow |
+|--------|-----------|----------|
+| `fine-tune` | `model`, `dataset`, `runtime` (completes) | `pre_flight` → `list_runtimes` → `fine_tune` preview → approval → submit |
+| `debug-failed-job` | `job_name` (completes), `namespace` | `get_training_job` → `get_training_events` → `get_training_logs`, with the troubleshooting guide embedded |
+
 ## Agent Skills
 
 [Agent Skills catalog](docs/skills/catalog.md): a skeleton for independently released skill

@@ -16,7 +16,7 @@
 #     tools that return images/audio/progress, etc.). kubeflow-mcp exposes real
 #     Kubeflow tools instead, so these fixture-driven scenarios can never pass.
 #   - A few exercise MCP capabilities this server does not advertise
-#     (completions, sampling, elicitation).
+#     (sampling, elicitation).
 #
 # Note: dns-rebinding-protection is intentionally NOT baselined — this server
 # enforces Host/Origin validation (see kubeflow_mcp/core/transport_security.py),
@@ -24,8 +24,6 @@
 
 server:
   # --- Capabilities not advertised by this server ---
-  # Completions capability is not implemented (JSON-RPC -32601 Method not found).
-  - completion-complete
   # Server never issues sampling requests from within a tool call.
   - tools-call-sampling
   # Server never issues elicitation requests from within a tool call.
