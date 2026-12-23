@@ -45,9 +45,9 @@ Fix timelines depend on severity: critical — ASAP, high — 2 weeks, medium �
 
 ## Security Model
 
-For the full security model — trust boundaries, threat model, RBAC configuration,
-known security considerations, hardening checklist, and deployment practices — see the
-[Security Model](ARCHITECTURE.md#security-model) section in `ARCHITECTURE.md`.
+For the architecture-level trust boundaries and runtime security controls, see the
+[Security Model](ARCHITECTURE.md#security-model) in `ARCHITECTURE.md`. Kubernetes deployment
+examples are maintained in the [examples directory](examples/README.md).
 
 ## Communication Channels
 

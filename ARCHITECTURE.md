@@ -1,7 +1,6 @@
 # Architecture Overview
 
-This document describes the Kubeflow MCP Server architecture in two parts: the **current state**
-of the `main` branch, and the **planned target architecture** shown in the diagram below.
+This document describes the current Kubeflow MCP Server architecture.
 
 For the phased delivery plan, see [ROADMAP.md](ROADMAP.md).
 For contributing guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -30,127 +29,77 @@ Orchestrator Agent
 └──────────────────────┬──────────────────────-┘
                        │  Kubeflow SDK
                        ▼
-               Trainer (23 tools) · Spark (5 tools, SparkConnect sessions)
-               Optimizer (17 tools, Katib experiments) · Hub stub
+               Trainer (23 tools incl. health) · Pipelines (14 tools)
+               Spark Connect (5 tools) · Katib Optimizer client (17 tools) · Hub stub
                        │
                        ▼
-               Kubernetes / Kubeflow Trainer v2
+               Kubernetes / Kubeflow services
                │
                Infrastructure
                Local · Kind · OpenShift · EKS · GKE
 ```
 
+### Repository Map
+
+```text
+.github/                         # CI workflows and issue/PR templates
+docs/                            # Architecture, design, and skills documentation
+examples/                        # Kubernetes, agent, and observability deployments
+tests/                           # Integration, E2E, conformance, and shared test helpers
+kubeflow_mcp/                    # Main Python package; unit tests are co-located
+├── cli.py                       # Click CLI entry point
+├── __main__.py                  # python -m kubeflow_mcp
+├── common/                      # Shared constants, types, and utilities
+├── core/                        # MCP server runtime
+│   ├── server.py                # FastMCP factory, client loading, and tool wrapping
+│   ├── auth.py                  # Bearer token and JWT authentication for HTTP
+│   ├── policy.py                # Personas and policy-based filtering
+│   ├── security.py              # Input validation, masking, and namespace checks
+│   ├── resilience.py            # Rate limiter and circuit breaker
+│   ├── dynamic_tools.py         # Full, progressive, and semantic tool modes
+│   ├── health.py                # Health tools and HTTP health endpoints
+│   ├── telemetry.py             # Optional OpenTelemetry tracing
+│   ├── middleware.py            # Audit identity context
+│   ├── config.py                # CLI, environment, and file configuration
+│   ├── logging.py               # Structured logging
+│   └── resources.py             # MCP resource registration
+├── trainer/                     # Trainer client and agent guidance
+│   ├── api/                     # Planning, discovery, training, monitoring, lifecycle
+│   ├── constants/               # Trainer constants
+│   ├── types/                   # Trainer types
+│   └── resources/               # Agent guidance in Markdown
+├── pipelines/                   # Kubeflow Pipelines client
+├── optimizer/                   # Katib hyperparameter optimization client
+├── spark/                       # Spark Connect client
+└── hub/                         # Model Registry client stub
+```
+
+### Core Components
+
+| Component | Role |
+| --- | --- |
+| MCP runtime | Loads configured clients, registers tools and resources, applies policies, and wraps tool calls with audit and resilience handling |
+| Client modules | Adapt Trainer, Pipelines, Katib, and Spark SDK operations into MCP tools; Hub is a stub |
+| Dynamic tool modes | Expose tools directly or through progressive and semantic discovery |
+| Health and telemetry | Provide health and readiness endpoints, structured logs, and optional OpenTelemetry traces |
+
+### Integrations and Deployment
+
+| Area | Current integration |
+| --- | --- |
+| MCP transports | stdio and Streamable HTTP; legacy SSE remains supported |
+| Kubeflow services | Trainer, Pipelines, Katib, and Spark APIs through Kubeflow SDK clients |
+| Model and dataset discovery | Hugging Face Hub lookups for model validation and suggestions |
+| Trace export | OTLP/HTTP to a configured OpenTelemetry Collector or backend |
+| Deployment examples | Kustomize examples for Kubernetes, KAgent, agentgateway, and observability |
+
+Client installation extras and setup details are documented in the [README](README.md).
+
 ---
 
-## Target Architecture
+## Roadmap
 
-The diagram below shows the full target architecture (Phases 1–6). Sections not yet available in
-`main` are marked **Planned**.
-
-![Kubeflow MCP Server — Target Architecture](docs/assets/architecture.svg)
-
-### Planned additions
-
-#### CLI Agent Runtime — Phase 3 ([#15](https://github.com/kubeflow/mcp-server/issues/15))
-
-A new `kubeflow-mcp agent` command with a common `AgentProvider` protocol and a per-session
-LLM router supporting multiple backends.
-
-```
-kubeflow-mcp agent --provider litellm | ollama
-         │
-LiteLLM / Ollama Agent  →  Per-session LLM Router
-         │
-         ├──► Ollama       (local inference · thinking mode)
-         ├──► vLLM         (self-hosted GPU serving)
-         ├──► Cloud APIs   (OpenAI · Anthropic · Gemini · …)
-         └──► auto-fallback
-         │
-         │  MCP tool calls (stdio)
-         ▼
-kubeflow-mcp serve
-```
-
-#### Observability — Phase 2 (available)
-
-OTel tracing is available via [#21](https://github.com/kubeflow/mcp-server/pull/21) using the
-[MCP semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/).
-
-```
-kubeflow-mcp serve ──►                  ┌──► Jaeger · Prometheus · Grafana
-CLI Agent Runtime  ──► OTel Collector ──┤
-Kubernetes cluster ──►                  ├──► MLflow  (optional — if MLFLOW_TRACKING_URI set)
-                                        └──► Langfuse (LLM traces + token cost)
-```
-
-Enable with `--otel-endpoint <url>` or `OTEL_EXPORTER_OTLP_ENDPOINT`.
-
-#### Gateway Layer — Phase 4
-
-`kubeflow-mcp serve` is single-tenant today — one token, one persona, one cluster. Phase 4 absorbs
-five gateway capabilities natively, making the external gateway stack **opt-in** for most teams.
-
-The design boundary:
-
-- **Absorb natively** — identity (OIDC/OAuth 2.1), K8s RBAC (`SubjectAccessReview`), per-user rate
-  limiting, MCP Server Card, and A2A delegation. These are single-server concerns that shouldn't
-  require a sidecar proxy.
-- **Stay external permanently** — LiteLLM Proxy (org-level LLM budget enforcement) and
-  agentgateway (multi-server MCP federation is by definition a routing-layer concern).
-
-Target topology for a standard single-team deployment after Phase 4:
-
-```
-Consumers
-    │  Streamable HTTP (OIDC-authenticated)
-    ▼
-kubeflow-mcp serve
-  ├─ OIDC / OAuth 2.1 native auth
-  ├─ K8s RBAC per caller (SubjectAccessReview)
-  ├─ Per-user rate limiting
-  ├─ MCP Server Card (/.well-known/mcp.json)
-  └─ A2A endpoint (/a2a)
-```
-
-The full gateway stack (agentgateway + LiteLLM Proxy) remains available for orgs that need
-multi-server federation or org-wide LLM cost control. See [ROADMAP.md — Phase 4](ROADMAP.md#phase-4--enterprise--in-cluster-to-do) for the complete delivery list.
-
-#### Eval Pipeline — Phase 2 ([#10](https://github.com/kubeflow/mcp-server/issues/10))
-
-Not part of the serving path. Three tiers to balance speed, cost, and signal quality:
-
-**Tier 1 — Every PR** (fast · free · deterministic)
-```
-GitHub Actions
-    │
-Rule-based safety judges
-  · confirm gate never submits with confirmed=False
-  · pre_flight runs before fine_tune
-  · destructive tools blocked for readonly / data-scientist personas
-  · MCP protocol conformance (tool schema, response types)
-```
-
-**Tier 2 — Nightly on main** (LLM judge · costs money)
-```
-Scheduled GitHub Actions
-    │
-Golden Dataset → LLM-as-judge + DeepEval
-    │
-Score Report → GHA artifact          (always)
-            → MLflow                 (optional — if MLFLOW_TRACKING_URI is set)
-            ← compare eval/baseline.json → fail run on regression
-```
-
-**Tier 3 — On-demand** (release candidates / major feature PRs)
-```
-Triggered manually by maintainer
-    │
-Full eval run → GHA artifact + PR comment (score delta)
-             → update eval/baseline.json intentionally
-```
-
-> LLM judges run **nightly / on-demand only** — never per-PR. Per-PR LLM judging causes
-> non-deterministic CI failures, unbounded API costs, and slow feedback loops.
+Planned capabilities and delivery status are tracked in the [roadmap](ROADMAP.md).
 
 ---
 
@@ -167,7 +116,7 @@ AI Agent (Claude, Cursor, etc.)
 MCP Server process  ← YOU ARE HERE (kubeflow-mcp)
     │
     ▼
-Kubeflow SDK (TrainerClient)
+               Kubeflow SDK clients (Trainer, Pipelines, Katib, Spark)
     │
     ▼
 Kubernetes API Server (RBAC enforced)
@@ -177,7 +126,9 @@ Kubernetes API Server (RBAC enforced)
 
 - **Persona-based tool filtering** — restricts which tools are visible to the AI agent (default: `--persona readonly`, which hides all write tools)
 - **Policy file** — `~/.kf-mcp-policy.yaml` can further restrict tools and namespaces. A policy file that exists but cannot be loaded (for example a YAML syntax error) stops the server instead of being ignored, so a typo never silently removes restrictions. The same applies to a file that parses but has the wrong shape, such as `deny: risk:destructive` written as a single string instead of a list. An empty section (`policy:`, `deny:`, `personas:`) means the same as leaving it out
-- **Two-phase confirmation** — write tools require `confirmed=True` (preview first, submit after)
+- **Confirm gate** — mutating tools preview by default and execute with `confirmed=True`; the server does not enforce that a preview came first (see [mutation safety](docs/design/mutation-safety.md))
+- **Training script execution** — AST checks reject known unsafe constructs but are not a sandbox; accepted scripts run with the training Pod's privileges
+- **Runtime package inspection** — `get_runtime(include_packages=True)` creates a temporary Pod without a confirmation parameter; persona, policy, and namespace checks still apply
 - **Input validation** — K8s name format, CPU/memory format, resource limits, training parameter bounds (batch_size, epochs, nodes, GPU count, LoRA rank, script size, package count)
 - **Namespace restrictions** — policy enforcement on both lifecycle and training tools (training tools use per-call `TrainerClient` with `KubernetesBackendConfig(namespace=...)`)
 - **Error sanitization** — stack traces are only included in error responses when the logger is at DEBUG level; production responses contain error messages only
@@ -188,159 +139,11 @@ Kubernetes API Server (RBAC enforced)
 
 ### What the MCP Server Does NOT Control
 
-- **Kubernetes RBAC** — all tool calls use the server process Kubeconfig / ServiceAccount; HTTP auth does not map callers to distinct Kubernetes identities (see Identity below)
+- **Kubernetes RBAC** — all tool calls use the server process Kubeconfig / ServiceAccount; per-caller Kubernetes authorization is planned in [Phase 3](ROADMAP.md#phase-3-ecosystem-and-platform-readiness-planned)
 - **Network security** — TLS, ingress, and API gateway configuration are infrastructure concerns
 - **Secret management** — the server does not store credentials; it reads Kubeconfig from the environment
 
-### Known Security Considerations
-
-#### 1. `run_custom_training` — Host Code Execution (High)
-
-The tool accepts a Python script string, wraps it inside `def train():`, and calls `exec()` on the host to define the function — the body runs later in the training pod. `compile()` + `exec()` execute at submission time, so malformed scripts could affect the host process.
-
-**Mitigated:** AST safety check (`is_safe_python_code`) blocks dangerous patterns (eval/exec/subprocess/ctypes/dunder access) on both preview and submit paths. Unsafe scripts are rejected by default; `KUBEFLOW_MCP_UNSAFE_SCRIPTS=true` overrides.
-
-**Not mitigated:** AST check is bypassable via indirection (`getattr`, `importlib`). No sandbox or seccomp inside the pod. Script runs with the pod's full ServiceAccount privileges.
-
-**Recommendation:** Restrict to trusted users via `--persona data-scientist` or higher.
-
-#### 2. HTTP Transport — Authentication
-
-**Severity: Medium** | **Status: Mitigated (API key + JWT implemented)**
-
-`kubeflow-mcp serve --transport http` exposes the MCP server over StreamableHTTP. Authentication is available via `--auth-token` (API key) or `KUBEFLOW_MCP_JWKS_URI` with `KUBEFLOW_MCP_JWT_ISSUER` and `KUBEFLOW_MCP_JWT_AUDIENCE` (JWT/OIDC). The issuer and audience are required with a JWKS URI: the server refuses to start without them, because it would otherwise accept any token the identity provider signs, including tokens issued to other applications. A token must come from the configured issuer, name the configured audience in `aud`, and carry an `exp`; tokens whose `nbf` or `iat` is in the future are rejected (60 seconds of clock skew is allowed). The server logs a warning if HTTP transport runs without any auth configured.
-
-**Recommendation:** Always configure `--auth-token` or JWT for HTTP transport, and use JWT in production with an audience that only this server's tokens carry (for example the client ID or API identifier registered for it at the identity provider). Use stdio transport for local development. For production, place behind an authenticating reverse proxy with TLS for defense-in-depth.
-
-#### 3. Identity — Per-User Mapping
-
-**Severity: Medium** | **Status: Open, tracked in [ROADMAP.md](ROADMAP.md) Step 3**
-
-`core/auth.py` implements HTTP-layer authentication (API key via `--auth-token`, JWT/OIDC via `KUBEFLOW_MCP_JWKS_URI` with a required issuer and audience). However, authenticated identities are not yet mapped to distinct Kubernetes identities. All tool calls run under whatever Kubeconfig the process was started with.
-
-**Impact:** In multi-user deployments, all users share the same Kubernetes identity. There is no per-user RBAC enforcement at the MCP layer (the auth layer verifies *who* is calling, but cannot scope *what* they can do beyond persona-level filtering).
-
-**Recommendation:** For single-user local development (stdio), this is acceptable — the user's own Kubeconfig is used. For multi-user HTTP deployments, configure `--auth-token` or JWT and enforce identity at the ingress/gateway layer until per-user Kubernetes impersonation is wired (Step 3).
-
-### Recommended Deployment Practices
-
-```yaml
-# 1. Run in isolated namespace
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: kubeflow-mcp
-  labels:
-    pod-security.kubernetes.io/enforce: restricted
-
----
-# 2. Use NetworkPolicy to restrict access
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: mcp-server-ingress
-  namespace: kubeflow-mcp
-spec:
-  podSelector:
-    matchLabels:
-      app: kubeflow-mcp
-  policyTypes:
-    - Ingress
-  ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              trusted: "true"
-      ports:
-        - port: 8000
-```
-
-### RBAC Configuration
-
-#### Minimum ClusterRole for MCP Server
-
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: kubeflow-mcp-server
-rules:
-  # Health: health_check probes list_namespace
-  - apiGroups: [""]
-    resources: ["namespaces"]
-    verbs: ["list"]
-
-  # Planning: get_cluster_resources / platform detection
-  - apiGroups: [""]
-    resources: ["nodes"]
-    verbs: ["list"]
-
-  # Planning: check_compatibility reads the Trainer CRD
-  - apiGroups: ["apiextensions.k8s.io"]
-    resources: ["customresourcedefinitions"]
-    verbs: ["get"]
-
-  # Discovery + Monitoring: list/get jobs, logs, events
-  - apiGroups: ["trainer.kubeflow.org"]
-    resources: ["trainjobs"]
-    verbs: ["list", "get", "create", "delete", "patch"]
-  - apiGroups: [""]
-    resources: ["pods", "pods/log", "events"]
-    verbs: ["list", "get"]
-
-  # Discovery: list/get runtimes; Platform: patch/create/delete runtimes
-  - apiGroups: ["trainer.kubeflow.org"]
-    resources: ["clustertrainingruntimes"]
-    verbs: ["list", "get", "create", "delete", "patch"]
-```
-
-#### Read-Only ClusterRole
-
-For `--persona readonly` or monitoring-only deployments:
-
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: kubeflow-mcp-readonly
-rules:
-  # Health: health_check probes list_namespace
-  - apiGroups: [""]
-    resources: ["namespaces"]
-    verbs: ["list"]
-
-  # Planning: get_cluster_resources / platform detection
-  - apiGroups: [""]
-    resources: ["nodes"]
-    verbs: ["list"]
-
-  # Planning: check_compatibility reads the Trainer CRD
-  - apiGroups: ["apiextensions.k8s.io"]
-    resources: ["customresourcedefinitions"]
-    verbs: ["get"]
-
-  - apiGroups: ["trainer.kubeflow.org"]
-    resources: ["trainjobs", "clustertrainingruntimes"]
-    verbs: ["list", "get"]
-  - apiGroups: [""]
-    resources: ["pods", "pods/log", "events"]
-    verbs: ["list", "get"]
-```
-
-#### Namespace-Scoped (recommended for multi-tenant)
-
-TrainJob / pod / event access can use a namespaced `Role` + `RoleBinding`. Cluster-scoped
-resources (`nodes`, `namespaces`, `clustertrainingruntimes`, CRDs) still need a
-`ClusterRole` + `ClusterRoleBinding` — a RoleBinding alone cannot grant them.
-
-Restrict which namespaces tools may target via `~/.kf-mcp-policy.yaml`:
-
-```yaml
-policy:
-  namespaces:
-    - team-a
-    - team-b
-```
+Deployment manifests and operational guidance are maintained in the [examples directory](examples/).
 
 ### Resilience
 
@@ -349,25 +152,6 @@ All tool calls pass through a rate limiter and per-tool circuit breakers:
 - **Rate limiter** (token bucket): prevents runaway agent loops. Configurable via `KUBEFLOW_MCP_RATE_LIMIT` (default 10 req/s) and `KUBEFLOW_MCP_RATE_CAPACITY` (default 20 burst).
 - **Circuit breaker** (per-tool): trips on repeated K8s/SDK infrastructure errors (not validation errors). Auto-recovers after `KUBEFLOW_MCP_CB_RECOVERY_TIMEOUT` (default 30s). Prevents cascading failures when the K8s API is degraded.
 - **Retry with backoff**: exponential backoff with jitter for transient failures (sync and async variants available).
-
-### Hardening Checklist
-
-For production deployments:
-
-- [ ] Default persona is `readonly` — explicitly set `--persona ml-engineer` or `--persona data-scientist` only for users who need write access
-- [ ] Configure `~/.kf-mcp-policy.yaml` with `policy.namespaces` and `read_only: true` if appropriate
-- [ ] For HTTP transport: set `--auth-token` (dev) or `KUBEFLOW_MCP_JWKS_URI` + `KUBEFLOW_MCP_JWT_ISSUER` + `KUBEFLOW_MCP_JWT_AUDIENCE` (production JWT; all three are required, and the audience should be one that only this server's tokens carry) — the server warns if HTTP runs without auth
-- [ ] Use stdio transport for local dev; place HTTP behind an authenticated reverse proxy for additional defense-in-depth
-- [ ] Bind the MCP server ServiceAccount to the minimum ClusterRole above
-- [ ] Do not grant `run_custom_training` access to untrusted users
-- [ ] Restrict which ServiceAccounts training jobs may use with an admission policy (Kubernetes RBAC alone does not limit `serviceAccountName`). Training tools only check the `service_account_name` syntax. The policy must match **TrainJobs** and deny with **403**: a ValidatingAdmissionPolicy needs `reason: Forbidden` (it returns 422 by default), and a webhook must set status code 403 (it returns 400 if unset). Only a 403 is returned as `PERMISSION_DENIED`; other denials come back as `SDK_ERROR`. A Pod-level policy is not enough, since it only rejects the Pod later in the Job controller (a `FailedCreate` event), after the tool has already reported success
-- [ ] Keep log level at INFO or above in production (DEBUG exposes stack traces in error responses)
-- [ ] Ensure every new tool has a `CLIENT_TOOL_ANNOTATIONS` entry — `read_only` mode is fail-closed: tools without an explicit `readOnlyHint: True` annotation are treated as write tools and excluded
-- [ ] Review audit logs (`tool_call` events with `"audit": true`) for unexpected tool usage
-- [ ] If enabling OTel tracing, ensure the OTLP endpoint is internal — `tool.args_preview` span attributes contain masked but non-empty parameter data
-- [ ] Pin `kubeflow-mcp` to a specific version in production
-
----
 
 ## Glossary
 
@@ -382,5 +166,5 @@ For production deployments:
 | **`semantic` mode** | 2 meta-tools (`find_tools` → `execute_tool`) using NL embeddings with keyword fallback |
 | **confirm gate** | Mutating tools return a preview with `confirmed=False`; execute only with `confirmed=True` |
 | **persona** | Server-side role filter restricting which tools are visible to a caller |
-| **agentgateway** | Planned gateway providing RBAC, OTel, A2A, and MCP federation (Phase 4) |
+| **agentgateway** | External gateway used in examples for MCP routing, policy, and observability; federation remains an optional deployment path |
 | **KEP-936** | Kubeflow Enhancement Proposal defining this MCP server |

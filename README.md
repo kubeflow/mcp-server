@@ -30,7 +30,7 @@ The Kubeflow MCP Server exposes Kubeflow operations as [Model Context Protocol (
 ### Prerequisites
 
 - **Python** 3.10, 3.11, or 3.12
-- **Kubernetes cluster** with `kubectl` and a configured `kubeconfig` (see [RBAC Configuration](ARCHITECTURE.md#rbac-configuration))
+- **Kubernetes cluster** with `kubectl` and a configured `kubeconfig` (see the [Kubernetes access guide](docs/quickstart.md#kubernetes-access))
 - **Kubeflow component(s)** installed for the clients you enable: Kubeflow Trainer, Spark Operator, and/or Kubeflow Pipelines
 
 ### Install & Run
@@ -250,10 +250,47 @@ Optional OpenTelemetry tracing can be enabled with `--otel-endpoint http://local
 
 ## Compatibility
 
-| MCP Server | Kubeflow Trainer | Kubeflow SDK | Python | Kubernetes |
-|------------|------------------|--------------|--------|------------|
-| `0.2.x` *(upcoming)* | `>= 2.3.0, < 2.4.0` | `>= 0.5.0, < 0.6.0` | `3.10 – 3.12` | `>= 1.27` |
-| `0.1.x` | `== 2.2.1` | `== 0.4.1` | `3.10 – 3.12` | `>= 1.27` |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" scope="col">MCP Server</th>
+      <th rowspan="2" scope="col">Kubeflow SDK</th>
+      <th colspan="4" scope="colgroup">Kubeflow Components</th>
+      <th rowspan="2" scope="col">Python</th>
+      <th rowspan="2" scope="col">Kubernetes</th>
+    </tr>
+    <tr>
+      <th scope="col">Trainer</th>
+      <th scope="col">Katib</th>
+      <th scope="col">Pipelines</th>
+      <th scope="col">Spark Operator</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>0.2.x</code></td>
+      <td><code>0.5.x</code></td>
+      <td><code>2.3.x</code></td>
+      <td><code>0.19.0</code></td>
+      <td><code>2.17.0</code></td>
+      <td><code>2.5.0</code></td>
+      <td><code>3.10 – 3.12</code></td>
+      <td><code>1.27+</code></td>
+    </tr>
+    <tr>
+      <td><code>0.1.x</code></td>
+      <td><code>0.4.1</code></td>
+      <td><code>2.2.1</code></td>
+      <td>-</td>
+      <td>-</td>
+      <td>-</td>
+      <td><code>3.10 – 3.12</code></td>
+      <td><code>1.27+</code></td>
+    </tr>
+  </tbody>
+</table>
+
+Katib, Pipelines, Spark Operator, and Kubernetes versions are minimums. Trainer and Kubeflow SDK support currently covers the listed minor versions.
 
 ## Development
 
