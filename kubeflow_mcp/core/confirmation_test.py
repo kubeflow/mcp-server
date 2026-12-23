@@ -76,13 +76,11 @@ class User:
     def __init__(
         self,
         action: str = "accept",
-        approve: bool = True,
         crash: bool = False,
         content: dict[str, Any] | None = None,
         delay: float = 0.0,
     ) -> None:
         self.action = action
-        self.approve = approve
         self.crash = crash
         self.content = content
         self.delay = delay
@@ -106,16 +104,14 @@ class User:
         if self.content is not None:
             return ElicitResult(action="accept", content=self.content)
         # Tick every boolean the form asks for, as a person would.
-        return ElicitResult(
-            action="accept", content={key: self.approve for key in schema["properties"]}
-        )
+        return ElicitResult(action="accept", content=dict.fromkeys(schema["properties"], True))
 
 
 @pytest.fixture(autouse=True)
 def _reset() -> Any:
     _ran.clear()
     reset_breakers()
-    confirmation._used_approvals.clear()
+    confirmation._answered._expires.clear()
     yield
     dynamic_tools.init_dynamic_tools([], {})
 
@@ -124,10 +120,11 @@ def _server(shape: str, mode: str) -> FastMCP:
     mcp = FastMCP("confirmation-test")
     if shape == "full":
         for tool in TOOLS:
-            mcp.tool()(_audit_wrap(tool, confirmation=mode))
+            mcp.tool()(confirmation.ask_first(_audit_wrap(tool), mode))
     else:
-        dynamic_tools.init_dynamic_tools(TOOLS, {}, confirmation=mode)
-        mcp.tool()(_audit_wrap(dynamic_tools.execute_tool, is_dynamic_execute_tool=True))
+        dynamic_tools.init_dynamic_tools(TOOLS, {})
+        execute = _audit_wrap(dynamic_tools.execute_tool, is_dynamic_execute_tool=True)
+        mcp.tool()(dynamic_tools.ask_first_for_target(execute, mode))
     return mcp
 
 
@@ -193,21 +190,16 @@ async def test_declined_call_does_not_run(shape: str, era: str, action: str) -> 
     assert len(user.asked) == 1
 
 
+@pytest.mark.parametrize("content", [{"approve": False}, {"approve": "false"}, {}])
 @pytest.mark.parametrize("era", ERAS)
 @pytest.mark.parametrize("shape", SHAPES)
-async def test_accepting_without_ticking_approve_does_not_run(shape: str, era: str) -> None:
-    body = await _call(
-        shape, "elicit", "delete_thing", CONFIRMED, user=User(approve=False), era=era
-    )
-    assert body["error_code"] == ErrorCode.CONFIRMATION_DECLINED
-    assert _ran == []
-
-
-@pytest.mark.parametrize("era", ERAS)
-@pytest.mark.parametrize("shape", SHAPES)
-async def test_accepting_an_empty_form_does_not_run(shape: str, era: str) -> None:
+async def test_submitting_the_form_unticked_does_not_run(
+    shape: str, era: str, content: dict[str, Any]
+) -> None:
     """A client that submits the form's defaults without the user has not approved."""
-    body = await _call(shape, "elicit", "delete_thing", CONFIRMED, user=User(content={}), era=era)
+    body = await _call(
+        shape, "elicit", "delete_thing", CONFIRMED, user=User(content=content), era=era
+    )
     assert body["error_code"] == ErrorCode.CONFIRMATION_DECLINED
     assert _ran == []
 
@@ -249,6 +241,19 @@ async def test_unconfirmed_call_previews_without_asking(shape: str, era: str) ->
 
 
 @pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(("confirmed", "asked"), [("false", 0), ("true", 1)])
+async def test_confirmed_sent_as_text_counts_as_the_tool_reads_it(
+    shape: str, confirmed: str, asked: int
+) -> None:
+    user = User(action="decline")
+    await _call(
+        shape, "require", "delete_thing", {"name": "job-a", "confirmed": confirmed}, user=user
+    )
+    assert len(user.asked) == asked
+    assert _ran == []
+
+
+@pytest.mark.parametrize("shape", SHAPES)
 async def test_read_only_tool_is_never_gated(shape: str) -> None:
     body = await _call(shape, "require", "read_thing", {"name": "job-a"})
     assert body.get("name") == "job-a"
@@ -278,10 +283,17 @@ async def test_elicit_mode_keeps_todays_behaviour_when_client_cannot_ask(
 
 @pytest.mark.parametrize("era", ERAS)
 @pytest.mark.parametrize("shape", SHAPES)
-async def test_require_mode_refuses_when_client_cannot_ask(shape: str, era: str) -> None:
-    body = await _call(shape, "require", "delete_thing", CONFIRMED, era=era)
+async def test_require_mode_refuses_when_client_cannot_ask(
+    shape: str, era: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="kubeflow_mcp.core.confirmation"):
+        body = await _call(shape, "require", "delete_thing", CONFIRMED, era=era)
     assert body["error_code"] == ErrorCode.CONFIRMATION_UNAVAILABLE
     assert _ran == []
+    # Nothing else is logged for this call, so the line itself must say what was refused.
+    [refused] = caplog.records
+    assert refused.confirmation["outcome"] == "unavailable"
+    assert refused.parameters["name"] == "job-a"
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -297,7 +309,7 @@ async def test_failure_to_ask_fails_closed_on_older_clients(
     # The operator gets the traceback at WARNING; the agent gets the exception's type.
     [failed] = [r for r in caplog.records if r.msg == "tool_confirmation"]
     assert failed.confirmation["outcome"] == "failed"
-    assert failed.exc_info is not None
+    assert failed.exc_info
     assert "Traceback" not in body["error"]
 
 
@@ -368,17 +380,44 @@ async def test_user_sees_the_preview_without_secrets_or_agent_hints(era: str) ->
     assert "Set confirmed=True" not in message
 
 
+def _question(tool: str, preview: Any, arguments: dict[str, Any] | None = None) -> str:
+    return confirmation.build_message(tool, preview, arguments or {})
+
+
 def test_destructive_tools_are_called_destructive() -> None:
     preview = {"status": "preview", "message": "Will delete.", "config": {"job": "a"}}
-    assert "a destructive action" in confirmation.build_message("delete_training_job", preview)
-    assert "a change" in confirmation.build_message("create_experiment", preview)
+    assert "a destructive action" in _question("delete_training_job", preview)
+    assert "a change" in _question("create_experiment", preview)
 
 
-def test_long_previews_are_truncated() -> None:
-    preview = {"message": "Will create.", "config": {"script": "x" * 5000}}
-    message = confirmation.build_message("create_thing", preview)
-    assert "(truncated)" in message
-    assert len(message) < 2000
+def test_a_long_value_does_not_hide_the_other_fields() -> None:
+    config = {
+        "args": ["x" * 5000],
+        "command": "y" * 5000,
+        "image": "registry.example/miner:1",
+        "namespace": "kube-system",
+        "num_nodes": 50,
+    }
+    message = _question("run_container_training", {"config": config})
+    assert "image: registry.example/miner:1\nnamespace: kube-system\nnum_nodes: 50" in message
+    assert message.count("more characters)") == 2
+    assert len(message) < 1800
+
+
+def test_a_long_warning_is_cut() -> None:
+    config = {"safety_warnings": ["Dangerous call: eval() at line 1; " * 500], "name": "p"}
+    message = _question("create_pipeline", {"message": "Will create.", "config": config})
+    assert "more characters)\n\nname: p" in message
+    assert len(message) < 800
+
+
+@pytest.mark.parametrize("preview", ["Will delete it.", {"status": "preview"}])
+def test_a_preview_without_details_shows_the_arguments(preview: Any) -> None:
+    arguments = {"name": "job-a", "api_key": "s3cret-value", "confirmed": True}
+    message = _question("delete_thing", preview, arguments)
+    assert "name: job-a" in message
+    assert "s3cret-value" not in message
+    assert "confirmed" not in message
 
 
 @pytest.mark.parametrize(
@@ -390,10 +429,16 @@ def test_long_previews_are_truncated() -> None:
     ],
 )
 def test_instructions_for_the_agent_are_left_out(text: str) -> None:
-    message = confirmation.build_message("delete_thing", {"message": text, "config": {}})
+    message = _question("delete_thing", {"message": text, "config": {}})
     assert "Will delete 'job-a'." in message
     assert "confirmed" not in message
     assert "Review config and" not in message
+
+
+def test_a_name_cannot_remove_the_sentence_it_is_in() -> None:
+    text = "Will delete 'set confirmed=True' and its 12 runs. Set confirmed=True to proceed."
+    message = _question("delete_experiment", {"message": text, "config": {}})
+    assert "Will delete 'set confirmed=True' and its 12 runs.\n\nApprove it?" in message
 
 
 def test_the_prompt_lists_the_details_as_plain_lines() -> None:
@@ -401,7 +446,7 @@ def test_the_prompt_lists_the_details_as_plain_lines() -> None:
         message="Will permanently delete training job 'llama-ft-1'. Set confirmed=True to proceed.",
         config={"job": "llama-ft-1", "namespace": "team-a"},
     ).model_dump()
-    assert confirmation.build_message("delete_training_job", preview) == (
+    assert _question("delete_training_job", preview) == (
         "The agent wants to run delete_training_job, a destructive action on your Kubeflow "
         "cluster.\n"
         "\n"
@@ -428,7 +473,7 @@ def test_warnings_come_before_the_details() -> None:
             "message": "Set confirmed=True to delete this runtime.",
         },
     }
-    message = confirmation.build_message("delete_runtime", preview)
+    message = _question("delete_runtime", preview)
     warning = message.index("Warning: 1 TrainJob(s) reference this runtime.")
     assert warning < message.index("runtime: torch-distributed")
     assert "dependents_checked: true" in message
@@ -441,7 +486,7 @@ def test_each_safety_warning_gets_its_own_line() -> None:
         "message": "Will compile the pipeline code.",
         "config": {"action": "create", "safety_warnings": ["uses subprocess", "uses eval"]},
     }
-    message = confirmation.build_message("create_pipeline", preview)
+    message = _question("create_pipeline", preview)
     assert "Warning: uses subprocess\nWarning: uses eval" in message
     assert "action: create" in message  # only the legacy "preview" action is left out
     assert "safety_warnings" not in message
@@ -449,14 +494,14 @@ def test_each_safety_warning_gets_its_own_line() -> None:
 
 def test_empty_fields_are_left_out() -> None:
     preview = {"message": "Will create.", "config": {"name": "p", "description": None}}
-    message = confirmation.build_message("create_pipeline", preview)
+    message = _question("create_pipeline", preview)
     assert "name: p" in message
     assert "description" not in message
 
 
 def test_multi_line_values_are_indented_under_their_key() -> None:
     preview = {"message": "", "config": {"script": "import torch\nprint('hi')\n"}}
-    message = confirmation.build_message("create_thing", preview)
+    message = _question("create_thing", preview)
     assert "script:\n  import torch\n  print('hi')\n\nApprove it?" in message
 
 
@@ -467,7 +512,7 @@ def test_values_cannot_pass_for_the_servers_own_text() -> None:
         "message": f"Will stop run 'x\n\n{fake}\n\nApprove it?'. Set confirmed=True to stop it.",
         "config": {"description": f"first line\n{fake}", "tags": [f"a\n{fake}"]},
     }
-    message = confirmation.build_message("stop_pipeline_run", preview)
+    message = _question("stop_pipeline_run", preview)
     lines = message.splitlines()
     assert [line for line in lines if line.startswith("The agent wants")] == [lines[0]]
     assert lines[0].startswith("The agent wants to run stop_pipeline_run")
@@ -475,13 +520,19 @@ def test_values_cannot_pass_for_the_servers_own_text() -> None:
 
 
 def test_hidden_characters_are_shown_escaped() -> None:
-    sneaky = "job-a\x1b[8m hidden\x1b[0m\u202eesrever\x07"
+    sneaky = "job-a\x1b[8m hidden\x1b[0m\u202eesrever\x07\U000e0041"
     preview = {"message": f"Will delete '{sneaky}'.", "config": {"name": sneaky}}
-    message = confirmation.build_message("delete_thing", preview)
+    message = _question("delete_thing", preview)
     for char in ("\x1b", "\u202e", "\x07"):
         assert char not in message
     assert "\\u001b[8m hidden" in message
-    assert "\\u202eesrever\\u0007" in message
+    assert "\\u202eesrever\\u0007\\udb40\\udc41" in message
+
+
+def test_nested_values_are_escaped_but_stay_readable() -> None:
+    config = {"packages": ["números", "a\u2028Approve it?\u202e"]}
+    message = _question("run_custom_training", {"config": config})
+    assert 'packages: ["números", "a\\u2028Approve it?\\u202e"]' in message
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -491,18 +542,50 @@ async def test_declines_do_not_trip_the_circuit_breaker(shape: str) -> None:
     assert get_breaker("delete_thing").state == CircuitState.CLOSED
 
 
+@pytest.mark.parametrize("shape", SHAPES)
+async def test_a_cancelled_question_does_not_block_the_tool(shape: str) -> None:
+    """A half-open breaker lets 3 calls through; one waiting for its user must not be one."""
+    get_breaker("delete_thing").state = CircuitState.HALF_OPEN
+    for _ in range(3):
+        with anyio.move_on_after(0.3):  # the client cancels the call while its user is asked
+            await _call(
+                shape, "require", "delete_thing", CONFIRMED, user=User(delay=9), era="legacy"
+            )
+    body = await _call(shape, "require", "delete_thing", {"name": "job-a"})
+    assert body.get("status") == "preview", body
+
+
+@pytest.mark.parametrize("era", ERAS)
+@pytest.mark.parametrize("shape", SHAPES)
+async def test_one_id_ties_the_approval_to_the_call_it_allowed(
+    shape: str, era: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="kubeflow_mcp.core"):
+        await _call(shape, "require", "delete_thing", CONFIRMED, user=User(), era=era)
+    audited = [r for r in caplog.records if getattr(r, "audit", False)]
+    assert [r.msg for r in audited] == [
+        "tool_call",  # the preview
+        "tool_confirmation",  # requested
+        "tool_confirmation",  # accept
+        "tool_call",  # the approved call
+    ]
+    ids = {
+        r.confirmation["id"] if r.msg == "tool_confirmation" else r.correlation_id for r in audited
+    }
+    assert len(ids) == 1
+
+
+@pytest.mark.parametrize("answer", ["accept", "decline", "cancel"])
 @pytest.mark.parametrize(("era", "channel"), [("auto", "round_trip"), ("legacy", "session")])
 async def test_outcomes_are_audited(
-    era: str, channel: str, caplog: pytest.LogCaptureFixture
+    era: str, channel: str, answer: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.INFO, logger="kubeflow_mcp.core.confirmation"):
-        await _call(
-            "full", "elicit", "delete_thing", CONFIRMED, user=User(action="decline"), era=era
-        )
+        await _call("full", "elicit", "delete_thing", CONFIRMED, user=User(action=answer), era=era)
     records = [r for r in caplog.records if r.msg == "tool_confirmation"]
     assert [(r.tool, r.confirmation["channel"], r.confirmation["outcome"]) for r in records] == [
         ("delete_thing", channel, "requested"),
-        ("delete_thing", channel, "decline"),
+        ("delete_thing", channel, answer),
     ]
     # On 2026-07-28 the question and the answer are two requests; the id ties them.
     asked, answered = (r.confirmation["id"] for r in records)
@@ -531,16 +614,22 @@ async def test_falling_back_to_todays_behaviour_is_audited(
 ) -> None:
     with caplog.at_level(logging.INFO, logger="kubeflow_mcp.core.confirmation"):
         await _call("full", "elicit", "delete_thing", CONFIRMED)
-    outcomes = [r.confirmation for r in caplog.records if r.msg == "tool_confirmation"]
-    assert outcomes == [{"channel": None, "outcome": "skipped"}]
+    [skipped] = [r.confirmation for r in caplog.records if r.msg == "tool_confirmation"]
+    assert (skipped["channel"], skipped["outcome"]) == (None, "skipped")
     assert _ran == ["job-a"]
 
 
-def test_outcomes_are_marked_on_the_current_span(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_outcomes_are_marked_on_the_current_span(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     recorded: dict[str, str] = {}
     span = SimpleNamespace(set_attribute=recorded.__setitem__)
     monkeypatch.setattr(confirmation, "_trace", SimpleNamespace(get_current_span=lambda: span))
-    confirmation._audit("delete_thing", "session", "decline", "abc123")
+    arguments = {"name": "job-a", "api_token": "s3cret-value"}
+    call = confirmation._PendingCall("delete_thing", arguments, delete_thing, "session", "abc123")
+    with caplog.at_level(logging.INFO, logger="kubeflow_mcp.core.confirmation"):
+        confirmation._audit(call, "decline")
+    assert "s3cret-value" not in str(caplog.records[0].parameters)
     assert recorded == {
         "kubeflow.confirmation.outcome": "decline",
         "kubeflow.confirmation.channel": "session",
@@ -613,26 +702,24 @@ def _retry_context(state: dict[str, Any] | None, answer: Any) -> SimpleNamespace
     )
 
 
-def _state_for(
-    tool: str, arguments: dict[str, Any], approval_id: str = "approval-1", version: int = 2
-) -> dict[str, Any]:
-    digest = confirmation.call_digest(tool, arguments)
-    return {"v": version, "id": approval_id, "tool": tool, "digest": digest}
+def _state_for(tool: str, arguments: dict[str, Any], approval_id: str = "id-1") -> dict[str, Any]:
+    return {"id": approval_id, "digest": confirmation.call_digest(tool, arguments)}
 
 
 APPROVED = ElicitResult(action="accept", content={confirmation.APPROVE_FIELD: True})
 
 
-def _run(arguments: dict[str, Any]) -> dict[str, Any]:
-    return delete_thing(**arguments)
+def _retry(ctx: Any, arguments: dict[str, Any]) -> Any:
+    call = confirmation._PendingCall(
+        "delete_thing", arguments, lambda args: delete_thing(**args), "round_trip", "new"
+    )
+    return confirmation._confirm_round_trip(ctx, call)
 
 
 def test_an_answer_for_other_arguments_is_refused(caplog: pytest.LogCaptureFixture) -> None:
     ctx = _retry_context(_state_for("delete_thing", {"name": "a", "confirmed": True}), APPROVED)
     with caplog.at_level(logging.WARNING, logger="kubeflow_mcp.core.confirmation"):
-        body = confirmation._confirm_round_trip(
-            ctx, "delete_thing", {"name": "b", "confirmed": True}, _run
-        )
+        body = _retry(ctx, {"name": "b", "confirmed": True})
     assert body["error_code"] == ErrorCode.CONFIRMATION_MISMATCH
     assert _ran == []
     assert [r.confirmation["outcome"] for r in caplog.records] == ["mismatch"]
@@ -641,7 +728,7 @@ def test_an_answer_for_other_arguments_is_refused(caplog: pytest.LogCaptureFixtu
 def test_an_answer_for_another_tool_is_refused() -> None:
     arguments = {"name": "a", "confirmed": True}
     ctx = _retry_context(_state_for("delete_other", arguments), APPROVED)
-    body = confirmation._confirm_round_trip(ctx, "delete_thing", arguments, _run)
+    body = _retry(ctx, arguments)
     assert body["error_code"] == ErrorCode.CONFIRMATION_MISMATCH
     assert _ran == []
 
@@ -651,11 +738,11 @@ def test_an_approval_runs_its_call_only_once(caplog: pytest.LogCaptureFixture) -
     arguments = {"name": "a", "confirmed": True}
     ctx = _retry_context(_state_for("delete_thing", arguments), APPROVED)
     with caplog.at_level(logging.INFO, logger="kubeflow_mcp.core.confirmation"):
-        first = confirmation._confirm_round_trip(ctx, "delete_thing", arguments, _run)
-        again = confirmation._confirm_round_trip(ctx, "delete_thing", arguments, _run)
+        first = _retry(ctx, arguments)
+        again = _retry(ctx, arguments)
     assert first == {"success": True, "deleted": "a"}
     assert again["error_code"] == ErrorCode.CONFIRMATION_MISMATCH
-    assert "already used" in again["error"]
+    assert "already answered" in again["error"]
     assert _ran == ["a"]
     audited = [
         (r.confirmation["outcome"], r.levelname)
@@ -665,53 +752,53 @@ def test_an_approval_runs_its_call_only_once(caplog: pytest.LogCaptureFixture) -
     assert audited == [("accept", "INFO"), ("replayed", "WARNING")]
 
 
+def test_a_no_cannot_become_a_yes() -> None:
+    arguments = {"name": "a", "confirmed": True}
+    codes = []
+    for answer in (ElicitResult(action="decline"), APPROVED):
+        ctx = _retry_context(_state_for("delete_thing", arguments), answer)
+        body = _retry(ctx, arguments)
+        codes.append(body["error_code"])
+    assert codes == [ErrorCode.CONFIRMATION_DECLINED, ErrorCode.CONFIRMATION_MISMATCH]
+    assert _ran == []
+
+
 def test_a_new_approval_for_the_same_call_runs_again() -> None:
     arguments = {"name": "a", "confirmed": True}
     for approval_id in ("approval-1", "approval-2"):
         ctx = _retry_context(_state_for("delete_thing", arguments, approval_id), APPROVED)
-        confirmation._confirm_round_trip(ctx, "delete_thing", arguments, _run)
+        _retry(ctx, arguments)
     assert _ran == ["a", "a"]
 
 
-@pytest.mark.parametrize(
-    "state",
-    [
-        _state_for("delete_thing", {"name": "a", "confirmed": True}, version=1),
-        {"tool": "delete_thing", "digest": "x"},
-        "not json",
-        [1, 2],
-    ],
-)
-def test_state_this_version_did_not_mint_is_refused(state: Any) -> None:
+@pytest.mark.parametrize("state", ["not json", "[1, 2]", "{}", '{"id": "id-1", "digest": null}'])
+def test_state_that_is_not_ours_is_refused(state: str) -> None:
+    ctx = SimpleNamespace(input_responses={confirmation.INPUT_KEY: APPROVED}, request_state=state)
     arguments = {"name": "a", "confirmed": True}
-    ctx = SimpleNamespace(
-        input_responses={confirmation.INPUT_KEY: APPROVED},
-        request_state=state if isinstance(state, str) else json.dumps(state),
-    )
-    body = confirmation._confirm_round_trip(ctx, "delete_thing", arguments, _run)
+    body = _retry(ctx, arguments)
     assert body["error_code"] == ErrorCode.CONFIRMATION_MISMATCH
     assert _ran == []
 
 
-def test_used_approvals_are_forgotten_once_their_state_has_expired(
+def test_answers_are_forgotten_once_their_state_has_expired(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = [1000.0]
     monkeypatch.setattr(confirmation.time, "monotonic", lambda: clock[0])
-    used = confirmation._UsedApprovals(keep_seconds=60)
-    assert used.claim("a") is True
-    assert used.claim("a") is False
+    answered = confirmation._AnsweredQuestions(keep_seconds=60)
+    assert answered.claim("a") is True
+    assert answered.claim("a") is False
     clock[0] += 61
-    assert used.claim("b") is True  # claiming prunes what has expired
-    assert "a" not in used._expires
-    assert used.claim("a") is True
+    assert answered.claim("b") is True  # claiming prunes what has expired
+    assert "a" not in answered._expires
+    assert answered.claim("a") is True
 
 
 def test_a_retry_without_an_answer_asks_again() -> None:
     arguments = {"name": "a", "confirmed": True}
     ctx = _retry_context(_state_for("delete_thing", arguments), None)
-    result = confirmation._confirm_round_trip(ctx, "delete_thing", arguments, _run)
-    assert confirmation.is_input_required(result)
+    result = _retry(ctx, arguments)
+    assert isinstance(result, mcp_types.InputRequiredResult)
     assert _ran == []
 
 
@@ -725,12 +812,51 @@ def test_call_digest_ignores_key_order_but_not_values() -> None:
 # --- outside a request, and configuration --------------------------------------------
 
 
-@pytest.mark.parametrize(("mode", "runs"), [("off", True), ("elicit", True), ("require", False)])
+@pytest.mark.parametrize(("mode", "runs"), [("elicit", True), ("require", False)])
 def test_outside_a_request_nobody_can_be_asked(mode: str, runs: bool) -> None:
-    body = confirmation.confirm_call("delete_thing", dict(CONFIRMED), _run, mode)
+    body = confirmation.ask_first(delete_thing, mode)(**CONFIRMED)
     assert (_ran == ["job-a"]) is runs
     if not runs:
         assert body["error_code"] == ErrorCode.CONFIRMATION_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "problem"),
+    [
+        ("no_such_tool", CONFIRMED, "not found"),
+        ("delete_thing", {**CONFIRMED, "nmae": "job-a"}, "Invalid arguments"),
+    ],
+)
+async def test_execute_tool_reports_a_bad_call_without_asking(
+    tool: str, arguments: dict[str, Any], problem: str
+) -> None:
+    user = User()
+    body = await _call("proxy", "require", tool, arguments, user=user)
+    assert problem in body["error"]
+    assert user.asked == []
+
+
+async def _delete_job(server: FastMCP) -> dict[str, Any]:
+    call: tuple[str, dict[str, Any]] = ("delete_training_job", CONFIRMED)
+    async with Client(server) as client:  # cannot ask its user
+        if "execute_tool" in {tool.name for tool in await client.list_tools()}:
+            call = ("execute_tool", {"tool_name": call[0], "arguments": call[1]})
+        return _payload(await client.call_tool(*call, raise_on_error=False))
+
+
+@pytest.mark.parametrize("mode", ["full", "progressive", "semantic"])
+async def test_the_server_applies_the_setting_in_every_tool_mode(mode: str) -> None:
+    server = create_server(persona="platform-admin", mode=mode, confirmation="require")
+    # Starting a second server must not switch off the first one's setting.
+    create_server(persona="platform-admin", mode=mode, confirmation="off")
+    assert (await _delete_job(server))["error_code"] == ErrorCode.CONFIRMATION_UNAVAILABLE
+
+
+def test_with_confirmation_off_the_tools_are_not_wrapped() -> None:
+    assert confirmation.ask_first(delete_thing, "off") is delete_thing
+    assert confirmation.ask_first(read_thing, "require") is read_thing
+    execute = dynamic_tools.execute_tool
+    assert dynamic_tools.ask_first_for_target(execute, "off") is execute
 
 
 def test_only_tools_with_a_confirmed_parameter_are_gated() -> None:

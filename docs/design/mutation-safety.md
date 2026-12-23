@@ -72,7 +72,10 @@ block; see [Best-effort checks](#best-effort-checks).
    (`server.confirmation: elicit` or `require`), a `confirmed=True` call is first shown to
    the user through MCP elicitation, built from the tool's own preview, and runs only if
    they approve it (`core/confirmation.py`). If the client cannot ask its user, `elicit`
-   runs the call as before and `require` refuses it.
+   runs the call as before and `require` refuses it. The server makes that preview as a
+   call of its own, so an approved call counts twice against the rate limit and logs two
+   `tool_call` lines. They share one correlation ID with the `tool_confirmation` lines
+   between them.
 6. **Execution and audit.** Every call is wrapped by `_audit_wrap`: rate limit, circuit
    breaker, an audit log entry with masked parameters, and a trace span. Kubernetes errors
    are returned as `ToolError` with a stable `error_code`, never as a traceback.

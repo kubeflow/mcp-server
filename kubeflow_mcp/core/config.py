@@ -284,7 +284,7 @@ def load_config(config_path: Path | None = None) -> Config:
         ),
         confirmation=os.getenv(
             "KUBEFLOW_MCP_CONFIRMATION",
-            server_file.get("confirmation", "off"),
+            server_file.get("confirmation") or "off",  # YAML reads a bare off as false
         ),
     )
 

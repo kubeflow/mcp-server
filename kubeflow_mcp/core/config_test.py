@@ -179,16 +179,17 @@ def test_load_config_env_overrides_file(tmp_path):
     assert cfg.server.persona == "platform-admin"
 
 
-def test_load_config_reads_confirmation_from_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["off", "elicit", "require"])
+def test_load_config_reads_confirmation_from_file(tmp_path: Path, mode: str) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(yaml.dump({"server": {"confirmation": "elicit"}}))
-    cfg = load_config(config_path=config_file)
-    assert cfg.server.confirmation == "elicit"
+    config_file.write_text(f"server:\n  confirmation: {mode}\n")  # YAML reads a bare off as false
+    assert load_config(config_path=config_file).server.confirmation == mode
 
 
-def test_load_config_rejects_unknown_confirmation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["sometimes", "on"])
+def test_load_config_rejects_unknown_confirmation(tmp_path: Path, mode: str) -> None:
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(yaml.dump({"server": {"confirmation": "sometimes"}}))
+    config_file.write_text(f"server:\n  confirmation: {mode}\n")
     with pytest.raises(ValidationError):
         load_config(config_path=config_file)
 

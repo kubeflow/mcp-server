@@ -1311,6 +1311,7 @@ def fine_tune(
             ).model_dump()
 
         config["mode"] = "builtin_trainer"
+        config["namespace"] = namespace or "(server default)"
 
         if not confirmed:
             from kubeflow_mcp.trainer.api.planning import get_cluster_resources
@@ -1542,6 +1543,7 @@ def run_custom_training(
             "script": script[:200] + "..." if len(script) > 200 else script,
             "runtime": runtime or "(default: torch-distributed)",
             "name": name,
+            "namespace": namespace or "(server default)",
             "num_nodes": num_nodes,
             "gpu_per_node": gpu_per_node,
             "func_args": func_args,
@@ -1759,6 +1761,7 @@ def run_container_training(
             "args": args,
             "name": name,
             "runtime": runtime or "(default: torch-distributed)",
+            "namespace": namespace or "(server default)",
             "num_nodes": num_nodes,
             "gpu_per_node": gpu_per_node,
             "resources_per_node": effective_resources,

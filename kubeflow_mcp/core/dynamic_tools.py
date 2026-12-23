@@ -29,6 +29,7 @@ client (Claude, Cursor, VS Code, MCP Inspector) benefits from reduced
 tool schema overhead.
 """
 
+import functools
 import inspect
 import logging
 import threading
@@ -44,12 +45,7 @@ from kubeflow_mcp.common.constants import (
     ErrorCode,
     record_tool_result,
 )
-from kubeflow_mcp.core.confirmation import (
-    ConfirmationMode,
-    confirm_call,
-    is_gated,
-    is_input_required,
-)
+from kubeflow_mcp.core.confirmation import ConfirmationMode, confirm_call
 from kubeflow_mcp.core.resilience import get_breaker
 
 logger = logging.getLogger(__name__)
@@ -57,8 +53,6 @@ logger = logging.getLogger(__name__)
 # Populated by init_dynamic_tools() after server knows which tools are loaded.
 TOOL_REGISTRY: dict[str, dict[str, Any]] = {}
 TOOL_HIERARCHY: dict[str, list[str]] = {}
-# Human-confirmation mode for the tools execute_tool proxies (core/confirmation.py).
-_confirmation_mode: ConfirmationMode = "off"
 
 
 def _build_args_model(func: Callable) -> type[BaseModel]:
@@ -98,17 +92,12 @@ def _format_validation_error(error: ValidationError) -> str:
 def init_dynamic_tools(
     tool_funcs: list[Callable],
     descriptions: dict[str, str],
-    *,
-    confirmation: ConfirmationMode = "off",
 ) -> None:
     """Initialize the dynamic tool registry from loaded tool functions.
 
     Must be called before any meta-tool is invoked. Typically called by
-    create_server() after collecting tools from client modules. ``confirmation``
-    is the human-confirmation mode execute_tool applies to gated tools.
+    create_server() after collecting tools from client modules.
     """
-    global _confirmation_mode
-    _confirmation_mode = confirmation
     _embedding_cache.reset()
     TOOL_REGISTRY.clear()
     TOOL_HIERARCHY.clear()
@@ -274,25 +263,36 @@ def execute_tool(tool_name: str, arguments: dict[str, Any] | None = None) -> dic
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=Warning, module="urllib3")
-            if _confirmation_mode != "off" and is_gated(func):
-                result = confirm_call(
-                    tool_name, args, lambda call_args: func(**call_args), _confirmation_mode
-                )
-            else:
-                result = func(**args)
+            result = func(**args)
     except Exception as e:
         breaker.record_failure(generation)
         return {"error": str(e), "error_code": ErrorCode.SDK_ERROR, "tool": tool_name}
-
-    if is_input_required(result):
-        # Waiting for the user's answer: nothing ran. The client retries this call.
-        breaker.release(generation)
-        return result
 
     record_tool_result(breaker, result, generation)
     if isinstance(result, dict):
         return result
     return {"result": result}
+
+
+def ask_first_for_target(execute: Callable[..., Any], mode: ConfirmationMode) -> Callable[..., Any]:
+    """``confirmation.ask_first`` for execute_tool: ask about the tool the call names."""
+    if mode == "off":
+        return execute
+
+    @functools.wraps(execute)
+    def wrapper(tool_name: str, arguments: dict[str, Any] | None = None) -> Any:
+        def run(args: dict[str, Any] | None) -> Any:
+            return execute(tool_name=tool_name, arguments=args)
+
+        try:
+            # Validated here too, so that confirmed="false" does not count as confirmed.
+            validated = TOOL_REGISTRY[tool_name]["args_model"].model_validate(arguments or {})
+        except (KeyError, ValidationError):
+            return run(arguments)  # execute_tool says what is wrong
+        args = {name: getattr(validated, name) for name in type(validated).model_fields}
+        return confirm_call(tool_name, args, run, mode)
+
+    return wrapper
 
 
 PROGRESSIVE_TOOLS: list[Callable] = [list_tools, describe_tools, execute_tool]

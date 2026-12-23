@@ -25,8 +25,8 @@ through MCP elicitation before it runs:
   call returns an ``InputRequiredResult``; the client asks its user and retries
   the same call with the answer. The SDK seals ``request_state`` and binds it to
   the tool and its arguments (and to the caller on authenticated transports), so
-  a retry cannot carry state this server did not mint. An approval runs its call
-  at most once per process.
+  a retry cannot carry state this server did not mint. Each question takes one
+  answer per process.
 * Older connections that declared elicitation use ``ctx.elicit()`` over the
   session's back-channel, with the same time limit.
 
@@ -37,8 +37,11 @@ Modes (``server.confirmation`` in the config file, ``KUBEFLOW_MCP_CONFIRMATION``
 * ``elicit``: ask the user when the client can, else keep today's behaviour.
 * ``require``: ask the user; refuse the call when the client cannot ask.
 
-The question shown to the user comes from calling the tool with
-``confirmed=False``, which never writes (Tier 1 safety judges).
+The step sits in front of the audited tool and makes the two calls an agent would:
+``confirmed=False``, which never writes (Tier 1 safety judges), for the preview the
+user is shown, and ``confirmed=True`` once they approve. Both are rate limited,
+audited and counted by the circuit breaker as usual, and none of that is held while
+the user decides.
 """
 
 from __future__ import annotations
@@ -49,15 +52,17 @@ import inspect
 import json
 import logging
 import re
-import secrets
 import threading
 import time
 import unicodedata
+import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Any, Literal, get_args
 
 import anyio
 import anyio.from_thread
+from fastmcp.server.dependencies import get_context
 from fastmcp.server.elicitation import get_elicitation_schema
 from mcp import types as mcp_types
 from mcp.types.version import MODERN_PROTOCOL_VERSIONS
@@ -65,6 +70,7 @@ from pydantic import BaseModel, Field
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.types import ToolError
+from kubeflow_mcp.core.logging import share_correlation_id
 from kubeflow_mcp.core.policy import DESTRUCTIVE_TOOLS
 from kubeflow_mcp.core.security import mask_sensitive_data
 
@@ -79,8 +85,6 @@ ConfirmationMode = Literal["off", "elicit", "require"]
 CONFIRMATION_MODES: tuple[ConfirmationMode, ...] = get_args(ConfirmationMode)
 
 Channel = Literal["round_trip", "session"]
-# The user's answer, as the audit records it.
-Decision = Literal["accept", "decline", "cancel"]
 # What an audit line records. Log searches and alerts match on these values.
 Outcome = Literal[
     "requested",
@@ -96,9 +100,11 @@ Outcome = Literal[
     "cancel",
 ]
 # Outcomes an operator should look at: the user could not be asked, or an answer was
-# refused (it was for another call, or already used). They are logged at WARNING, the
+# refused (it was for another call, or a second one). They are logged at WARNING, the
 # others at INFO.
-_WARNING_OUTCOMES: frozenset[Outcome] = frozenset({"busy", "failed", "mismatch", "replayed"})
+_WARNING_OUTCOMES: frozenset[Outcome] = frozenset(
+    {"unavailable", "busy", "failed", "mismatch", "replayed"}
+)
 
 # Key of the single elicitation this module adds to an InputRequiredResult.
 INPUT_KEY = "kubeflow_mcp_confirmation"
@@ -110,11 +116,13 @@ ANSWER_TIMEOUT_SECONDS = 600.0
 # On the older channel each call that waits for an answer holds a worker thread, and
 # AnyIO's default pool has 40, so only this many calls wait at once.
 MAX_WAITING_APPROVALS = 10
-_STATE_VERSION = 2
-_MAX_DETAILS_CHARS = 1500
+_MAX_DETAILS_CHARS = 1500  # all fields together
+_MAX_TEXT_CHARS = 500  # the preview's message, and each warning
 # Preview messages end with an instruction for the agent ("Set confirmed=True to
-# submit."); the user does not need it, so sentences that mention it are dropped.
+# submit."), which the user does not need. Only plain words match, so a name in the
+# message cannot make the sentence it is quoted in disappear.
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_FOR_THE_AGENT = re.compile(r"[\w ,]*\bset confirmed=True\b[\w ]*[.!]?", re.IGNORECASE)
 # Preview fields that hold warnings ("warning", "safety_warnings") are shown as text.
 _WARNING_KEY = re.compile(r"(^|_)warnings?$")
 
@@ -125,8 +133,21 @@ class Approval(BaseModel):
     approve: bool = Field(default=False, title="Approve", description="Run this action now.")
 
 
-class _UsedApprovals:
-    """Approvals this process has acted on, so each one runs its call at most once.
+@dataclass(frozen=True)
+class _PendingCall:
+    """A confirmed call that needs its user's approval."""
+
+    tool: str
+    arguments: dict[str, Any]
+    run: Callable[[dict[str, Any]], Any]
+    channel: Channel | None
+    # Also the correlation ID of the calls this step makes: one search finds the preview, the
+    # question, the answer and the approved call, which on 2026-07-28 span two requests.
+    id: str | None
+
+
+class _AnsweredQuestions:
+    """Questions this process has an answer to, so only the first answer counts.
 
     MCP leaves single use to the server: sealing bounds a replay to one call (and,
     on authenticated transports, one caller) and the state's lifetime, but not to
@@ -140,7 +161,7 @@ class _UsedApprovals:
         self._lock = threading.Lock()
 
     def claim(self, approval_id: str) -> bool:
-        """Record ``approval_id`` as used. Return ``False`` if it was used before."""
+        """Record ``approval_id`` as answered. Return ``False`` if it already was."""
         now = time.monotonic()
         with self._lock:
             for expired in [key for key, until in self._expires.items() if until <= now]:
@@ -150,13 +171,9 @@ class _UsedApprovals:
             self._expires[approval_id] = now + self._keep_seconds
             return True
 
-    def clear(self) -> None:
-        with self._lock:
-            self._expires.clear()
-
 
 # A minute longer than the state's lifetime, to cover clock skew.
-_used_approvals = _UsedApprovals(ANSWER_TIMEOUT_SECONDS + 60)
+_answered = _AnsweredQuestions(ANSWER_TIMEOUT_SECONDS + 60)
 _waiting = threading.BoundedSemaphore(MAX_WAITING_APPROVALS)
 
 
@@ -170,18 +187,21 @@ def validate_mode(mode: str) -> ConfirmationMode:
     )
 
 
-@functools.cache
 def is_gated(func: Callable[..., Any]) -> bool:
     """Report whether a tool is behind the confirm gate (it takes ``confirmed``)."""
-    try:
-        return "confirmed" in inspect.signature(func).parameters
-    except (TypeError, ValueError):
-        return False
+    return "confirmed" in inspect.signature(func).parameters
 
 
-def is_input_required(result: Any) -> bool:
-    """Report whether a tool result asks the client for input instead of answering."""
-    return isinstance(result, mcp_types.InputRequiredResult)
+def ask_first(func: Callable[..., Any], mode: ConfirmationMode) -> Callable[..., Any]:
+    """Put the approval step in front of a tool, or return the tool if it needs none."""
+    if mode == "off" or not is_gated(func):
+        return func
+
+    @functools.wraps(func)
+    def wrapper(**arguments: Any) -> Any:
+        return confirm_call(func.__name__, arguments, lambda args: func(**args), mode)
+
+    return wrapper
 
 
 def confirm_call(
@@ -190,40 +210,40 @@ def confirm_call(
     run: Callable[[dict[str, Any]], Any],
     mode: ConfirmationMode,
 ) -> Any:
-    """Run a gated tool call, asking the user first when ``mode`` says so.
+    """Run a gated tool call, asking the user first if it is a confirmed one.
 
     Args:
         tool_name: The tool the agent called (the inner tool for ``execute_tool``).
         arguments: The validated arguments, ``confirmed`` included.
         run: Calls the tool with the given arguments.
-        mode: One of ``CONFIRMATION_MODES``.
+        mode: ``elicit`` or ``require``.
 
     Returns:
         The tool's result, an ``InputRequiredResult`` (the user has not answered
         yet), or a ``ToolError`` payload when the call did not run.
     """
-    if mode == "off" or arguments.get("confirmed") is not True:
+    if not arguments.get("confirmed"):  # the same test as in the tools
         return run(arguments)
 
     ctx = _current_context()
-    channel = human_channel(ctx)
-    if channel is None:
+    call = _PendingCall(tool_name, arguments, run, human_channel(ctx), str(uuid.uuid4()))
+    with share_correlation_id(call.id):
+        if call.channel == "round_trip":
+            return _confirm_round_trip(ctx, call)
+        if call.channel == "session":
+            return _confirm_session(ctx, call)
         if mode == "require":
-            _audit(tool_name, None, "unavailable")
-            return _error(
-                tool_name,
+            return _refuse(
+                call,
+                "unavailable",
                 ErrorCode.CONFIRMATION_UNAVAILABLE,
                 f"{tool_name} needs the user's approval, but this client cannot ask its "
-                "user (it did not declare MCP elicitation). Nothing was changed.",
+                "user (it did not declare MCP elicitation).",
                 "Use an MCP client that supports elicitation, or ask the server operator "
                 "about the server.confirmation setting.",
             )
-        _audit(tool_name, None, "skipped")
+        _audit(call, "skipped")
         return run(arguments)
-
-    if channel == "round_trip":
-        return _confirm_round_trip(ctx, tool_name, arguments, run)
-    return _confirm_session(ctx, tool_name, arguments, run)
 
 
 def human_channel(ctx: Any) -> Channel | None:
@@ -255,41 +275,39 @@ def human_channel(ctx: Any) -> Channel | None:
     return "round_trip" if version in MODERN_PROTOCOL_VERSIONS else "session"
 
 
-def build_message(tool_name: str, preview: Any) -> str:
+def build_message(tool_name: str, preview: Any, arguments: dict[str, Any]) -> str:
     """Describe the pending call for the user, from the tool's own preview.
 
     The first line is always the server's. What the agent chose (names,
     descriptions, scripts) appears inside the preview's sentences, which are kept to
     one paragraph, or as values under their keys; multi-line values are indented.
     Control and format characters are shown escaped, so a value cannot hide text or
-    reorder it on screen.
+    reorder it on screen, and a long value is cut without hiding the other fields.
+    A preview without details is shown with the call's arguments instead.
     """
     kind = "a destructive action" if tool_name in DESTRUCTIVE_TOOLS else "a change"
-    parts = [f"The agent wants to run {tool_name}, {kind} on your Kubeflow cluster."]
-    if isinstance(preview, dict):
-        data = preview.get("data") if isinstance(preview.get("data"), dict) else {}
-        sentences = _sentences_for_people(preview.get("message") or data.get("message"))
-        if sentences:
-            parts.append(sentences)
-        details = preview.get("config") if isinstance(preview.get("config"), dict) else data
-        details = mask_sensitive_data(
-            {
-                key: value
-                for key, value in details.items()
-                # Legacy runtime previews say {"action": "preview"}; other actions matter.
-                if key != "message" and not (key == "action" and value == "preview")
-            }
-        )
-        warnings = _warnings(details)
-        if warnings:
-            parts.append("\n".join(f"Warning: {_inline(warning)}" for warning in warnings))
-        rendered = _render_details(
-            {key: value for key, value in details.items() if not _WARNING_KEY.search(key)}
-        )
-        if rendered:
-            parts.append(rendered)
-    parts.append("Approve it?")
-    return "\n\n".join(parts)
+    preview = preview if isinstance(preview, dict) else {}
+    # Runtime previews still use the legacy shape: "data" with {"action": "preview"}.
+    details = next(
+        (preview[key] for key in ("config", "data") if isinstance(preview.get(key), dict)),
+        arguments,
+    )
+    message = preview.get("message") or details.get("message")
+    details = mask_sensitive_data(
+        {
+            key: value
+            for key, value in details.items()
+            if key not in ("message", "confirmed") and (key, value) != ("action", "preview")
+        }
+    )
+    parts = [
+        f"The agent wants to run {tool_name}, {kind} on your Kubeflow cluster.",
+        _sentences_for_people(message),
+        "\n".join(f"Warning: {_short_line(warning)}" for warning in _warnings(details)),
+        _render_details({k: v for k, v in details.items() if not _WARNING_KEY.search(k)}),
+        "Approve it?",
+    ]
+    return "\n\n".join(part for part in parts if part)
 
 
 def call_digest(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -298,71 +316,62 @@ def call_digest(tool_name: str, arguments: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _confirm_round_trip(
-    ctx: Any, tool_name: str, arguments: dict[str, Any], run: Callable[[dict[str, Any]], Any]
-) -> Any:
+def _confirm_round_trip(ctx: Any, call: _PendingCall) -> Any:
     """2026-07-28: ask through an InputRequiredResult and act on the client's retry."""
-    digest = call_digest(tool_name, arguments)
-    answers = ctx.input_responses
-    state = ctx.request_state
-    answer = answers.get(INPUT_KEY) if answers else None
-
-    if answer is None or state is None:
-        preview = run({**arguments, "confirmed": False})
+    digest = call_digest(call.tool, call.arguments)
+    answer = (ctx.input_responses or {}).get(INPUT_KEY)
+    if answer is None or ctx.request_state is None:
+        preview = call.run({**call.arguments, "confirmed": False})
         if _is_error(preview):
             return preview
-        approval_id = _new_approval_id()
-        _audit(tool_name, "round_trip", "requested", approval_id)
+        _audit(call, "requested")
+        message = build_message(call.tool, preview, call.arguments)
         return mcp_types.InputRequiredResult(
-            input_requests={INPUT_KEY: _elicit_request(build_message(tool_name, preview))},
-            request_state=json.dumps(
-                {"v": _STATE_VERSION, "id": approval_id, "tool": tool_name, "digest": digest}
-            ),
+            input_requests={INPUT_KEY: _elicit_request(message)},
+            request_state=json.dumps({"id": call.id, "digest": digest}),
         )
 
-    minted = _read_state(state)
-    approval_id = minted.get("id") if isinstance(minted.get("id"), str) else None
-    if approval_id is None or minted.get("tool") != tool_name or minted.get("digest") != digest:
-        _audit(tool_name, "round_trip", "mismatch", approval_id)
-        return _error(
-            tool_name,
+    question = _read_state(ctx.request_state)
+    call = replace(call, id=question.get("id"))
+    if question.get("digest") != digest:
+        return _refuse(
+            call,
+            "mismatch",
             ErrorCode.CONFIRMATION_MISMATCH,
-            f"The user's answer was for a different call than this {tool_name} call. "
-            "Nothing was changed.",
+            f"The user's answer was for a different call than this {call.tool} call.",
             "Call the tool again; the user will be asked again.",
         )
-
-    decision = _decision(answer)
-    if decision == "accept" and not _used_approvals.claim(approval_id):
-        _audit(tool_name, "round_trip", "replayed", approval_id)
-        return _error(
-            tool_name,
+    if not _answered.claim(question["id"]):
+        return _refuse(
+            call,
+            "replayed",
             ErrorCode.CONFIRMATION_MISMATCH,
-            f"This approval for {tool_name} was already used. Nothing was changed.",
+            f"The user already answered this question about {call.tool}.",
             "If the user still wants it, call the tool again; they will be asked again.",
         )
-    return _act_on(tool_name, "round_trip", decision, arguments, run, approval_id)
+    content = getattr(answer, "content", None)
+    approved = isinstance(content, dict) and content.get(APPROVE_FIELD) is True
+    # The question went out in another request; log its answer and the run under the same ID.
+    with share_correlation_id(question["id"]):
+        return _act_on(call, getattr(answer, "action", None), approved)
 
 
-def _confirm_session(
-    ctx: Any, tool_name: str, arguments: dict[str, Any], run: Callable[[dict[str, Any]], Any]
-) -> Any:
+def _confirm_session(ctx: Any, call: _PendingCall) -> Any:
     """Before 2026-07-28: ask with ctx.elicit() while this call waits."""
-    preview = run({**arguments, "confirmed": False})
+    preview = call.run({**call.arguments, "confirmed": False})
     if _is_error(preview):
         return preview
-    message = build_message(tool_name, preview)
-    approval_id = _new_approval_id()
+    message = build_message(call.tool, preview, call.arguments)
     if not _waiting.acquire(blocking=False):
-        _audit(tool_name, "session", "busy", approval_id)
-        return _error(
-            tool_name,
+        return _refuse(
+            call,
+            "busy",
             ErrorCode.CONFIRMATION_FAILED,
-            f"Too many approval requests are already waiting for an answer, so {tool_name} "
-            "was not sent to the user. Nothing was changed.",
+            f"Too many approval requests are already waiting for an answer, so {call.tool} "
+            "was not sent to the user.",
             "Ask the user to answer the open approval requests, then try again.",
         )
-    _audit(tool_name, "session", "requested", approval_id)
+    _audit(call, "requested")
 
     async def ask() -> Any:
         # The tool's worker thread waits for the answer, so the wait has a limit.
@@ -371,61 +380,42 @@ def _confirm_session(
 
     try:
         # Sync tools run in an AnyIO worker thread; the elicitation runs on the loop.
-        result = anyio.from_thread.run(ask)
+        answer = anyio.from_thread.run(ask)
     except TimeoutError:
-        _audit(tool_name, "session", "timeout", approval_id)
-        return _error(
-            tool_name,
+        return _refuse(
+            call,
+            "timeout",
             ErrorCode.CONFIRMATION_FAILED,
-            f"The user did not answer the approval request for {tool_name} in time. "
-            "Nothing was changed.",
+            f"The user did not answer the approval request for {call.tool} in time.",
             "Ask the user whether to try again.",
         )
     except Exception as exc:  # noqa: BLE001 - any failure to ask must fail closed
-        _audit(tool_name, "session", "failed", approval_id, exc_info=True)
-        return _error(
-            tool_name,
+        return _refuse(
+            call,
+            "failed",
             ErrorCode.CONFIRMATION_FAILED,
-            f"Could not get the user's approval for {tool_name} ({type(exc).__name__}). "
-            "Nothing was changed.",
+            f"Could not get the user's approval for {call.tool} ({type(exc).__name__}).",
             "Ask the user whether to try again.",
+            exc_info=True,
         )
     finally:
         _waiting.release()
-    action = getattr(result, "action", None)
-    approved = action == "accept" and getattr(getattr(result, "data", None), APPROVE_FIELD, None)
-    decision: Decision = (
-        "accept" if approved is True else ("cancel" if action == "cancel" else "decline")
-    )
-    return _act_on(tool_name, "session", decision, arguments, run, approval_id)
+    approved = getattr(getattr(answer, "data", None), APPROVE_FIELD, None) is True
+    return _act_on(call, answer.action, approved)
 
 
-def _act_on(
-    tool_name: str,
-    channel: Channel,
-    decision: Decision,
-    arguments: dict[str, Any],
-    run: Callable[[dict[str, Any]], Any],
-    approval_id: str,
-) -> Any:
-    _audit(tool_name, channel, decision, approval_id)
-    if decision == "accept":
-        return run(arguments)
-    return _error(
-        tool_name,
+def _act_on(call: _PendingCall, action: str | None, approved: bool) -> Any:
+    """Run the call only if the user submitted the form with the box ticked."""
+    if action == "accept" and approved:
+        _audit(call, "accept")
+        return call.run(call.arguments)
+    return _refuse(
+        call,
+        "cancel" if action == "cancel" else "decline",
         ErrorCode.CONFIRMATION_DECLINED,
-        f"The user did not approve {tool_name}. Nothing was changed.",
+        f"The user did not approve {call.tool}.",
         "Tell the user the action did not run. Do not retry unless the user asks.",
     )
-
-
-def _decision(answer: Any) -> Decision:
-    """'accept' only for an accepted form that approves; otherwise 'decline' or 'cancel'."""
-    action = getattr(answer, "action", None)
-    if action == "accept":
-        content = getattr(answer, "content", None) or {}
-        return "accept" if content.get(APPROVE_FIELD) is True else "decline"
-    return "cancel" if action == "cancel" else "decline"
 
 
 def _elicit_request(message: str) -> mcp_types.ElicitRequest:
@@ -437,75 +427,67 @@ def _elicit_request(message: str) -> mcp_types.ElicitRequest:
 
 
 def _read_state(state: Any) -> dict[str, Any]:
-    """The state this module minted, or ``{}`` if it is not ours or not this version."""
+    """The state sent with the question, or ``{}`` if this module did not write it."""
     try:
-        minted = json.loads(state)
+        question = json.loads(state)
     except (TypeError, ValueError):
         return {}
-    if not isinstance(minted, dict) or minted.get("v") != _STATE_VERSION:
-        return {}
-    return minted
-
-
-def _new_approval_id() -> str:
-    return secrets.token_urlsafe(12)
+    return question if isinstance(question, dict) else {}
 
 
 def _sentences_for_people(text: Any) -> str:
     """The preview's own sentences as one paragraph, without the ones for the agent."""
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str):
         return ""
-    return _visible(
-        " ".join(
-            sentence
-            for sentence in _SENTENCE_END.split(" ".join(text.split()))
-            if "confirmed=" not in sentence.lower()
-        )
-    )
+    sentences = _SENTENCE_END.split(" ".join(text.split()))
+    return _short_line(" ".join(s for s in sentences if not _FOR_THE_AGENT.fullmatch(s)))
 
 
 def _warnings(details: dict[str, Any]) -> list[str]:
     found: list[str] = []
     for key, value in details.items():
-        if not _WARNING_KEY.search(key) or not value:
-            continue
-        values = value if isinstance(value, list | tuple) else [value]
-        found.extend(str(item) for item in values if item)
+        if _WARNING_KEY.search(key) and value:
+            found.extend(map(str, value if isinstance(value, list | tuple) else [value]))
     return found
 
 
 def _render_details(details: dict[str, Any]) -> str:
-    """One ``key: value`` line per field, in a stable order; empty fields are left out."""
-    lines: list[str] = []
-    for key in sorted(details):
-        value = details[key]
-        if value is None:
-            continue
-        if isinstance(value, str) and len(value.splitlines()) > 1:
-            # Multi-line text (a script, pipeline code) goes on its own indented lines.
-            lines.append(f"{key}:")
-            lines.extend(f"  {_visible(line)}" for line in value.splitlines())
-        else:
-            lines.append(f"{key}: {_render_value(value)}")
-    rendered = "\n".join(lines)
-    if len(rendered) > _MAX_DETAILS_CHARS:
-        rendered = rendered[:_MAX_DETAILS_CHARS].rstrip() + "\n... (truncated)"
-    return rendered
+    """One ``key: value`` line per field, in a stable order; fields set to None are left out.
+
+    When the text gets too long, the longest values are cut until all fit. Cutting the end
+    off instead would let a long command hide the image or the namespace that sort after it.
+    """
+    fields = {k: _render_value(v) for k, v in sorted(details.items()) if v is not None}
+    room = _MAX_DETAILS_CHARS
+    longest = room
+    sizes = sorted(len(text) for text in fields.values())
+    for index, size in enumerate(sizes):
+        share = room // (len(sizes) - index)
+        if size > share:
+            longest = share
+            break
+        room -= size
+    return "\n".join(f"{_inline(key)}:{_cut(text, longest)}" for key, text in fields.items())
+
+
+def _cut(text: str, longest: int) -> str:
+    if len(text) <= longest:
+        return text
+    return f"{text[:longest].rstrip()}... ({len(text) - longest} more characters)"
 
 
 def _render_value(value: Any) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return _inline(value)
-    if isinstance(value, int | float):
-        return str(value)
-    if isinstance(value, list | tuple) and all(
-        isinstance(item, str | int | float) and not isinstance(item, bool) for item in value
-    ):
-        return ", ".join(_inline(str(item)) for item in value) if value else "(none)"
-    # JSON escapes line breaks, control characters and non-ASCII text itself.
-    return json.dumps(value, sort_keys=True, default=str, separators=(", ", ": "))
+    if not isinstance(value, str):
+        return " " + _visible(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str))
+    lines = value.splitlines()
+    if len(lines) > 1:
+        # Multi-line text (a script, pipeline code) goes on its own indented lines.
+        return "".join(f"\n  {_visible(line)}" for line in lines)
+    return " " + _inline(value)
+
+
+def _short_line(text: str) -> str:
+    return _cut(_inline(text), _MAX_TEXT_CHARS)
 
 
 def _inline(text: str) -> str:
@@ -514,18 +496,16 @@ def _inline(text: str) -> str:
 
 
 def _visible(text: str) -> str:
-    """Escape control and format characters (terminal escapes, bidi overrides)."""
+    """Escape control, format and line-break characters (terminal escapes, bidi overrides)."""
     return "".join(
-        char
-        if char in "\n\t" or unicodedata.category(char) not in ("Cc", "Cf")
-        else f"\\u{ord(char):04x}"
+        json.dumps(char)[1:-1]
+        if char != "\t" and unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        else char
         for char in text
     )
 
 
 def _current_context() -> Any:
-    from fastmcp.server.dependencies import get_context
-
     try:
         return get_context()
     except RuntimeError:  # called outside an MCP request, e.g. from a unit test
@@ -536,40 +516,41 @@ def _is_error(result: Any) -> bool:
     return isinstance(result, dict) and ("error" in result or "error_code" in result)
 
 
-def _error(tool_name: str, code: str, message: str, hint: str) -> dict[str, Any]:
-    payload = ToolError(error=message, error_code=code, hint=hint).model_dump()
-    payload["tool"] = tool_name
-    return payload
-
-
-def _audit(
-    tool_name: str,
-    channel: Channel | None,
+def _refuse(
+    call: _PendingCall,
     outcome: Outcome,
-    approval_id: str | None = None,
+    code: str,
+    message: str,
+    hint: str,
     *,
     exc_info: bool = False,
-) -> None:
-    """Log the confirmation step and mark it on the tool's span (``_audit_wrap``).
+) -> dict[str, Any]:
+    """Audit why the call does not run and tell the agent."""
+    _audit(call, outcome, exc_info=exc_info)
+    error = ToolError(error=f"{message} Nothing was changed.", error_code=code, hint=hint)
+    return {**error.model_dump(), "tool": call.tool}
 
-    On 2026-07-28 the question and the answer arrive in separate requests, each
-    with its own correlation id; ``id`` ties the two audit lines together.
+
+def _audit(call: _PendingCall, outcome: Outcome, *, exc_info: bool = False) -> None:
+    """Log the confirmation step and mark it on the current span.
+
     ``exc_info`` adds the traceback of the exception being handled to the log line;
     the agent never sees it.
     """
-    confirmation: dict[str, Any] = {"channel": channel, "outcome": outcome}
-    if approval_id is not None:
-        confirmation["id"] = approval_id
+    confirmation = {"channel": call.channel, "outcome": outcome, "id": call.id}
     logger.log(
         logging.WARNING if outcome in _WARNING_OUTCOMES else logging.INFO,
         "tool_confirmation",
-        extra={"audit": True, "tool": tool_name, "confirmation": confirmation},
+        extra={
+            "audit": True,
+            "tool": call.tool,
+            "parameters": mask_sensitive_data(call.arguments),
+            "confirmation": confirmation,
+        },
         exc_info=exc_info,
     )
     if _trace is not None:
         span = _trace.get_current_span()
-        span.set_attribute("kubeflow.confirmation.outcome", outcome)
-        if channel is not None:
-            span.set_attribute("kubeflow.confirmation.channel", channel)
-        if approval_id is not None:
-            span.set_attribute("kubeflow.confirmation.id", approval_id)
+        for key, value in confirmation.items():
+            if value is not None:
+                span.set_attribute(f"kubeflow.confirmation.{key}", value)
