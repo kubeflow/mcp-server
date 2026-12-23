@@ -115,6 +115,11 @@ def test_resilience_config_allows_zero_recovery_timeout():
             config={"env": {"KUBEFLOW_MCP_CB_FAILURE_THRESHOLD": "10"}},
             expected_output={"field": "resilience.cb_failure_threshold", "value": 10},
         ),
+        TestCase(
+            name="KUBEFLOW_MCP_PUBLIC_URL sets the public URL",
+            config={"env": {"KUBEFLOW_MCP_PUBLIC_URL": "https://mcp.example.com"}},
+            expected_output={"field": "auth.public_url", "value": "https://mcp.example.com"},
+        ),
     ],
 )
 def test_load_config_env_overrides(test_case):
