@@ -75,10 +75,14 @@ def _get_controller_namespace() -> str | None:
 
         cfg = load_config()
     except Exception as e:
+        # The loader error carries the config path and, for a parse failure, the
+        # offending line and a snippet of the document, which can include the
+        # auth_token. Keep it in the server log and give the caller a safe message.
+        logger.warning("Could not read the MCP config: %s", e, exc_info=True)
         raise ControllerNamespaceConfigError(
-            f"Could not read the controller namespace from the MCP config: {e}. "
+            "Could not read the controller namespace from the MCP config. "
             "Fix the config, set KUBEFLOW_MCP_CONTROLLER_NAMESPACE, or pass namespace=."
-        ) from e
+        ) from None
     if cfg.trainer.controller_namespace:
         return cfg.trainer.controller_namespace
     return None
@@ -308,6 +312,21 @@ def inspect_controller(
                 "events": event_list,
                 "count": len(event_list),
             }
+        ).model_dump()
+
+    except ControllerNamespaceConfigError as e:
+        # A config the server cannot read is not an infrastructure failure: counting it
+        # as one would open the breaker and refuse callers that pass their own namespace.
+        logger.warning(
+            "inspect_controller(%s, %s) could not read the config: %s", view, namespace, e
+        )
+        return ToolError(
+            error=str(e),
+            error_code=ErrorCode.CONFIG_ERROR,
+            details={
+                "hint": "Fix the MCP config file, set KUBEFLOW_MCP_CONTROLLER_NAMESPACE, "
+                "or pass namespace=.",
+            },
         ).model_dump()
 
     except Exception as e:

@@ -24,6 +24,7 @@ import pytest
 from kubeflow.trainer.constants import constants as trainer_constants
 from kubernetes.client.exceptions import ApiException
 from tests.common import (
+    CONFIG_ERROR,
     FAILED,
     KUBERNETES_ERROR,
     PERMISSION_DENIED,
@@ -35,8 +36,10 @@ from tests.common import (
 )
 
 from kubeflow_mcp.common import utils as mcp_utils
+from kubeflow_mcp.common.constants import is_infrastructure_error, record_tool_result
 from kubeflow_mcp.conftest import create_mock_trainjob, verify_tool_error, verify_tool_success
 from kubeflow_mcp.core.policy import get_allowed_tools
+from kubeflow_mcp.core.resilience import CircuitBreaker, CircuitState
 from kubeflow_mcp.trainer.api.platform import (
     ControllerNamespaceConfigError,
     _find_controller_pod,
@@ -894,11 +897,54 @@ def test_inspect_controller_reports_config_failure_instead_of_missing_pod(
 
     result = inspect_controller()
 
-    error = verify_tool_error(result, error_code=KUBERNETES_ERROR)
+    error = verify_tool_error(result, error_code=CONFIG_ERROR)
     assert "config" in error["error"].lower()
     assert "No controller pod found" not in error["error"]
     # Discovery stops at the config failure instead of scanning the default namespaces.
     mock_k8s_apis["core_v1"].list_namespaced_pod.assert_not_called()
+
+
+def test_inspect_controller_config_failure_keeps_the_cause_out_of_the_response(
+    mock_k8s_apis, monkeypatch
+):
+    """The caller gets a safe diagnostic: no config path, no parse detail, no cause."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+
+    def _broken_config():
+        raise ValueError(
+            "while parsing a block mapping in /etc/kubeflow/mcp/config.yaml, line 4, column 12: "
+            "auth_token: s3cr3t-token"
+        )
+
+    monkeypatch.setattr("kubeflow_mcp.core.config.load_config", _broken_config)
+
+    result = inspect_controller()
+
+    error = verify_tool_error(result, error_code=CONFIG_ERROR)
+    rendered = f"{error['error']} {error.get('details') or {}}"
+    assert "/etc/kubeflow" not in rendered
+    assert "s3cr3t-token" not in rendered
+    assert "line 4" not in rendered
+
+
+def test_config_failures_do_not_open_the_breaker(mock_k8s_apis, monkeypatch):
+    """A config refusal is not an infrastructure failure, so it must not open the breaker."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "kubeflow_mcp.core.config.load_config",
+        MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
+    )
+    breaker = CircuitBreaker()
+
+    for _ in range(breaker.failure_threshold + 1):
+        result = inspect_controller()
+        assert result["error_code"] == CONFIG_ERROR
+        assert is_infrastructure_error(result) is False
+        record_tool_result(breaker, result)
+
+    assert breaker.state == CircuitState.CLOSED
+    assert breaker.failure_count == 0
+    assert breaker.acquire() is not None
 
 
 def test_find_controller_pod_raises_config_error_without_scanning(mock_k8s_apis, monkeypatch):
@@ -931,7 +977,7 @@ def test_inspect_controller_stops_discovery_when_config_fails(mock_k8s_apis, mon
 
     result = inspect_controller()
 
-    error = verify_tool_error(result, error_code=KUBERNETES_ERROR)
+    error = verify_tool_error(result, error_code=CONFIG_ERROR)
     assert "config" in error["error"].lower()
     mock_k8s_apis["core_v1"].read_namespaced_pod_log.assert_not_called()
 
