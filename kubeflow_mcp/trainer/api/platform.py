@@ -48,13 +48,23 @@ _LOG_TAIL_DEFAULT = 200
 
 _DEFAULT_CONTROLLER_NAMESPACES = ["kubeflow", "kubeflow-system"]
 
+
+class ControllerNamespaceConfigError(RuntimeError):
+    """The controller namespace override exists but could not be read."""
+
+
 _PATCH_ALLOWED_KEYS = frozenset({"spec", "metadata"})
 _CLUSTER_RUNTIME_KIND = "ClusterTrainingRuntime"
 _SPEC_ALLOWED_KEYS = frozenset({"template", "labels", "annotations"})
 
 
 def _get_controller_namespace() -> str | None:
-    """Get controller namespace from env/config override, or None for auto-scan."""
+    """Get controller namespace from env/config override, or None for auto-scan.
+
+    A config that cannot be read is raised, not treated as "no override": falling
+    back to the default namespaces hides the failure, because the scan then looks
+    somewhere the controller is not and reports it as missing.
+    """
     import os
 
     ns = os.getenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE")
@@ -64,10 +74,18 @@ def _get_controller_namespace() -> str | None:
         from kubeflow_mcp.core.config import load_config
 
         cfg = load_config()
-        if cfg.trainer.controller_namespace:
-            return cfg.trainer.controller_namespace
-    except Exception:
-        pass
+    except Exception as e:
+        # The loader error carries the config path and, for a parse failure, the
+        # offending line and a snippet of the document, which can include the
+        # auth_token. It reaches neither the caller nor the log buffer that
+        # get_server_logs returns to a read-only caller: only its type is logged.
+        logger.warning("Could not read the MCP config (%s)", type(e).__name__)
+        raise ControllerNamespaceConfigError(
+            "Could not read the controller namespace from the MCP config. "
+            "Fix the config, set KUBEFLOW_MCP_CONTROLLER_NAMESPACE, or pass namespace=."
+        ) from None
+    if cfg.trainer.controller_namespace:
+        return cfg.trainer.controller_namespace
     return None
 
 
@@ -79,12 +97,19 @@ def _find_controller_pod(namespace: str | None = None):
     2. KUBEFLOW_MCP_CONTROLLER_NAMESPACE env var / config file
     3. Scan default namespaces: kubeflow, kubeflow-system
 
-    If no pod is found and any lookup failed, the last error is raised instead of
-    reporting the pod as missing: a failed search is not evidence of absence.
+    A config that cannot be read stops the search: scanning the default namespaces
+    would return a controller the caller did not ask for, and reporting the pod as
+    missing would hide the config failure. The default scan applies only when the
+    config loads and simply has no namespace override.
+
+    If a lookup itself failed, the last error is raised instead of reporting the pod
+    as missing: a failed search is not evidence of absence.
     """
-    core = mcp_utils.get_core_v1_api()
+    # Resolved before the client is created: a broken kubeconfig would otherwise raise
+    # first and a config failure would be reported, and counted, as an infrastructure one.
     configured_ns = namespace or _get_controller_namespace()
     namespaces = [configured_ns] if configured_ns else _DEFAULT_CONTROLLER_NAMESPACES
+    core = mcp_utils.get_core_v1_api()
 
     last_error: Exception | None = None
     for ns in namespaces:
@@ -290,6 +315,21 @@ def inspect_controller(
                 "events": event_list,
                 "count": len(event_list),
             }
+        ).model_dump()
+
+    except ControllerNamespaceConfigError as e:
+        # A config the server cannot read is not an infrastructure failure: counting it
+        # as one would open the breaker and refuse callers that pass their own namespace.
+        logger.warning(
+            "inspect_controller(%s, %s) could not read the config: %s", view, namespace, e
+        )
+        return ToolError(
+            error=str(e),
+            error_code=ErrorCode.CONFIG_ERROR,
+            details={
+                "hint": "Fix the MCP config file, set KUBEFLOW_MCP_CONTROLLER_NAMESPACE, "
+                "or pass namespace=.",
+            },
         ).model_dump()
 
     except Exception as e:

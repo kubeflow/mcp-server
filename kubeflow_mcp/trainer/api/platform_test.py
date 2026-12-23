@@ -24,6 +24,7 @@ import pytest
 from kubeflow.trainer.constants import constants as trainer_constants
 from kubernetes.client.exceptions import ApiException
 from tests.common import (
+    CONFIG_ERROR,
     FAILED,
     KUBERNETES_ERROR,
     PERMISSION_DENIED,
@@ -35,9 +36,13 @@ from tests.common import (
 )
 
 from kubeflow_mcp.common import utils as mcp_utils
+from kubeflow_mcp.common.constants import is_infrastructure_error, record_tool_result
 from kubeflow_mcp.conftest import create_mock_trainjob, verify_tool_error, verify_tool_success
 from kubeflow_mcp.core.policy import get_allowed_tools
+from kubeflow_mcp.core.resilience import CircuitBreaker, CircuitState
 from kubeflow_mcp.trainer.api.platform import (
+    ControllerNamespaceConfigError,
+    _find_controller_pod,
     create_runtime,
     delete_runtime,
     inspect_controller,
@@ -876,3 +881,172 @@ def test_platform_classifies_api_errors(
     verify_tool_error(result, error_code=expected)
     if tool is delete_runtime and method == "list_cluster_custom_object":
         mock_k8s_apis["custom"].delete_cluster_custom_object.assert_not_called()
+
+
+def test_inspect_controller_reports_config_failure_instead_of_missing_pod(
+    mock_k8s_apis, monkeypatch
+):
+    """A config that cannot be read must not be reported as a missing controller."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+
+    def _broken_config():
+        raise ValueError("invalid TOML in the MCP config file")
+
+    monkeypatch.setattr("kubeflow_mcp.core.config.load_config", _broken_config)
+    mock_k8s_apis["core_v1"].list_namespaced_pod.return_value = MagicMock(items=[])
+
+    result = inspect_controller()
+
+    error = verify_tool_error(result, error_code=CONFIG_ERROR)
+    assert "config" in error["error"].lower()
+    assert "No controller pod found" not in error["error"]
+    # Discovery stops at the config failure instead of scanning the default namespaces.
+    mock_k8s_apis["core_v1"].list_namespaced_pod.assert_not_called()
+
+
+def test_inspect_controller_config_failure_keeps_the_cause_out_of_the_response(
+    mock_k8s_apis, monkeypatch
+):
+    """The caller gets a safe diagnostic: no config path, no parse detail, no cause."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+
+    def _broken_config():
+        raise ValueError(
+            "while parsing a block mapping in /etc/kubeflow/mcp/config.yaml, line 4, column 12: "
+            "auth_token: s3cr3t-token"
+        )
+
+    monkeypatch.setattr("kubeflow_mcp.core.config.load_config", _broken_config)
+
+    result = inspect_controller()
+
+    error = verify_tool_error(result, error_code=CONFIG_ERROR)
+    rendered = f"{error['error']} {error.get('details') or {}}"
+    assert "/etc/kubeflow" not in rendered
+    assert "s3cr3t-token" not in rendered
+    assert "line 4" not in rendered
+
+
+def test_config_failure_keeps_the_loader_detail_out_of_the_server_logs(mock_k8s_apis, monkeypatch):
+    """get_server_logs must not carry the config path or a token from the loader error."""
+    import logging
+
+    from kubeflow_mcp.core.health import get_server_logs
+    from kubeflow_mcp.core.logging import BufferingHandler
+
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+
+    def _broken_config():
+        raise ValueError(
+            "while parsing a block mapping in /etc/kubeflow/mcp/config.yaml, line 4, column 12: "
+            "auth_token: s3cr3t-token"
+        )
+
+    monkeypatch.setattr("kubeflow_mcp.core.config.load_config", _broken_config)
+
+    handler = BufferingHandler()
+    platform_logger = logging.getLogger("kubeflow_mcp.trainer.api.platform")
+    platform_logger.addHandler(handler)
+    try:
+        inspect_controller()
+        logs = verify_tool_success(get_server_logs())
+    finally:
+        platform_logger.removeHandler(handler)
+
+    rendered = " ".join(entry["message"] for entry in logs["logs"])
+    assert "Could not read the MCP config (ValueError)" in rendered
+    assert "/etc/kubeflow" not in rendered
+    assert "s3cr3t-token" not in rendered
+
+
+def test_config_failure_is_reported_before_the_client_is_created(mock_k8s_apis, monkeypatch):
+    """A broken kubeconfig must not mask the config failure and be counted as infrastructure."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "kubeflow_mcp.core.config.load_config",
+        MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
+    )
+    get_core = MagicMock(side_effect=RuntimeError("could not load kubeconfig"))
+    monkeypatch.setattr("kubeflow_mcp.common.utils.get_core_v1_api", get_core)
+
+    result = inspect_controller()
+
+    verify_tool_error(result, error_code=CONFIG_ERROR)
+    get_core.assert_not_called()
+
+
+def test_config_failures_do_not_open_the_breaker(mock_k8s_apis, monkeypatch):
+    """A config refusal is not an infrastructure failure, so it must not open the breaker."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "kubeflow_mcp.core.config.load_config",
+        MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
+    )
+    breaker = CircuitBreaker()
+
+    for _ in range(breaker.failure_threshold + 1):
+        result = inspect_controller()
+        assert result["error_code"] == CONFIG_ERROR
+        assert is_infrastructure_error(result) is False
+        record_tool_result(breaker, result)
+
+    assert breaker.state == CircuitState.CLOSED
+    assert breaker.failure_count == 0
+    assert breaker.acquire() is not None
+
+
+def test_find_controller_pod_raises_config_error_without_scanning(mock_k8s_apis, monkeypatch):
+    """The config failure leaves _find_controller_pod directly, not after a scan."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "kubeflow_mcp.core.config.load_config",
+        MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
+    )
+
+    with pytest.raises(ControllerNamespaceConfigError):
+        _find_controller_pod()
+
+    mock_k8s_apis["core_v1"].list_namespaced_pod.assert_not_called()
+
+
+def test_inspect_controller_stops_discovery_when_config_fails(mock_k8s_apis, monkeypatch):
+    """A controller in a default namespace is not used when the config cannot be read."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "kubeflow_mcp.core.config.load_config",
+        MagicMock(side_effect=ValueError("invalid TOML in the MCP config file")),
+    )
+    pod = MagicMock()
+    pod.metadata.name = "kubeflow-trainer-controller-manager-abc"
+    pod.metadata.namespace = "kubeflow"
+    pod.status.phase = "Running"
+    mock_k8s_apis["core_v1"].list_namespaced_pod.return_value = MagicMock(items=[pod])
+    mock_k8s_apis["core_v1"].read_namespaced_pod_log.return_value = "controller log line"
+
+    result = inspect_controller()
+
+    error = verify_tool_error(result, error_code=CONFIG_ERROR)
+    assert "config" in error["error"].lower()
+    mock_k8s_apis["core_v1"].read_namespaced_pod_log.assert_not_called()
+
+
+def test_inspect_controller_scans_defaults_when_config_loads_without_override(
+    mock_k8s_apis, monkeypatch
+):
+    """A config that loads and sets no namespace keeps the default discovery."""
+    monkeypatch.delenv("KUBEFLOW_MCP_CONTROLLER_NAMESPACE", raising=False)
+    cfg = MagicMock()
+    cfg.trainer.controller_namespace = None
+    monkeypatch.setattr("kubeflow_mcp.core.config.load_config", lambda: cfg)
+    pod = MagicMock()
+    pod.metadata.name = "kubeflow-trainer-controller-manager-abc"
+    pod.metadata.namespace = "kubeflow"
+    pod.status.phase = "Running"
+    mock_k8s_apis["core_v1"].list_namespaced_pod.return_value = MagicMock(items=[pod])
+    mock_k8s_apis["core_v1"].read_namespaced_pod_log.return_value = "controller log line"
+
+    result = inspect_controller()
+
+    data = verify_tool_success(result)
+    assert data["pod"] == "kubeflow-trainer-controller-manager-abc"
+    assert data["namespace"] == "kubeflow"
