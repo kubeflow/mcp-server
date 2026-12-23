@@ -9,7 +9,7 @@ Guidance for monitoring, diagnosing, and managing Kubeflow Trainer jobs in clust
 When CNCF Kueue manages batch scheduling for Kubeflow Trainer:
 - A `TrainJob` is submitted with `labels={"kueue.x-k8s.io/queue-name": "<queue-name>"}`.
 - Kueue creates an associated `Workload` resource in the same namespace to track admission and quota.
-- Until quota is admitted, the `TrainJob` remains suspended (`spec.suspend: true`) and no worker pods are created.
+- Until the Workload is admitted, the `TrainJob` remains suspended (`spec.suspend: true`) and no worker pods are created.
 - `get_training_job` surfaces live queue details under `queue_status`.
 
 ---
@@ -38,7 +38,7 @@ When CNCF Kueue manages batch scheduling for Kubeflow Trainer:
 - **Root Cause**: All Kueue-managed `TrainJob`s start with `spec.suspend: true` while waiting in queue.
 - **Important**: Do **NOT** use `update_training_job(name, action="resume")` to resume a Kueue-managed job.
   - Manually resuming bypasses queue admission and causes reconciling conflicts with Kueue.
-  - Kueue will automatically set `spec.suspend: false` once quota is reserved.
+  - Kueue will automatically set `spec.suspend: false` once the Workload is admitted.
 
 ### 3. `inadmissible` (Configuration Mismatch)
 - **Root Cause**: The requested `LocalQueue` does not exist in the namespace, the associated `ClusterQueue` is stopped, or requested resources do not match any available `ResourceFlavor`.
@@ -53,5 +53,6 @@ When CNCF Kueue manages batch scheduling for Kubeflow Trainer:
   - `PodsReadyTimeout`: Scheduled pods took longer than the configured timeout to reach Ready status.
   - `Deactivated`: The workload was administratively deactivated (`spec.active: false`).
 - **Remediation**:
-  - Check `requeue_count` in `queue_status`. If `requeue_count > 0`, Kueue has requeued the job to wait for quota again.
+  - `Deactivated`: waiting does not help; ask the queue administrator to review it.
+  - Otherwise Kueue requeues the job on its own. `requeue_count` is the number of past requeues.
   - If repeatedly preempted, inform the user so they can adjust priority or request dedicated resources.

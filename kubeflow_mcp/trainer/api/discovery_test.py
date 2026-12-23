@@ -1082,6 +1082,13 @@ def _offline_pod_diagnostics():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _offline_queue_status():
+    """Keep unit tests from reaching a configured cluster; queue tests override this."""
+    with patch("kubeflow_mcp.trainer.api.discovery.get_trainjob_queue_status", return_value=None):
+        yield
+
+
 def test_job_details_include_pod_diagnostics():
     client = MagicMock()
     client.get_job.return_value = _fake_job("job-a", status="Created")
@@ -1154,7 +1161,7 @@ def test_get_training_job_surfaces_queue_status_queued():
 
     assert result["success"] is True
     assert result["data"]["queue_status"] == queue_status
-    assert "queued waiting for quota in 'gpu-queue'" in result["data"]["next_steps"][0]
+    assert "queued waiting for admission in 'gpu-queue'" in result["data"]["next_steps"][0]
     assert "trainer://guides/queue-states" in result["data"]["next_steps"][0]
 
 

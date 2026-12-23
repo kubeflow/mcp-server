@@ -30,6 +30,7 @@ from kubeflow_mcp.trainer.api.kueue import (
     MAX_QUEUE_MESSAGE_LENGTH,
     discover_kueue_version,
     get_trainjob_queue_status,
+    queue_hint,
     reset_kueue_cache,
 )
 
@@ -526,3 +527,9 @@ class TestGetTrainjobQueueStatus:
         assert res is not None
         assert res["state"] == "queued"
         assert res["reason"] == "Reconciling"
+
+
+def test_queue_hint_deactivated_does_not_suggest_waiting():
+    hint = queue_hint({"queue_name": "q", "state": "evicted", "reason": "Deactivated"})
+    assert hint is not None
+    assert "will not be requeued automatically" in hint

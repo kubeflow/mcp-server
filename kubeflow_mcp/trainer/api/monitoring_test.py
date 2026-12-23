@@ -1143,7 +1143,7 @@ class TestWaitForTraining:
         assert result["success"] is True
         assert result["data"]["reached"] is False
         assert result["data"]["queue_status"] == queue_status
-        assert "Job is queued waiting for quota in 'gpu-pool'" in result["data"]["hint"]
+        assert "Job is queued waiting for admission in 'gpu-pool'" in result["data"]["hint"]
         assert "trainer://guides/queue-states" in result["data"]["hint"]
 
     @patch(PATCH_NS_CHECK, return_value=None)
@@ -1641,4 +1641,11 @@ def test_empty_logs_distinguish_unknown_steps_from_absent_pods(
 def _offline_pod_diagnostics():
     """Pod detail parsing is exercised separately with Kubernetes model fixtures."""
     with patch("kubeflow_mcp.trainer.api.monitoring.get_training_pod_diagnostics", return_value={}):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _offline_queue_status():
+    """Keep unit tests from reaching a configured cluster; queue tests override this."""
+    with patch("kubeflow_mcp.trainer.api.monitoring.get_trainjob_queue_status", return_value=None):
         yield

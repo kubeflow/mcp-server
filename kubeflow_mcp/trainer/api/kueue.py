@@ -217,7 +217,14 @@ def queue_hint(queue_status: dict[str, Any]) -> str | None:
     if state == "inadmissible":
         return f"Job is inadmissible in queue '{q_name}'. Check queue configuration (see trainer://guides/queue-states)"
     if state == "queued":
-        return f"Job is queued waiting for quota in '{q_name}'. Read trainer://guides/queue-states"
+        return (
+            f"Job is queued waiting for admission in '{q_name}'. Read trainer://guides/queue-states"
+        )
+    if state == "evicted" and queue_status.get("reason") == "Deactivated":
+        return (
+            f"Job was deactivated in queue '{q_name}' and will not be requeued automatically. "
+            "Ask the queue administrator to review it (see trainer://guides/queue-states)"
+        )
     if state == "evicted":
         return f"Job was evicted ({queue_status.get('reason')}) from queue '{q_name}'. Read trainer://guides/queue-states"
     return None
