@@ -344,3 +344,64 @@ def test_tail_mode_max_lines_counts_carriage_return_updates() -> None:
     """Progress bars redraw with a bare CR, so one server-side line can hold many."""
     result, _, _ = _tail_logs(b"\r".join(b"step %d" % i for i in range(5000)), max_lines=2)
     assert result["data"]["logs"] == "step 4998\nstep 4999"
+
+
+def _previous_logs(
+    outcomes: list[Any], since_line: int | None
+) -> tuple[dict[str, Any], list[CountingBody]]:
+    """Read a step with no active log; each outcome is one pod's previous log or error."""
+    client = MagicMock()
+    client.get_job.return_value = SimpleNamespace(steps=[])
+    labels = {
+        monitoring.trainer_constants.JOBSET_RJOB_NAME_LABEL: "node",
+        monitoring.trainer_constants.JOB_INDEX_LABEL: "0",
+    }
+    pods = [
+        SimpleNamespace(metadata=SimpleNamespace(name=f"pod-{i}", labels=labels))
+        for i in range(len(outcomes))
+    ]
+    reads: list[Any] = []
+    bodies: list[CountingBody] = []
+    for outcome in outcomes:
+        if isinstance(outcome, bytes):
+            outcome, body, _ = response_for(outcome)
+            bodies.append(body)
+        reads.append(outcome)
+    with (
+        patch.object(monitoring, "get_trainer_client_for_namespace", return_value=client),
+        patch.object(monitoring, "get_core_v1_api") as core,
+        patch.object(monitoring, "check_namespace_allowed", return_value=None),
+    ):
+        core.return_value.list_namespaced_pod.return_value = SimpleNamespace(items=pods)
+        core.return_value.read_namespaced_pod_log.side_effect = reads
+        return monitoring.get_training_logs("job", namespace="ns", since_line=since_line), bodies
+
+
+@pytest.mark.parametrize("since_line", [None, 0])
+@pytest.mark.parametrize(
+    "outcome, hinted",
+    [
+        pytest.param(TimeoutError("read timed out"), True, id="timeout"),
+        pytest.param(ApiException(status=403), True, id="forbidden"),
+        pytest.param(ApiException(status=500), True, id="server_error"),
+        pytest.param(ApiException(status=400), False, id="never_restarted"),
+        pytest.param(b"", False, id="empty_log"),
+    ],
+)
+def test_failed_previous_log_read_is_not_reported_as_empty(
+    outcome: Any, hinted: bool, since_line: int | None
+) -> None:
+    result, _ = _previous_logs([outcome], since_line)
+    assert result["success"] is True
+    assert result["data"]["logs"] == ""
+    if hinted:
+        assert result["data"]["next_steps"] == [monitoring._LOGS_UNVERIFIED_HINT]
+    else:
+        assert "next_steps" not in result["data"]
+
+
+def test_recovered_previous_log_is_returned_without_an_unavailable_hint() -> None:
+    result, bodies = _previous_logs([TimeoutError("read timed out"), b"crash output"], None)
+    assert result["data"]["logs"] == "crash output"
+    assert "next_steps" not in result["data"]
+    assert all(body.closed for body in bodies)
