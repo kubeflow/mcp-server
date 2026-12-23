@@ -38,6 +38,7 @@ from kubeflow_mcp.common.utils import (
     get_trainer_client_for_namespace,
     get_trainer_effective_namespace,
     get_training_job_status,
+    list_trainjob_resources,
 )
 from kubeflow_mcp.core.policy import (
     apply_policy_filters,
@@ -220,12 +221,18 @@ def list_training_jobs(
         else:
             jobs = client.list_jobs()
 
+        # SDK 0.5 reports suspended jobs as Created; read their TrainJobs in one request.
+        trainjobs = (
+            list_trainjob_resources(namespace)
+            if any(getattr(job, "status", None) == "Created" for job in jobs)
+            else {}
+        )
         job_list = []
         for job in jobs:
             jr = job.runtime if hasattr(job, "runtime") else None
             job_data = {
                 "name": job.name,
-                "status": get_training_job_status(job, namespace),
+                "status": get_training_job_status(job, namespace, trainjobs),
                 "runtime": _trainjob_runtime_to_mcp(jr),
                 "created_at": _trainjob_created_at_to_mcp(job),
             }

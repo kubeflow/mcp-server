@@ -142,6 +142,19 @@ def delete_training_job(
         ).model_dump()
 
 
+def _status_after_suspend(trainjob: object) -> str:
+    """Return the status a suspended TrainJob reports, given the patched resource.
+
+    Trainer accepts ``spec.suspend`` on a finished job, which keeps its ``Complete``
+    or ``Failed`` status, as ``get_training_job_status`` reports it.
+    """
+    status = trainjob.get("status") if isinstance(trainjob, dict) else None
+    for condition in (status or {}).get("conditions") or []:
+        if condition.get("type") in {"Complete", "Failed"} and condition.get("status") == "True":
+            return str(condition["type"])
+    return mcp_utils.TRAINJOB_SUSPENDED
+
+
 def update_training_job(
     name: str,
     action: str,
@@ -160,7 +173,8 @@ def update_training_job(
 
     Returns:
         dict: Response containing ``job``, ``namespace``, ``action``, ``message``,
-        and, after a suspend, ``status`` (``Suspended``).
+        and, after a suspend, ``status`` (``Suspended``, or ``Complete``/``Failed``
+        for a job that had already finished).
 
     Raises:
         ToolError: If job not found or invalid action.
@@ -200,7 +214,7 @@ def update_training_job(
         api = mcp_utils.get_trainer_custom_objects_api()
         body = {"spec": {"suspend": action == "suspend"}}
 
-        api.patch_namespaced_custom_object(
+        patched = api.patch_namespaced_custom_object(
             group=trainer_constants.GROUP,
             version=trainer_constants.VERSION,
             namespace=ns,
@@ -220,7 +234,7 @@ def update_training_job(
         # A resumed job's status is unknown until the controller restarts it (or Kueue
         # admits it), so only a suspend reports one.
         if action == "suspend":
-            data["status"] = mcp_utils.TRAINJOB_SUSPENDED
+            data["status"] = _status_after_suspend(patched)
         return ToolResponse(data=data).model_dump()
 
     except Exception as e:
