@@ -156,6 +156,25 @@ class TestAccepted:
         assert summary.components[0]["packages_to_install"] == ["torch==2.5.1"]
         assert summary.pipeline_name == "aliased"
 
+    @pytest.mark.parametrize(
+        "signature",
+        [
+            "data: InputPath('Dataset')",
+            "out: OutputPath(str)",
+            "data: InputPath(Dataset)",
+            "out: dsl.OutputPath(dsl.Dataset)",
+        ],
+    )
+    def test_input_and_output_path_take_a_type_or_a_string(self, signature):
+        # InputPath and OutputPath take a string ("Dataset") or a type (str, Dataset).
+        code = (
+            "from kfp.dsl import InputPath, OutputPath\n"
+            + HEADER
+            + f"@dsl.component\ndef extra({signature}):\n    pass\n\n@dsl.pipeline\ndef p():\n    pass\n"
+        )
+        summary, err = check_pipeline_code(code)
+        assert err is None, err and err.details
+
     def test_component_bodies_are_not_restricted_but_are_scanned(self):
         code = (
             HEADER.replace(
@@ -229,6 +248,9 @@ class TestRejectedTopLevel:
             ("x: 'int'", "type annotation"),
             ("x: open('x')", "type annotation"),
             ("x: Output[open('x')]", "type annotation"),
+            ("x: dsl.OutputPath(open('x'))", "type annotation"),
+            ("x: dsl.OutputPath(42)", "type annotation"),
+            ("x: dsl.InputPath()", "type annotation"),
             ("x: int = len('abc')", "expected a literal value"),
             ("*args", "only take named parameters"),
             ("**kwargs", "only take named parameters"),
@@ -548,6 +570,35 @@ class TestRealCompile:
         assert importer["image"] is None
         assert "gs://bucket/data.csv" in str(importer["artifact_uri"])
         assert summary["images"] == ["python:3.11-slim"]
+
+    def test_input_and_output_path_with_a_type_pass_the_check_and_compile(self, tmp_path):
+        # OutputPath(Dataset) and InputPath(Dataset) pass check_pipeline_code and compile with kfp.
+        code = textwrap.dedent(
+            """\
+            from kfp import dsl
+            from kfp.dsl import Dataset, InputPath, OutputPath
+
+            @dsl.component(base_image="python:3.11")
+            def write(out: OutputPath(Dataset)):
+                with open(out, "w") as f:
+                    f.write("hello")
+
+            @dsl.component(base_image="python:3.11")
+            def read(data: InputPath(Dataset)):
+                print(open(data).read())
+
+            @dsl.pipeline(name="demo")
+            def demo():
+                read(data=write().output)
+            """
+        )
+        _, err = check_pipeline_code(code)
+        assert err is None, err and err.details
+
+        compiled, err = compile_pipeline_code(code, str(tmp_path))
+
+        assert err is None, err
+        assert compiled.documents[0]["pipelineInfo"]["name"] == "demo"
 
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="OS limits need POSIX (resource module)")
     def test_oversized_output_is_stopped_by_the_file_size_limit(self, tmp_path, monkeypatch):
