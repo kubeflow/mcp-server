@@ -362,6 +362,11 @@ class TestGetTrainerEffectiveNamespace:
         mock_trainer.return_value = SimpleNamespace(backend=SimpleNamespace())
         assert get_trainer_effective_namespace(None) == "default"
 
+    @patch(PATCH_TRAINER_CLIENT, side_effect=RuntimeError("no kubeconfig"))
+    def test_propagates_lookup_error(self, mock_trainer):
+        with pytest.raises(RuntimeError):
+            get_trainer_effective_namespace(None)
+
 
 class TestGetTrainerClientForNamespace:
     @patch(PATCH_TRAINER_CLIENT)
