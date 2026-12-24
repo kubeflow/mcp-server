@@ -141,6 +141,24 @@ class TestCreateSession:
         assert out["success"] is False
         assert out["error_code"] == "VALIDATION_ERROR"
 
+    @pytest.mark.parametrize("name", ["1etl", "9-nightly", "0"])
+    def test_name_starting_with_digit_rejected_before_preview(self, name):
+        """The operator's webhook accepts only DNS-1035 names, which start with a letter.
+
+        Accepting one here would show a clean preview, then fail on confirm with a
+        webhook 403 that reads as a permission problem.
+        """
+        out = sessions.create_spark_session(name=name)
+        assert out.get("status") != "preview"
+        assert out["error_code"] == "VALIDATION_ERROR"
+        assert "start with a letter" in out["error"]
+
+    @pytest.mark.parametrize("name", ["etl1", "a", "etl-2026-nightly"])
+    def test_name_starting_with_letter_still_previews(self, name):
+        out = sessions.create_spark_session(name=name)
+        assert out["status"] == "preview"
+        assert out["config"]["name"] == name
+
     def test_negative_executors_rejected(self):
         out = sessions.create_spark_session(num_executors=-1, confirmed=True)
         assert out["success"] is False
