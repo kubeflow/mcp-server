@@ -165,6 +165,19 @@ class TestValidation:
             create_pipeline("churn-prediction", PIPELINE_CODE)["error_code"] == "VALIDATION_ERROR"
         )
 
+    def test_exponential_constant_doubling_rejected_on_preview(self, kfp_client, no_compile):
+        lines = ["from kfp import dsl", "a0 = 'aaaaaaaaaa'"]
+        for i in range(1, 30):
+            lines.append(f"a{i} = [a{i - 1}, a{i - 1}]")
+        lines.append("@dsl.component\ndef step(x: list):\n    pass")
+        lines.append("@dsl.pipeline\ndef p(x: list = a29):\n    step(x=x)\n")
+
+        result = create_pipeline("churn-prediction", "\n".join(lines), confirmed=False)
+
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "expanded size" in result["error"]
+        assert kfp_client.namespaces == []
+
     def test_missing_kfp_explains_how_to_install(self, kfp_client, no_compile):
         kfp_client.get_pipeline.side_effect = ImportError("kfp is required")
         result = create_pipeline("churn-prediction", PIPELINE_CODE)

@@ -202,6 +202,88 @@ class TestRejectedTopLevel:
     def test_shadowing_an_import_is_rejected(self):
         assert "defined twice" in _error("from kfp import dsl\ndsl = 1\n")
 
+    def test_redefining_a_constant_is_rejected(self):
+        code = HEADER + "a = 'aaaa'\na = [a, a]\n\n@dsl.pipeline\ndef p():\n    pass\n"
+        assert "defined twice" in _error(code)
+
+    @pytest.mark.parametrize("container", ["list", "tuple"])
+    def test_exponential_constant_doubling_is_rejected(self, container):
+        lines = [HEADER, "a0 = 'aaaaaaaaaa'"]
+        open_ch, close_ch = ("[", "]") if container == "list" else ("(", ")")
+        for i in range(1, 25):
+            lines.append(f"a{i} = {open_ch}a{i - 1}, a{i - 1}{close_ch}")
+        lines.append("@dsl.pipeline\ndef p(x: list = a24):\n    step(x=1)\n")
+        assert "expanded size" in _error("\n".join(lines))
+
+    def test_deeply_nested_constant_chain_is_rejected(self):
+        depth = _compile.MAX_STATIC_VALUE_DEPTH + 5
+        lines = [HEADER, "a0 = []"]
+        for i in range(1, depth):
+            lines.append(f"a{i} = [a{i - 1}]")
+        lines.append(f"@dsl.pipeline\ndef p(x: list = a{depth - 1}):\n    step(x=1)\n")
+        assert "nested too deeply" in _error("\n".join(lines))
+
+    def test_deeply_nested_dict_constant_is_rejected(self):
+        depth = _compile.MAX_STATIC_VALUE_DEPTH + 2
+        nested = "{'a': " * depth + "1" + "}" * depth
+        code = HEADER + f"D = {nested}\n\n@dsl.pipeline\ndef p(x: dict = D):\n    step(x=1)\n"
+        assert "nested too deeply" in _error(code)
+
+    def test_oversized_hex_integer_literal_is_rejected(self):
+        code = (
+            HEADER
+            + f"BIG_INT = 0x{'f' * 5000}\n\n"
+            + "@dsl.pipeline\ndef p(x: int = BIG_INT):\n    step(x=x)\n"
+        )
+        assert "expanded size" in _error(code)
+
+    def test_json_escaped_control_chars_count_toward_size_limit(self):
+        # Each control char expands 6x (\u0001) in JSON; 12 doublings exceed MAX_EXPANDED_CONSTANT_CHARS.
+        lines = [HEADER, r'a0 = "\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"']
+        for i in range(1, 13):
+            lines.append(f"a{i} = [a{i - 1}, a{i - 1}]")
+        lines.append("@dsl.pipeline\ndef p(x: list = a12):\n    step(x=1)\n")
+        assert "expanded size" in _error("\n".join(lines))
+
+    def test_repeated_large_constant_in_decorator_is_rejected(self):
+        big = "x" * 20_000
+        refs = ", ".join(["BIG"] * 6)
+        code = (
+            HEADER
+            + f"BIG = {big!r}\n"
+            + f"@dsl.component(packages_to_install=[{refs}])\n"
+            + "def extra():\n    pass\n\n"
+            + "@dsl.pipeline\ndef p():\n    extra()\n"
+        )
+        assert "expanded size" in _error(code)
+
+    def test_repeated_large_constant_across_defaults_is_rejected(self):
+        big = "x" * 20_000
+        params = ", ".join(f"p{i}: str = BIG" for i in range(6))
+        code = HEADER + f"BIG = {big!r}\n\n@dsl.pipeline\ndef p({params}):\n    step(x=1)\n"
+        assert "expanded size" in _error(code)
+
+    def test_single_large_constant_default_is_not_double_counted(self):
+        big = "x" * 60_000
+        code = HEADER + f"BIG = {big!r}\n\n@dsl.pipeline\ndef p(s: str = BIG):\n    step(x=1)\n"
+        summary, err = check_pipeline_code(code)
+        assert err is None, err and err.details
+        assert summary.parameters[0]["default"] == big
+
+    def test_composing_small_constants_remains_allowed(self):
+        code = (
+            HEADER
+            + "PKG = 'pandas==2.2.3'\n"
+            + "PACKAGES = [PKG, 'numpy==2.0.0']\n\n"
+            + "@dsl.component(packages_to_install=PACKAGES)\n"
+            + "def extra():\n    pass\n\n"
+            + "@dsl.pipeline\ndef p():\n    extra()\n"
+        )
+        summary, err = check_pipeline_code(code)
+        assert err is None, err and err.details
+        extra = next(c for c in summary.components if c["name"] == "extra")
+        assert extra["packages_to_install"] == ["pandas==2.2.3", "numpy==2.0.0"]
+
     @pytest.mark.parametrize(
         ("decorators", "message"),
         [
@@ -329,6 +411,76 @@ class TestRejectedPipelineBody:
         # Review repro: ~500 bytes of `x = x + x` compiled to a 4 MB spec.
         body = "x = 'aaaa'\n" + "x = x + x\n" * 20 + "step(x=x)"
         assert "can only hold a task" in _error(_pipeline(body))
+
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            " + ".join(["BIG"] * 6),
+            'f"' + "{BIG}" * 6 + '"',
+            "[" + ", ".join(["BIG"] * 6) + "]",
+        ],
+    )
+    def test_repeated_large_constant_in_body_is_rejected(self, expr):
+        big = "x" * 20_000
+        code = HEADER + f"BIG = {big!r}\n\n" + f"@dsl.pipeline\ndef p():\n    step(x={expr})\n"
+        assert "expanded size" in _error(code)
+
+    def test_shadowed_constant_in_body_is_not_counted(self):
+        big = "x" * 20_000
+        expr = " + ".join(["BIG"] * 6)
+        code = (
+            HEADER
+            + f"BIG = {big!r}\n\n"
+            + f"@dsl.pipeline\ndef p(BIG: str = 'ok'):\n    step(x={expr})\n"
+        )
+        summary, err = check_pipeline_code(code)
+        assert err is None, err and err.details
+
+    def test_repeated_large_local_literal_in_body_is_rejected(self):
+        big = "x" * 20_000
+        expr = " + ".join(["local"] * 6)
+        body = f"local = {big!r}\nstep(x={expr})"
+        assert "expanded size" in _error(_pipeline(body))
+
+    def test_oversized_hex_literal_in_body_is_rejected(self):
+        body = f"x = 0x{'f' * 5000}\nstep(x=x)"
+        assert "expanded size" in _error(_pipeline(body))
+
+    def test_inline_oversized_hex_literal_in_call_is_rejected(self):
+        body = f"step(x=0x{'f' * 5000})"
+        assert "expanded size" in _error(_pipeline(body))
+
+    def test_body_container_wrapping_max_depth_constant_is_rejected(self):
+        depth = _compile.MAX_STATIC_VALUE_DEPTH
+        lines = [HEADER, "a0 = []"]
+        for i in range(1, depth):
+            lines.append(f"a{i} = [a{i - 1}]")
+        lines.append(f"@dsl.pipeline\ndef p():\n    step(x=[a{depth - 1}])\n")
+        assert "nested too deeply" in _error("\n".join(lines))
+
+    def test_body_binop_preserves_enclosing_container_depth(self):
+        depth = _compile.MAX_STATIC_VALUE_DEPTH
+        prefix = [HEADER, "a0 = []"]
+        for i in range(1, depth):
+            prefix.append(f"a{i} = [a{i - 1}]")
+        ok_code = "\n".join(prefix + [f"@dsl.pipeline\ndef p():\n    step(x=a{depth - 1} + [])\n"])
+        _, err = check_pipeline_code(ok_code)
+        assert err is None, err and err.details
+        too_deep = "\n".join(
+            prefix + [f"@dsl.pipeline\ndef p():\n    step(x=[a{depth - 1} + []])\n"]
+        )
+        assert "nested too deeply" in _error(too_deep)
+
+    @pytest.mark.parametrize("prefix", ["", "f"])
+    def test_oversized_escaped_fstring_and_string_chunks_are_rejected(self, prefix):
+        escaped = repr("\x01" * 20_000)
+        assert "expanded size" in _error(_pipeline(f"step(x={prefix}{escaped})"))
+
+    def test_combined_inline_escaped_literals_exceeding_budget_are_rejected(self):
+        half = repr("\x01" * 10_000)
+        _, err = check_pipeline_code(_pipeline(f"step(x={half})"))
+        assert err is None, err and err.details
+        assert "expanded size" in _error(_pipeline(f"step(x=[{half}, {half}])"))
 
     @pytest.mark.parametrize(
         "body",
