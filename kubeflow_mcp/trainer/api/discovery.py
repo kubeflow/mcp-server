@@ -27,6 +27,7 @@ from kubeflow_mcp.common.types import (
     ToolError,
     ToolResponse,
     exception_details,
+    has_k8s_status,
     is_k8s_forbidden,
     is_k8s_not_found,
 )
@@ -460,6 +461,15 @@ def _pod_error_message(action: str, pod_name: str, exc: Exception) -> str:
     return f"Failed while {action} for pip-list pod '{pod_name}': {exc}"
 
 
+def _cleanup_pip_list_pod(core: Any, pod_name: str, namespace: str) -> None:
+    """Best-effort deletion of a temporary pip-list pod (ignoring 404s)."""
+    try:
+        core.delete_namespaced_pod(name=pod_name, namespace=namespace, grace_period_seconds=0)
+    except Exception as e:
+        if not is_k8s_not_found(e):
+            logger.warning("Failed to delete pip-list pod %s/%s", namespace, pod_name)
+
+
 def _poll_pip_list_pod(
     core: Any, pod_name: str, namespace: str
 ) -> tuple[str | None, dict[str, Any] | None]:
@@ -574,14 +584,21 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
         },
     }
 
+    core: Any = None
+    needs_cleanup = False
     try:
-        core = get_core_v1_api()
-        core.create_namespaced_pod(namespace=ns, body=pod_manifest)
-    except Exception as e:
-        logger.warning("Failed to create pip-list pod %s/%s: %s", ns, pod_name, e, exc_info=True)
-        return {"packages_error": f"Failed to create pip-list pod: {e}"}
+        try:
+            core = get_core_v1_api()
+            core.create_namespaced_pod(namespace=ns, body=pod_manifest)
+            needs_cleanup = True
+        except Exception as e:
+            logger.warning(
+                "Failed to create pip-list pod %s/%s: %s", ns, pod_name, e, exc_info=True
+            )
+            if core is not None and not has_k8s_status(e, 400, 401, 403, 404, 409, 422):
+                needs_cleanup = True
+            return {"packages_error": f"Failed to create pip-list pod: {e}"}
 
-    try:
         phase, poll_err = _poll_pip_list_pod(core, pod_name, ns)
         if poll_err is not None:
             return poll_err
@@ -609,11 +626,8 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
         return _parse_pip_list_output(logs, pod_name)
 
     finally:
-        try:
-            core.delete_namespaced_pod(name=pod_name, namespace=ns, grace_period_seconds=0)
-        except Exception as e:
-            if not is_k8s_not_found(e):
-                logger.warning("Failed to delete pip-list pod %s/%s", ns, pod_name)
+        if core is not None and needs_cleanup:
+            _cleanup_pip_list_pod(core, pod_name, ns)
 
 
 def _extract_runtime_metadata(rt: Any) -> dict[str, Any]:

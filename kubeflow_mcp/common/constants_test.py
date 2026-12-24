@@ -107,6 +107,14 @@ class TestRecordToolResult:
         assert record_tool_result(breaker, result) is True
         breaker.record_success.assert_called_once_with(None)
 
+    def test_packages_error_releases_slot_instead_of_recording_success(self):
+        breaker = MagicMock()
+        result = {"success": True, "data": {"name": "rt", "packages_error": "Forbidden"}}
+        assert record_tool_result(breaker, result, generation=9) is False
+        breaker.release.assert_called_once_with(9)
+        breaker.record_success.assert_not_called()
+        breaker.record_failure.assert_not_called()
+
 
 class TestToolPhases:
     def test_contains_all_expected_phases(self):

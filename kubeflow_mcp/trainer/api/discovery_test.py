@@ -743,6 +743,20 @@ class TestGetRuntime:
                 assert breaker.state == CircuitState.CLOSED
                 assert breaker.failure_count == 0
 
+                breaker.failure_count = 2
+                res_keeps_failures = wrapped(name="torch-distributed", include_packages=True)
+                assert res_keeps_failures["success"] is True
+                assert breaker.failure_count == 2
+
+                breaker.state = CircuitState.HALF_OPEN
+                breaker.half_open_calls = 0
+                breaker._half_open_successes = 2
+                half_open_res = wrapped(name="torch-distributed", include_packages=True)
+                assert half_open_res["success"] is True
+                assert breaker.state == CircuitState.HALF_OPEN
+                assert breaker._half_open_successes == 2
+                assert breaker.half_open_calls == 0
+
                 mock_core.read_namespaced_pod.side_effect = None
                 mock_core.read_namespaced_pod.return_value = MagicMock(
                     status=MagicMock(phase="Succeeded")
@@ -753,6 +767,63 @@ class TestGetRuntime:
                 assert valid_res["data"]["packages"] == [{"name": "torch", "version": "2.5.1"}]
         finally:
             reset_breakers()
+
+    def test_get_runtime_include_packages_create_timeout_attempts_cleanup(self):
+        from kubernetes.client.exceptions import ApiException
+
+        mock_rt = self._make_mock_runtime()
+        mock_client = MagicMock()
+        mock_client.get_runtime.return_value = mock_rt
+
+        scenarios = [
+            (TimeoutError("create timed out"), None, True),
+            (TimeoutError("create timed out"), ApiException(status=404, reason="Not Found"), True),
+            (TimeoutError("create timed out"), RuntimeError("delete failed"), True),
+            (ApiException(status=403, reason="Forbidden"), None, False),
+        ]
+
+        for create_exc, delete_exc, expect_delete in scenarios:
+            mock_core = MagicMock()
+            mock_core.create_namespaced_pod.side_effect = create_exc
+            if delete_exc is not None:
+                mock_core.delete_namespaced_pod.side_effect = delete_exc
+
+            with (
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
+                    return_value=mock_client,
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
+                    return_value="pytorch/pytorch:2.0",
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
+                    return_value="default",
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
+                    return_value=None,
+                ),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
+                    return_value="ml-engineer",
+                ),
+                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
+                    return_value=mock_core,
+                ),
+            ):
+                result = get_runtime("torch-distributed", include_packages=True)
+
+            assert result["success"] is True
+            assert result["data"]["name"] == "torch-distributed"
+            assert "Failed to create pip-list pod" in result["data"]["packages_error"]
+            if expect_delete:
+                mock_core.delete_namespaced_pod.assert_called_once()
+            else:
+                mock_core.delete_namespaced_pod.assert_not_called()
 
 
 class TestGetRuntimeImage:
