@@ -36,6 +36,7 @@ Example config file (~/.kubeflow-mcp.yaml):
             # jwks_uri: https://auth.example.com/.well-known/jwks.json
             # issuer: https://auth.example.com
             # audience: kubeflow-mcp
+            # public_url: https://mcp.example.com   # publish OAuth metadata (JWT only)
 
         resilience:
             rate_limit: 10.0
@@ -106,6 +107,8 @@ class AuthConfig(BaseModel):
     - **API key**: set ``auth_token`` for simple bearer token auth (dev/staging).
     - **JWT**: set ``jwks_uri``, ``issuer`` and ``audience`` (all three are
       required) for production JWT verification via FastMCP's ``JWTVerifier``.
+      Add ``public_url`` (the server's public base URL, without ``/mcp``) to
+      publish OAuth Protected Resource Metadata so MCP clients can sign in.
 
     Ignored when ``transport=stdio`` (stdio inherits OS-level security).
     """
@@ -114,6 +117,7 @@ class AuthConfig(BaseModel):
     jwks_uri: str | None = Field(default=None)
     issuer: str | None = Field(default=None)
     audience: str | None = Field(default=None)
+    public_url: str | None = Field(default=None)
 
 
 class SecurityConfig(BaseModel):
@@ -317,6 +321,7 @@ def load_config(config_path: Path | None = None) -> Config:
         jwks_uri=os.getenv("KUBEFLOW_MCP_JWKS_URI", auth_file.get("jwks_uri")),
         issuer=os.getenv("KUBEFLOW_MCP_JWT_ISSUER", auth_file.get("issuer")),
         audience=os.getenv("KUBEFLOW_MCP_JWT_AUDIENCE", auth_file.get("audience")),
+        public_url=os.getenv("KUBEFLOW_MCP_PUBLIC_URL", auth_file.get("public_url")),
     )
 
     security_file = file_config.get("security", {})
