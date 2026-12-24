@@ -311,6 +311,31 @@ def test_run_custom_training_validation(test_case):
         assert_test_case(test_case, run_custom_training)
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("line", ["EOM", "EO\\\nM", "\\\\\nEOM"], ids=["plain", "split", "escaped"])
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_run_custom_training_refuses_a_line_that_ends_the_script(
+    newline: str, line: str, confirmed: bool
+) -> None:
+    """The SDK sends the script in a here-document that ends at a line "EOM"."""
+    script = f'CMD = """cat << EOM\na\n{line}\n"""\nprint(CMD)'.replace("\n", newline)
+    with patch(PATCH_CLIENT) as client:
+        result = run_custom_training(script=script, confirmed=confirmed)
+
+    assert result["error_code"] == VALIDATION_ERROR
+    assert "'EOM'" in result["error"]
+    client.assert_not_called()
+
+
+@pytest.mark.parametrize("line", ["  EOM", "a\\\nEOM"], ids=["indented", "joined"])
+def test_run_custom_training_accepts_eom_inside_a_line(line: str) -> None:
+    script = f'CMD = """cat << EOM\n{line}\n"""\nprint(CMD)'
+    with patch(PATCH_NS_CHECK, return_value=None):
+        result = run_custom_training(script=script)
+
+    assert result["status"] == "preview"
+
+
 @pytest.mark.parametrize(
     ("tool", "config"),
     [
@@ -954,6 +979,47 @@ def test_make_train_func_inspect_getsource():
     source = inspect.getsource(func)
     assert "x = 42" in source
     assert "def train" in source
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        pytest.param(
+            'P = """### Instruction:\n{q}\n\n  two spaces\n"""\nprint(repr(P))', id="prompt"
+        ),
+        pytest.param('n = 3\nif n:\n    s = f"""a\n{n}\nb"""\n    print(repr(s))', id="f-string"),
+        pytest.param('P = """a\r\nb"""\r\nprint(repr(P))\r\n', id="crlf"),
+        pytest.param('x = 1\n\f\nP = """a\nb\u2028c"""\nprint(repr(P), x)', id="other-separators"),
+        pytest.param('P = """a\n\fb\n  \fc"""\nprint(repr(P))', id="form-feed"),
+    ],
+)
+def test_make_train_func_does_not_change_multi_line_strings(
+    script: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A prompt, CSV or YAML block must reach the job exactly as it was written."""
+    exec(compile(script, "<script>", "exec"), {})  # noqa: S102
+    expected = capsys.readouterr().out
+
+    _make_train_func(script)()
+
+    assert capsys.readouterr().out == expected
+
+
+@pytest.mark.parametrize("before", ["\f", "  \f", "\f\t\f", "\r"])
+def test_make_train_func_keeps_a_line_after_odd_whitespace_inside_train(
+    before: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    func = _make_train_func(f"x = 1\n{before}print('ran')")
+    assert capsys.readouterr().out == ""
+
+    func()
+
+    assert capsys.readouterr().out == "ran\n"
+
+
+def test_make_train_func_keeps_non_ascii_text() -> None:
+    func = _make_train_func("print('✅ done')")
+    assert "✅ done" in inspect.getsource(func)
 
 
 def test_make_train_func_syntax_error():
