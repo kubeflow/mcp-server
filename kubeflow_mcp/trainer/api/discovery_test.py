@@ -580,7 +580,8 @@ class TestGetRuntime:
         assert expected_msg in result["data"]["packages_error"]
         assert "Runtime 'torch-distributed' not found" not in str(result)
         if expect_retries:
-            assert mock_core.read_namespaced_pod.call_count > 1
+            expected_polls = discovery._PACKAGES_POD_TIMEOUT // discovery._PACKAGES_POLL_INTERVAL
+            assert mock_core.read_namespaced_pod.call_count == expected_polls
         else:
             assert mock_core.read_namespaced_pod.call_count == 1
         mock_core.delete_namespaced_pod.assert_called_once()

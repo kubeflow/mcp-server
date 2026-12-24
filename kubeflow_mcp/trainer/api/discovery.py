@@ -496,7 +496,7 @@ def _poll_pip_list_pod(
     deadline = time.monotonic() + _PACKAGES_POD_TIMEOUT
     phase: str | None = None
     last_error: Exception | None = None
-    while True:
+    while time.monotonic() < deadline:
         try:
             pod = core.read_namespaced_pod(name=pod_name, namespace=namespace)
             last_error = None
