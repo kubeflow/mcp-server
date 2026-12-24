@@ -19,6 +19,7 @@ Covers discovery behavior, input validation, and status filter aliasing.
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -26,6 +27,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from kubernetes.client.exceptions import ApiException
 from tests.common import RESOURCE_NOT_FOUND
+from urllib3.exceptions import ReadTimeoutError
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.utils import K8S_TIMEOUT
@@ -457,9 +459,102 @@ class TestGetRuntime:
         mock_rt.replicated_jobs = None
         return mock_rt
 
-    def test_get_runtime_include_packages_preserves_metadata_on_pod_poll_errors(self):
-        from kubernetes.client.exceptions import ApiException
+    @contextmanager
+    def _pod_patch_context(self, mock_client, mock_core):
+        now = [0.0]
 
+        def fake_sleep(seconds: float) -> None:
+            now[0] += seconds
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
+                    return_value=mock_client,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
+                    return_value="pytorch/pytorch:2.0",
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
+                    return_value="default",
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
+                    return_value=None,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
+                    return_value="ml-engineer",
+                )
+            )
+            stack.enter_context(
+                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False)
+            )
+            stack.enter_context(
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
+                    return_value=mock_core,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "kubeflow_mcp.trainer.api.discovery.time.monotonic",
+                    side_effect=lambda: now[0],
+                )
+            )
+            stack.enter_context(
+                patch("kubeflow_mcp.trainer.api.discovery.time.sleep", side_effect=fake_sleep)
+            )
+            yield
+
+    @pytest.mark.parametrize(
+        ("poll_exc", "expected_msg", "delete_side_effect", "expect_retries"),
+        [
+            (
+                ApiException(status=404, reason="Not Found"),
+                "deleted or evicted before polling status",
+                ApiException(status=404, reason="Not Found"),
+                False,
+            ),
+            (
+                ApiException(status=403, reason="Forbidden"),
+                "Permission denied while polling status",
+                None,
+                False,
+            ),
+            (
+                ApiException(status=500, reason="Internal Server Error"),
+                "Failed while polling status",
+                None,
+                True,
+            ),
+            (
+                TimeoutError("pod read timed out"),
+                "Failed while polling status",
+                None,
+                True,
+            ),
+        ],
+        ids=[
+            "pod-404-evicted",
+            "pod-403-forbidden",
+            "pod-500-until-deadline",
+            "pod-timeout-until-deadline",
+        ],
+    )
+    def test_get_runtime_include_packages_preserves_metadata_on_pod_poll_errors(
+        self, poll_exc, expected_msg, delete_side_effect, expect_retries
+    ):
         mock_rt = self._make_mock_runtime()
         mock_client = MagicMock()
         mock_client.get_runtime.return_value = mock_rt
@@ -471,79 +566,60 @@ class TestGetRuntime:
         assert baseline["success"] is True
         expected_meta = baseline["data"]
 
-        cases = [
-            (
-                ApiException(status=404, reason="Not Found"),
-                "deleted or evicted before polling status",
-                ApiException(status=404, reason="Not Found"),
-            ),
-            (
-                ApiException(status=403, reason="Forbidden"),
-                "Permission denied while polling status",
-                None,
-            ),
-            (
-                TimeoutError("pod read timed out"),
-                "Failed while polling status",
-                None,
-            ),
-        ]
+        mock_core = MagicMock()
+        mock_core.read_namespaced_pod.side_effect = poll_exc
+        if delete_side_effect is not None:
+            mock_core.delete_namespaced_pod.side_effect = delete_side_effect
 
-        for poll_exc, expected_msg, delete_side_effect in cases:
-            mock_core = MagicMock()
-            mock_core.read_namespaced_pod.side_effect = poll_exc
-            if delete_side_effect is not None:
-                mock_core.delete_namespaced_pod.side_effect = delete_side_effect
+        with self._pod_patch_context(mock_client, mock_core):
+            result = get_runtime("torch-distributed", include_packages=True)
 
-            with (
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
-                    return_value=mock_client,
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
-                    return_value="pytorch/pytorch:2.0",
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
-                    return_value="default",
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
-                    return_value=None,
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
-                    return_value="ml-engineer",
-                ),
-                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
-                    return_value=mock_core,
-                ),
-            ):
-                result = get_runtime("torch-distributed", include_packages=True)
+        assert result["success"] is True
+        for key, value in expected_meta.items():
+            assert result["data"][key] == value
+        assert expected_msg in result["data"]["packages_error"]
+        assert "Runtime 'torch-distributed' not found" not in str(result)
+        if expect_retries:
+            assert mock_core.read_namespaced_pod.call_count > 1
+        else:
+            assert mock_core.read_namespaced_pod.call_count == 1
+        mock_core.delete_namespaced_pod.assert_called_once()
 
-            assert result["success"] is True
-            for key, value in expected_meta.items():
-                assert result["data"][key] == value
-            assert expected_msg in result["data"]["packages_error"]
-            assert "Runtime 'torch-distributed' not found" not in str(result)
-            mock_core.delete_namespaced_pod.assert_called_once()
-
-    def test_get_runtime_include_packages_preserves_metadata_on_log_read_errors(self):
-        from kubernetes.client.exceptions import ApiException
-
+    @pytest.mark.parametrize(
+        "transient_exc",
+        [
+            ApiException(status=500, reason="Internal Server Error"),
+            ApiException(status=503, reason="Service Unavailable"),
+            ApiException(status=429, reason="Too Many Requests"),
+            TimeoutError("transient timeout"),
+            ReadTimeoutError(None, "/pods", "read timed out"),
+        ],
+        ids=["500", "503", "429", "timeout", "urllib3-read-timeout"],
+    )
+    def test_get_runtime_include_packages_recovers_after_transient_poll_error(self, transient_exc):
         mock_rt = self._make_mock_runtime()
         mock_client = MagicMock()
         mock_client.get_runtime.return_value = mock_rt
 
-        with patch(
-            "kubeflow_mcp.trainer.api.discovery.get_trainer_client", return_value=mock_client
-        ):
-            expected_meta = get_runtime("torch-distributed", include_packages=False)["data"]
+        mock_core = MagicMock()
+        mock_core.read_namespaced_pod.side_effect = [
+            transient_exc,
+            MagicMock(status=MagicMock(phase="Succeeded")),
+        ]
+        mock_core.read_namespaced_pod_log.return_value = "Package Version\ntorch 2.5.1\n"
 
-        cases = [
+        with self._pod_patch_context(mock_client, mock_core):
+            result = get_runtime("torch-distributed", include_packages=True)
+
+        assert result["success"] is True
+        assert result["data"]["name"] == "torch-distributed"
+        assert result["data"]["packages"] == [{"name": "torch", "version": "2.5.1"}]
+        assert mock_core.read_namespaced_pod.call_count == 2
+        mock_core.delete_namespaced_pod.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("phase", "log_exc", "log_value", "expected_msg"),
+        [
             (
                 "Succeeded",
                 ApiException(status=404, reason="Not Found"),
@@ -577,57 +653,50 @@ class TestGetRuntime:
             ("Succeeded", None, None, "returned no log output"),
             ("Succeeded", None, "", "returned no log output"),
             ("Succeeded", None, "   \n\t  ", "returned no log output"),
-        ]
+        ],
+        ids=[
+            "succeeded-404",
+            "succeeded-403",
+            "succeeded-timeout",
+            "failed-404",
+            "failed-timeout",
+            "none-logs",
+            "empty-logs",
+            "whitespace-logs",
+        ],
+    )
+    def test_get_runtime_include_packages_preserves_metadata_on_log_read_errors(
+        self, phase, log_exc, log_value, expected_msg
+    ):
+        mock_rt = self._make_mock_runtime()
+        mock_client = MagicMock()
+        mock_client.get_runtime.return_value = mock_rt
 
-        for phase, log_exc, log_value, expected_msg in cases:
-            mock_core = MagicMock()
-            mock_core.read_namespaced_pod.return_value = MagicMock(status=MagicMock(phase=phase))
-            if log_exc is not None:
-                mock_core.read_namespaced_pod_log.side_effect = log_exc
-            else:
-                mock_core.read_namespaced_pod_log.return_value = log_value
+        with patch(
+            "kubeflow_mcp.trainer.api.discovery.get_trainer_client", return_value=mock_client
+        ):
+            expected_meta = get_runtime("torch-distributed", include_packages=False)["data"]
 
-            with (
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
-                    return_value=mock_client,
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
-                    return_value="pytorch/pytorch:2.0",
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
-                    return_value="default",
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
-                    return_value=None,
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
-                    return_value="ml-engineer",
-                ),
-                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
-                    return_value=mock_core,
-                ),
-            ):
-                result = get_runtime("torch-distributed", include_packages=True)
+        mock_core = MagicMock()
+        mock_core.read_namespaced_pod.return_value = MagicMock(status=MagicMock(phase=phase))
+        if log_exc is not None:
+            mock_core.read_namespaced_pod_log.side_effect = log_exc
+        else:
+            mock_core.read_namespaced_pod_log.return_value = log_value
 
-            assert result["success"] is True
-            for key, value in expected_meta.items():
-                assert result["data"][key] == value
-            assert expected_msg in result["data"]["packages_error"]
-            if phase == "Failed":
-                assert "pip-list pod failed" in result["data"]["packages_error"]
-            assert "Runtime 'torch-distributed' not found" not in str(result)
-            mock_core.delete_namespaced_pod.assert_called_once()
+        with self._pod_patch_context(mock_client, mock_core):
+            result = get_runtime("torch-distributed", include_packages=True)
+
+        assert result["success"] is True
+        for key, value in expected_meta.items():
+            assert result["data"][key] == value
+        assert expected_msg in result["data"]["packages_error"]
+        if phase == "Failed":
+            assert "pip-list pod failed" in result["data"]["packages_error"]
+        assert "Runtime 'torch-distributed' not found" not in str(result)
+        mock_core.delete_namespaced_pod.assert_called_once()
 
     def test_get_runtime_include_packages_preserves_metadata_on_setup_errors(self):
-        from kubernetes.client.exceptions import ApiException
-
         mock_rt = self._make_mock_runtime()
         mock_client = MagicMock()
         mock_client.get_runtime.return_value = mock_rt
@@ -658,27 +727,7 @@ class TestGetRuntime:
         assert "no kubeconfig" in ns_err_result["data"]["packages_error"]
 
         with (
-            patch(
-                "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
-                return_value=mock_client,
-            ),
-            patch(
-                "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
-                return_value="pytorch/pytorch:2.0",
-            ),
-            patch(
-                "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
-                return_value="default",
-            ),
-            patch(
-                "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
-                return_value=None,
-            ),
-            patch(
-                "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
-                return_value="ml-engineer",
-            ),
-            patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
+            self._pod_patch_context(mock_client, MagicMock()),
             patch(
                 "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
                 side_effect=ApiException(status=403, reason="Forbidden"),
@@ -692,8 +741,6 @@ class TestGetRuntime:
         assert "Forbidden" in api_err_result["data"]["packages_error"]
 
     def test_get_runtime_include_packages_pod_error_does_not_trip_breaker_or_emit_next(self):
-        from kubernetes.client.exceptions import ApiException
-
         from kubeflow_mcp.core.resilience import CircuitState, get_breaker, reset_breakers
         from kubeflow_mcp.core.server import _audit_wrap
 
@@ -707,33 +754,7 @@ class TestGetRuntime:
         reset_breakers()
         breaker = get_breaker("get_runtime")
         try:
-            with (
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
-                    return_value=mock_client,
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
-                    return_value="pytorch/pytorch:2.0",
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
-                    return_value="default",
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
-                    return_value=None,
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
-                    return_value="ml-engineer",
-                ),
-                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
-                    return_value=mock_core,
-                ),
-            ):
+            with self._pod_patch_context(mock_client, mock_core):
                 for _ in range(5):
                     res = wrapped(name="torch-distributed", include_packages=True)
                     assert res["success"] is True
@@ -769,64 +790,45 @@ class TestGetRuntime:
         finally:
             reset_breakers()
 
-    def test_get_runtime_include_packages_create_timeout_attempts_cleanup(self):
-        from kubernetes.client.exceptions import ApiException
-
-        mock_rt = self._make_mock_runtime()
-        mock_client = MagicMock()
-        mock_client.get_runtime.return_value = mock_rt
-
-        scenarios = [
+    @pytest.mark.parametrize(
+        ("create_exc", "delete_exc", "expect_delete"),
+        [
             (TimeoutError("create timed out"), None, True),
             (TimeoutError("create timed out"), ApiException(status=404, reason="Not Found"), True),
             (TimeoutError("create timed out"), RuntimeError("delete failed"), True),
             (ApiException(status=403, reason="Forbidden"), None, False),
-        ]
+        ],
+        ids=[
+            "create-timeout-cleanup-ok",
+            "create-timeout-delete-404-ignored",
+            "create-timeout-delete-error-logged",
+            "create-403-skips-delete",
+        ],
+    )
+    def test_get_runtime_include_packages_create_timeout_attempts_cleanup(
+        self, create_exc, delete_exc, expect_delete
+    ):
+        mock_rt = self._make_mock_runtime()
+        mock_client = MagicMock()
+        mock_client.get_runtime.return_value = mock_rt
 
-        for create_exc, delete_exc, expect_delete in scenarios:
-            mock_core = MagicMock()
-            mock_core.create_namespaced_pod.side_effect = create_exc
-            if delete_exc is not None:
-                mock_core.delete_namespaced_pod.side_effect = delete_exc
+        mock_core = MagicMock()
+        mock_core.create_namespaced_pod.side_effect = create_exc
+        if delete_exc is not None:
+            mock_core.delete_namespaced_pod.side_effect = delete_exc
 
-            with (
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_trainer_client",
-                    return_value=mock_client,
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery._get_runtime_image",
-                    return_value="pytorch/pytorch:2.0",
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_trainer_effective_namespace",
-                    return_value="default",
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.check_namespace_allowed",
-                    return_value=None,
-                ),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_effective_persona",
-                    return_value="ml-engineer",
-                ),
-                patch("kubeflow_mcp.trainer.api.discovery.is_read_only", return_value=False),
-                patch(
-                    "kubeflow_mcp.trainer.api.discovery.get_core_v1_api",
-                    return_value=mock_core,
-                ),
-            ):
-                result = get_runtime("torch-distributed", include_packages=True)
+        with self._pod_patch_context(mock_client, mock_core):
+            result = get_runtime("torch-distributed", include_packages=True)
 
-            assert result["success"] is True
-            assert result["data"]["name"] == "torch-distributed"
-            assert "Failed to create pip-list pod" in result["data"]["packages_error"]
-            if expect_delete:
-                mock_core.delete_namespaced_pod.assert_called_once()
-                cleanup_kwargs = mock_core.delete_namespaced_pod.call_args.kwargs
-                assert cleanup_kwargs["_request_timeout"] == K8S_TIMEOUT
-            else:
-                mock_core.delete_namespaced_pod.assert_not_called()
+        assert result["success"] is True
+        assert result["data"]["name"] == "torch-distributed"
+        assert "Failed to create pip-list pod" in result["data"]["packages_error"]
+        if expect_delete:
+            mock_core.delete_namespaced_pod.assert_called_once()
+            cleanup_kwargs = mock_core.delete_namespaced_pod.call_args.kwargs
+            assert cleanup_kwargs["_request_timeout"] == K8S_TIMEOUT
+        else:
+            mock_core.delete_namespaced_pod.assert_not_called()
 
 
 class TestGetRuntimeImage:

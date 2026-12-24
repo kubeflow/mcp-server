@@ -476,24 +476,47 @@ def _cleanup_pip_list_pod(core: Any, pod_name: str, namespace: str) -> None:
             logger.warning("Failed to delete pip-list pod %s/%s", namespace, pod_name)
 
 
+def _is_transient_poll_error(exc: Exception) -> bool:
+    """Return True for transient apiserver/transport errors worth retrying until deadline."""
+    if has_k8s_status(exc, 429, 500, 502, 503, 504):
+        return True
+    from urllib3.exceptions import TimeoutError as Urllib3Timeout
+
+    return any(
+        isinstance(c, (TimeoutError, ConnectionError, Urllib3Timeout))
+        for c in (exc, exc.__cause__, exc.__context__)
+        if c is not None
+    )
+
+
 def _poll_pip_list_pod(
     core: Any, pod_name: str, namespace: str
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Poll the pip-list pod until it terminates, times out, or fails to inspect."""
+    """Poll the pip-list pod until it terminates, times out, or fails permanently."""
     deadline = time.monotonic() + _PACKAGES_POD_TIMEOUT
     phase: str | None = None
-    while time.monotonic() < deadline:
+    last_error: Exception | None = None
+    while True:
         try:
             pod = core.read_namespaced_pod(name=pod_name, namespace=namespace)
+            last_error = None
+            phase = getattr(getattr(pod, "status", None), "phase", None)
+            if phase in ("Succeeded", "Failed"):
+                return phase, None
         except Exception as e:
             logger.warning(
                 "Failed polling pip-list pod %s/%s: %s", namespace, pod_name, e, exc_info=True
             )
-            return None, {"packages_error": _pod_error_message("polling status", pod_name, e)}
-        phase = getattr(getattr(pod, "status", None), "phase", None)
-        if phase in ("Succeeded", "Failed"):
-            return phase, None
-        time.sleep(_PACKAGES_POLL_INTERVAL)
+            if not _is_transient_poll_error(e):
+                return None, {"packages_error": _pod_error_message("polling status", pod_name, e)}
+            last_error = e
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_PACKAGES_POLL_INTERVAL, remaining))
+
+    if last_error is not None:
+        return None, {"packages_error": _pod_error_message("polling status", pod_name, last_error)}
     return phase, {
         "packages_error": (
             f"Pod '{pod_name}' did not complete within {_PACKAGES_POD_TIMEOUT}s (phase: {phase})"

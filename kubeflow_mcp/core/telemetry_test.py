@@ -452,6 +452,36 @@ def test_audit_wrap_releases_probe_for_non_infrastructure_error(
     assert breaker.failures == 0
 
 
+@pytest.mark.parametrize("is_dynamic_execute_tool", [False, True], ids=["full", "dynamic"])
+def test_audit_wrap_records_packages_error_unsuccessful_across_modes(
+    is_dynamic_execute_tool: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Partial packages_error responses must log success=False in both full and dynamic modes."""
+    import kubeflow_mcp.core.server as server_mod
+
+    span = _FakeSpan()
+    breaker = _FakeBreaker()
+    monkeypatch.setattr(server_mod, "_rate_limiter", None)
+    monkeypatch.setattr(server_mod, "with_correlation_id", lambda: "cid-pkg")
+    monkeypatch.setattr(server_mod, "get_effective_persona", lambda: "ml-engineer")
+    monkeypatch.setattr(server_mod, "get_tracer", lambda _name: _FakeTracer(span))
+    monkeypatch.setattr(server_mod, "get_breaker", lambda _tool: breaker)
+
+    def degraded_tool(**_kwargs):
+        return {"success": True, "data": {"name": "rt", "packages_error": "Forbidden"}}
+
+    wrapped = _audit_wrap(degraded_tool, is_dynamic_execute_tool=is_dynamic_execute_tool)
+    with caplog.at_level(logging.INFO):
+        wrapped(tool_name="get_runtime") if is_dynamic_execute_tool else wrapped(name="rt")
+
+    assert span.attributes["tool.success"] is False
+    audit_records = [r for r in caplog.records if getattr(r, "audit", False)]
+    assert len(audit_records) == 1
+    assert audit_records[0].success is False
+
+
 def test_audit_wrap_records_failure_for_infrastructure_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
