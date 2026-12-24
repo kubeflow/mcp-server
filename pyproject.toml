@@ -26,6 +26,9 @@ dependencies = [
     # it ourselves rather than only reaching it through the SDK.
     "kubeflow-katib-api>=0.19.0",
     "huggingface-hub>=0.20",
+    # Imported directly by the terminal agent. Both already ship with FastMCP's client.
+    "anyio>=4.0",
+    "httpx2>=2.5.0",
     # Floors for transitive runtime dependencies, so pip installs also get the fixed releases.
     "joserfc>=1.7.6",  # CVE-2026-119283, CVE-2026-119284
     "oauthlib>=4.0.1", # CVE-2026-49272

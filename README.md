@@ -126,6 +126,23 @@ Agent → fine_tune(..., confirmed=True)             # TrainJob "train-gemma-abc
 Agent → get_training_logs("train-gemma-abc")       # Streams training progress
 ```
 
+## Terminal Agent
+
+`kubeflow-mcp agent` chats with a local [Ollama](https://ollama.com) model that uses the Kubeflow
+tools, with no IDE or MCP client to set up:
+
+```bash
+ollama pull qwen3:8b
+kubeflow-mcp agent --persona ml-engineer
+```
+
+It starts its own `kubeflow-mcp serve`, so personas, policy files and audit logging work as usual,
+and the default persona is still `readonly`. When a tool would change something, the agent shows the
+preview and runs it only if you answer `y`; the model cannot approve its own changes. The model needs
+tool support. If it loses track of a long chat, raise `--num-ctx`. `--mode progressive` also saves
+context, but local models use the tools less accurately in it. Set `OLLAMA_HOST` to use Ollama on
+another machine, and see `kubeflow-mcp agent --help` for the rest.
+
 ## Agent Skills
 
 [Agent Skills catalog](docs/skills/catalog.md): a skeleton for independently released skill

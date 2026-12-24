@@ -53,8 +53,16 @@ The diagram below shows the full target architecture (Phases 1–6). Sections no
 
 #### CLI Agent Runtime — Phase 3 ([#15](https://github.com/kubeflow/mcp-server/issues/15))
 
-A new `kubeflow-mcp agent` command with a common `AgentProvider` protocol and a per-session
-LLM router supporting multiple backends.
+`kubeflow-mcp agent` ships with a common `AgentProvider` protocol (`agents/provider.py`) and an
+Ollama provider. It runs `kubeflow-mcp serve` as a subprocess and talks to it over MCP, so the
+server's persona, policy, resilience and audit layers apply to it as to any other client.
+
+The agent removes `confirmed` from the tool schemas the model sees and from the calls it makes. When
+the server answers with a preview, the agent asks the user, and only a yes sends the same call again
+with `confirmed=True`. Text from the model or the cluster is stripped of control characters before it
+is printed, so a pod log cannot redraw the approval prompt.
+
+Still planned: LiteLLM, a per-session LLM router, provider plugins and agent-session tracing.
 
 ```
 kubeflow-mcp agent --provider litellm | ollama

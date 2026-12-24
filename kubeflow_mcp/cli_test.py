@@ -699,3 +699,34 @@ def test_clients_help_lists_pipelines_with_spacing():
     result = CliRunner().invoke(cli, ["serve", "--help"], terminal_width=200)
 
     assert "(trainer, spark, pipelines, optimizer, hub). Falls back" in result.output
+
+
+# --- agent ---
+
+
+def test_agent_passes_its_options_to_the_server_and_model() -> None:
+    with (
+        patch("kubeflow_mcp.agents.session.serve_transport") as serve,
+        patch("kubeflow_mcp.agents.session.connect") as connect,
+        patch("kubeflow_mcp.agents.ollama.OllamaProvider") as provider,
+        patch("kubeflow_mcp.agents.terminal.chat") as chat,
+    ):
+        result = CliRunner().invoke(
+            cli, ["agent", "--model", "llama3.1", "--persona", "ml-engineer", "--thinking"]
+        )
+    assert result.exit_code == 0, result.output
+    serve.assert_called_once_with(
+        {"clients": None, "persona": "ml-engineer", "mode": None, "log-level": "WARNING"}, None
+    )
+    provider.assert_called_once_with("llama3.1", thinking=True, num_ctx=16384)
+    chat.assert_called_once_with(connect.return_value.__enter__.return_value, provider.return_value)
+    provider.return_value.close.assert_called_once_with()
+
+
+def test_agent_reports_a_server_failure_without_a_traceback() -> None:
+    from kubeflow_mcp.agents.session import ServerError
+
+    with patch("kubeflow_mcp.agents.session.connect", side_effect=ServerError("no server")):
+        result = CliRunner().invoke(cli, ["agent"])
+    assert result.exit_code == 1
+    assert "Error: no server" in result.output
