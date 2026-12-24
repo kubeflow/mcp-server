@@ -19,13 +19,15 @@ Two modes, selected by config:
 1. **API key** (``auth_token``): Simple bearer token comparison for dev/staging.
    Set via ``--auth-token``, ``KUBEFLOW_MCP_AUTH_TOKEN``, or config file.
 
-2. **JWT** (``jwks_uri``): Production-grade JWT verification via FastMCP's
-   ``JWTVerifier``. Checks the signature against the JWKS, the issuer, the
-   audience, and that the token carries an ``exp`` that has not passed.
-   ``issuer`` and ``audience`` are required with ``jwks_uri``: without them
-   every token the identity provider signs, for any application, would be
-   accepted. With ``public_url`` also set, the server publishes OAuth
-   Protected Resource Metadata (RFC 9728) naming ``issuer`` as its
+2. **JWT** (``issuer`` + ``audience``): Production-grade JWT verification via
+   FastMCP's ``JWTVerifier``. Checks the signature against the JWKS, the issuer,
+   the audience, and that the token carries an ``exp`` that has not passed.
+   ``issuer`` and ``audience`` are always required: without them every token
+   the identity provider signs, for any application, would be accepted. The
+   JWKS comes from ``jwks_uri`` when set, otherwise from the issuer's OpenID
+   configuration, read once at startup; if that fails the server refuses to
+   start rather than run without the checks. With ``public_url`` also set, the
+   server publishes OAuth Protected Resource Metadata (RFC 9728) naming ``issuer`` as its
    authorization server, and points to it from every 401, so MCP clients can
    find the identity provider and sign the user in themselves.
 
@@ -39,6 +41,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import httpx2
 from fastmcp.server.auth import AccessToken, AuthProvider, RemoteAuthProvider, TokenVerifier
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from joserfc.errors import JoseError
@@ -52,6 +55,42 @@ logger = logging.getLogger(__name__)
 # FastMCP checks ``exp`` only when the token has one and never looks at ``nbf``,
 # so a token without ``exp`` would never expire. Allow a minute of clock skew.
 _TIME_CLAIMS = JWTClaimsRegistry(leeway=60, exp={"essential": True})
+
+# Bounds how long startup waits on a slow or unreachable identity provider.
+_DISCOVERY_TIMEOUT_SECONDS = 10
+
+
+def discover_jwks_uri(issuer: str) -> str:
+    """Read ``jwks_uri`` from the issuer's OpenID configuration (OIDC Discovery 1.0).
+
+    Raises:
+        ValueError: the document cannot be read, names a different issuer, or has no
+            ``jwks_uri``. The server then refuses to start instead of running without
+            the JWT checks the operator asked for.
+    """
+    url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+    hint = "Set KUBEFLOW_MCP_JWKS_URI to skip discovery, or check KUBEFLOW_MCP_JWT_ISSUER."
+    try:
+        response = httpx2.get(url, timeout=_DISCOVERY_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        doc = response.json()
+    except (httpx2.HTTPError, ValueError) as e:
+        raise ValueError(f"OIDC discovery failed: could not read {url} ({e}). {hint}") from e
+
+    if not isinstance(doc, dict):
+        raise ValueError(f"OIDC discovery failed: {url} is not a JSON object. {hint}")
+    # OIDC Discovery requires the document's issuer to match the one it was fetched for.
+    # A trailing slash is the only difference tolerated; tokens are still checked
+    # against the configured issuer exactly.
+    if str(doc.get("issuer", "")).rstrip("/") != issuer.rstrip("/"):
+        raise ValueError(
+            f"OIDC discovery failed: {url} names issuer {doc.get('issuer')!r}, "
+            f"not {issuer!r}. {hint}"
+        )
+    jwks_uri = doc.get("jwks_uri")
+    if not isinstance(jwks_uri, str) or not jwks_uri.startswith(("https://", "http://")):
+        raise ValueError(f"OIDC discovery failed: {url} has no valid jwks_uri. {hint}")
+    return jwks_uri
 
 
 @dataclass
@@ -108,8 +147,9 @@ def build_auth_provider(auth_config: AuthConfig) -> AuthProvider | None:
     """Build the appropriate auth provider from config, or None if auth is disabled.
 
     Raises:
-        ValueError: ``jwks_uri`` is set without both ``issuer`` and ``audience``, or
-            ``public_url`` is set without JWT auth or ends in ``/mcp``.
+        ValueError: ``jwks_uri`` or ``issuer`` is set without both ``issuer`` and
+            ``audience``, OIDC discovery of the JWKS fails, or ``public_url`` is set
+            without JWT auth or ends in ``/mcp``.
     """
     if auth_config.public_url and auth_config.public_url.rstrip("/").endswith("/mcp"):
         # The server adds /mcp itself; a doubled path would publish a resource that no
@@ -118,14 +158,17 @@ def build_auth_provider(auth_config: AuthConfig) -> AuthProvider | None:
             "KUBEFLOW_MCP_PUBLIC_URL (auth.public_url) must be the server's base URL without "
             "/mcp (for example https://mcp.example.com): the server appends /mcp itself."
         )
-    if auth_config.public_url and not auth_config.jwks_uri:
+    # Setting either one asks for JWT auth. Before discovery, an issuer without a
+    # jwks_uri was ignored and the server could start with no auth at all.
+    jwt_requested = bool(auth_config.jwks_uri or auth_config.issuer)
+    if auth_config.public_url and not jwt_requested:
         raise ValueError(
             "KUBEFLOW_MCP_PUBLIC_URL (auth.public_url) only works with JWT auth: it publishes "
-            "the JWT issuer as the server's authorization server. Set KUBEFLOW_MCP_JWKS_URI, "
-            "KUBEFLOW_MCP_JWT_ISSUER and KUBEFLOW_MCP_JWT_AUDIENCE, or unset it."
+            "the JWT issuer as the server's authorization server. Set KUBEFLOW_MCP_JWT_ISSUER "
+            "and KUBEFLOW_MCP_JWT_AUDIENCE, or unset it."
         )
 
-    if auth_config.jwks_uri:
+    if jwt_requested:
         if not (auth_config.issuer and auth_config.audience):
             raise ValueError(
                 "JWT auth needs an issuer and an audience: set KUBEFLOW_MCP_JWT_ISSUER and "
@@ -134,14 +177,17 @@ def build_auth_provider(auth_config: AuthConfig) -> AuthProvider | None:
                 "tokens issued to other applications."
             )
 
+        # An explicit jwks_uri wins, so deployments that set one make no new request.
+        jwks_uri = auth_config.jwks_uri or discover_jwks_uri(auth_config.issuer)
         logger.info(
-            "HTTP auth: JWT verification via %s (issuer=%s, audience=%s)",
-            auth_config.jwks_uri,
+            "HTTP auth: JWT verification via %s (issuer=%s, audience=%s%s)",
+            jwks_uri,
             auth_config.issuer,
             auth_config.audience,
+            "" if auth_config.jwks_uri else ", discovered from the issuer",
         )
         verifier = StrictJWTVerifier(
-            jwks_uri=auth_config.jwks_uri,
+            jwks_uri=jwks_uri,
             issuer=auth_config.issuer,
             audience=auth_config.audience,
         )

@@ -105,8 +105,9 @@ class AuthConfig(BaseModel):
 
     Supports two modes:
     - **API key**: set ``auth_token`` for simple bearer token auth (dev/staging).
-    - **JWT**: set ``jwks_uri``, ``issuer`` and ``audience`` (all three are
-      required) for production JWT verification via FastMCP's ``JWTVerifier``.
+    - **JWT**: set ``issuer`` and ``audience`` (both required) for production JWT
+      verification via FastMCP's ``JWTVerifier``. ``jwks_uri`` is optional: without
+      it the server reads it from the issuer's OpenID configuration at startup.
       Add ``public_url`` (the server's public base URL, without ``/mcp``) to
       publish OAuth Protected Resource Metadata so MCP clients can sign in.
 
