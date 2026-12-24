@@ -341,7 +341,7 @@ def agent(
             closing(OllamaProvider(model, thinking=thinking, num_ctx=num_ctx)) as backend,
             connect(serve_transport(options, server_log)) as session,
         ):
-            click.echo(f"Model: {model} at {backend.url}")
+            click.echo(f"Model: {model} at {backend.address}")
             chat(session, backend)
     except ServerStartError as e:
         with server_log.open("rb") as log:

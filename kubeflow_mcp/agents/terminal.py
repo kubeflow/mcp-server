@@ -103,7 +103,9 @@ def _discard_typed_ahead() -> None:
 
 def ask_approval(name: str, preview: dict[str, Any]) -> bool:
     """Show a preview and ask the user. Anything other than yes declines."""
-    details = {key: value for key, value in preview.items() if key not in _PREVIEW_ENVELOPE}
+    details = mask_sensitive_data(
+        {key: value for key, value in preview.items() if key not in _PREVIEW_ENVELOPE}
+    )
     message = _CONFIRM_SENTENCE.sub("", str(details.pop("message", "")))
     click.secho(printable(f"\n{name} wants to make this change:"), fg="yellow", bold=True)
     if message:

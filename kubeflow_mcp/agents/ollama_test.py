@@ -17,7 +17,6 @@
 import json
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -129,12 +128,36 @@ def test_ollama_host_forms(host: str, url: str) -> None:
 
 @pytest.mark.parametrize(
     ("host", "proxied"),
-    [("", False), ("localhost", False), ("[::1]", False), ("gpu-box", True)],
+    [
+        ("", False),
+        ("localhost", False),
+        ("127.0.0.2", False),
+        ("[::1]", False),
+        ("https://localhost", False),
+        ("gpu-box", True),
+    ],
 )
+@pytest.mark.parametrize("variable", ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"])
 def test_a_local_model_is_never_reached_through_a_proxy(
-    monkeypatch: pytest.MonkeyPatch, host: str, proxied: bool
+    monkeypatch: pytest.MonkeyPatch, variable: str, host: str, proxied: bool
 ) -> None:
-    monkeypatch.setenv("OLLAMA_HOST", host)
-    with patch("kubeflow_mcp.agents.ollama.httpx2.Client") as client:
-        OllamaProvider("qwen3:8b")
-    assert client.call_args.kwargs["trust_env"] is proxied
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "OLLAMA_HOST"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv(variable, "http://proxy.example.com:3128")
+    http = OllamaProvider("qwen3:8b", host=host or None)._http
+    transport = http._transport_for_url(http.base_url)
+    uses_proxy = transport is not http._transport
+    assert uses_proxy is (proxied and variable != "HTTPS_PROXY")
+
+
+def test_credentials_are_used_but_not_shown() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["authorization"].startswith("Basic ")
+        raise httpx2.ConnectError("refused")
+
+    provider = _provider(handler, host="https://user:hunter2@gpu-box")
+    assert provider.address == "https://gpu-box"
+    with pytest.raises(ProviderError) as error:
+        provider.chat([], [])
+    assert "hunter2" not in str(error.value)

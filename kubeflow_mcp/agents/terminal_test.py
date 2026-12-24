@@ -123,6 +123,17 @@ def test_the_preview_shows_scripts_as_readable_text(
     assert "confirmed" not in shown
 
 
+def test_secrets_are_masked_in_the_approval(
+    answers: Answers, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answers("n")
+    config = {"func_args": {"hf_token": "hf_secretvalue", "epochs": 3}}
+    terminal.ask_approval("run_custom_training", {"config": config})
+    shown = capsys.readouterr().out
+    assert "hf_secretvalue" not in shown
+    assert "epochs: 3" in shown
+
+
 def test_escape_sequences_cannot_redraw_the_approval(
     answers: Answers, capsys: pytest.CaptureFixture[str]
 ) -> None:

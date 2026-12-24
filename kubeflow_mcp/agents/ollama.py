@@ -15,6 +15,7 @@
 """Ollama provider, using the ``/api/chat`` endpoint."""
 
 import os
+from ipaddress import ip_address
 from typing import Any
 
 import httpx2
@@ -30,7 +31,6 @@ from kubeflow_mcp.agents.provider import (
 
 DEFAULT_PORT = 11434
 DEFAULT_HOST = f"http://127.0.0.1:{DEFAULT_PORT}"
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 CONNECT_TIMEOUT = 5.0
 # A local model can take minutes to load and answer, so only the connection is short.
 CHAT_TIMEOUT = 600.0
@@ -45,6 +45,13 @@ def _base_url(host: str) -> str:
         host = str(url if url.port else url.copy_with(port=DEFAULT_PORT)).rstrip("/")
     # 0.0.0.0 is an address to listen on; clients reach that server over loopback.
     return host.replace("://0.0.0.0", "://127.0.0.1")
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
 
 
 def _to_wire(message: Message) -> dict[str, Any]:
@@ -76,14 +83,17 @@ class OllamaProvider:
         self._num_ctx = num_ctx
         host = host or os.environ.get("OLLAMA_HOST", "")
         try:
-            self.url = _base_url(host)
+            url = httpx2.URL(_base_url(host))
+            # HTTP_PROXY would otherwise send a chat with a local model off the machine.
+            no_proxy = {"http://": None, "https://": None} if _is_loopback(url.host) else None
             self._http = httpx2.Client(
-                base_url=self.url,
+                base_url=url,
                 timeout=httpx2.Timeout(CHAT_TIMEOUT, connect=CONNECT_TIMEOUT),
                 transport=transport,
-                # HTTP_PROXY would otherwise send a chat with a local model off the machine.
-                trust_env=httpx2.URL(self.url).host not in LOOPBACK_HOSTS,
+                mounts=no_proxy,
             )
+            # For messages, so without a user name or password.
+            self.address = str(url.copy_with(userinfo=b""))
         except httpx2.InvalidURL as e:
             raise ProviderError(f"OLLAMA_HOST is not a valid address: {host} ({e})") from e
 
@@ -120,7 +130,7 @@ class OllamaProvider:
             response = self._http.post("/api/chat", json=body)
         except httpx2.ConnectError as e:
             raise ProviderError(
-                f"Cannot reach Ollama at {self.url}. Start it with 'ollama serve', "
+                f"Cannot reach Ollama at {self.address}. Start it with 'ollama serve', "
                 "or set OLLAMA_HOST."
             ) from e
         except httpx2.HTTPError as e:
