@@ -56,6 +56,15 @@ def is_infrastructure_error(result: Any) -> bool:
     return code in (ErrorCode.KUBERNETES_ERROR, ErrorCode.SDK_ERROR, ErrorCode.TIMEOUT)
 
 
+def is_tool_success(result: Any) -> bool:
+    """Return True if *result* has no envelope error and no degraded packages_error."""
+    if not isinstance(result, dict):
+        return True
+    data = result.get("data")
+    has_packages_error = isinstance(data, dict) and bool(data.get("packages_error"))
+    return "error_code" not in result and "error" not in result and not has_packages_error
+
+
 def record_tool_result(
     breaker: CircuitBreaker,
     result: Any,
@@ -64,12 +73,11 @@ def record_tool_result(
     """Record a tool execution outcome on the circuit breaker.
 
     Only real successes reset the breaker. Real infrastructure errors record
-    a failure. Neutral errors (validation, not found) release the reserved slot.
+    a failure. Neutral errors (validation, not found) and partial package
+    errors release the reserved slot.
     Returns True if the result was a success, False otherwise.
     """
-    is_success = (
-        ("error_code" not in result and "error" not in result) if isinstance(result, dict) else True
-    )
+    is_success = is_tool_success(result)
     if is_success:
         breaker.record_success(generation)
     elif is_infrastructure_error(result):

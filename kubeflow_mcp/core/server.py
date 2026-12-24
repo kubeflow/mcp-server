@@ -37,6 +37,7 @@ from kubeflow_mcp.common.constants import (
     TOOL_NEXT_HINTS,
     TOOL_TO_PHASE,
     ErrorCode,
+    is_tool_success,
     record_tool_result,
 )
 from kubeflow_mcp.core.dynamic_tools import get_mode_tools, init_dynamic_tools
@@ -229,11 +230,7 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                 is_success = (
                     record_tool_result(breaker, result, generation)
                     if breaker is not None
-                    else (
-                        "error_code" not in result and "error" not in result
-                        if isinstance(result, dict)
-                        else True
-                    )
+                    else is_tool_success(result)
                 )
                 span.set_attribute("tool.success", is_success)
                 span.set_attribute("tool.duration_ms", duration_ms)

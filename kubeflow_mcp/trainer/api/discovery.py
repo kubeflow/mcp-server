@@ -27,10 +27,12 @@ from kubeflow_mcp.common.types import (
     ToolError,
     ToolResponse,
     exception_details,
+    has_k8s_status,
     is_k8s_forbidden,
     is_k8s_not_found,
 )
 from kubeflow_mcp.common.utils import (
+    K8S_TIMEOUT,
     get_core_v1_api,
     get_custom_objects_api,
     get_trainer_client,
@@ -449,6 +451,95 @@ def _can_create_pods() -> bool:
     return bool(apply_policy_filters(set(tools)) & _TRAINING_TOOLS)
 
 
+def _pod_error_message(action: str, pod_name: str, exc: Exception) -> str:
+    """Format a packages_error message for failures on the temporary pip-list pod."""
+    if is_k8s_not_found(exc):
+        return (
+            f"Temporary pip-list pod '{pod_name}' was deleted or evicted before {action} completed"
+        )
+    if is_k8s_forbidden(exc):
+        return f"Permission denied while {action} for pip-list pod '{pod_name}': {exc}"
+    return f"Failed while {action} for pip-list pod '{pod_name}': {exc}"
+
+
+def _cleanup_pip_list_pod(core: Any, pod_name: str, namespace: str) -> None:
+    """Best-effort deletion of a temporary pip-list pod (ignoring 404s)."""
+    try:
+        core.delete_namespaced_pod(
+            name=pod_name,
+            namespace=namespace,
+            grace_period_seconds=0,
+            _request_timeout=K8S_TIMEOUT,
+        )
+    except Exception as e:
+        if not is_k8s_not_found(e):
+            logger.warning("Failed to delete pip-list pod %s/%s", namespace, pod_name)
+
+
+def _is_transient_poll_error(exc: Exception) -> bool:
+    """Return True for transient apiserver/transport errors worth retrying until deadline."""
+    if has_k8s_status(exc, 429, 500, 502, 503, 504):
+        return True
+    from urllib3.exceptions import TimeoutError as Urllib3Timeout
+
+    return any(
+        isinstance(c, (TimeoutError, ConnectionError, Urllib3Timeout))
+        for c in (exc, exc.__cause__, exc.__context__)
+        if c is not None
+    )
+
+
+def _poll_pip_list_pod(
+    core: Any, pod_name: str, namespace: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Poll the pip-list pod until it terminates, times out, or fails permanently."""
+    deadline = time.monotonic() + _PACKAGES_POD_TIMEOUT
+    phase: str | None = None
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            pod = core.read_namespaced_pod(name=pod_name, namespace=namespace)
+            last_error = None
+            phase = getattr(getattr(pod, "status", None), "phase", None)
+            if phase in ("Succeeded", "Failed"):
+                return phase, None
+        except Exception as e:
+            logger.warning(
+                "Failed polling pip-list pod %s/%s: %s", namespace, pod_name, e, exc_info=True
+            )
+            if not _is_transient_poll_error(e):
+                return None, {"packages_error": _pod_error_message("polling status", pod_name, e)}
+            last_error = e
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_PACKAGES_POLL_INTERVAL, remaining))
+
+    if last_error is not None:
+        return None, {"packages_error": _pod_error_message("polling status", pod_name, last_error)}
+    return phase, {
+        "packages_error": (
+            f"Pod '{pod_name}' did not complete within {_PACKAGES_POD_TIMEOUT}s (phase: {phase})"
+        )
+    }
+
+
+def _parse_pip_list_output(logs: str | None, pod_name: str) -> dict[str, Any]:
+    """Parse ``pip list`` output from a completed pip-list pod."""
+    if not logs or not logs.strip():
+        return {"packages_error": f"pip-list pod '{pod_name}' returned no log output"}
+
+    if logs.rstrip().endswith(_PIP_NOT_FOUND):
+        return {"packages_error": "pip is not installed in the runtime image"}
+
+    packages = []
+    for line in logs.strip().splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] != "Package" and parts[0].strip("-"):
+            packages.append({"name": parts[0], "version": parts[1]})
+    return {"packages": packages, "total": len(packages)}
+
+
 def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[str, Any]:
     """Create a lightweight Pod to run ``pip list`` using the runtime's image.
 
@@ -470,14 +561,17 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
             "packages_error": f"Could not extract container image from runtime '{runtime_name}'"
         }
 
-    ns = get_trainer_effective_namespace()
+    try:
+        ns = get_trainer_effective_namespace()
+    except Exception as e:
+        logger.warning("Could not resolve namespace for pip-list pod: %s", e, exc_info=True)
+        return {"packages_error": f"Could not resolve namespace for pip-list pod: {e}"}
+
     ns_err = check_namespace_allowed(ns)
     if ns_err is not None:
         return {"packages_error": f"Namespace '{ns}' not allowed by policy"}
 
     pod_name = f"mcp-pip-list-{uuid.uuid4().hex[:8]}"
-    core = get_core_v1_api()
-
     pod_manifest = {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -519,30 +613,38 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
         },
     }
 
+    core: Any = None
+    needs_cleanup = False
     try:
-        core.create_namespaced_pod(namespace=ns, body=pod_manifest)
-    except Exception as e:
-        return {"packages_error": f"Failed to create pip-list pod: {e}"}
+        try:
+            core = get_core_v1_api()
+            core.create_namespaced_pod(namespace=ns, body=pod_manifest)
+            needs_cleanup = True
+        except Exception as e:
+            logger.warning(
+                "Failed to create pip-list pod %s/%s: %s", ns, pod_name, e, exc_info=True
+            )
+            if core is not None and not has_k8s_status(e, 400, 401, 403, 404, 409, 422):
+                needs_cleanup = True
+            return {"packages_error": f"Failed to create pip-list pod: {e}"}
 
-    try:
-        deadline = time.monotonic() + _PACKAGES_POD_TIMEOUT
-        phase = None
-        while time.monotonic() < deadline:
-            pod = core.read_namespaced_pod(name=pod_name, namespace=ns)
-            phase = pod.status.phase
-            if phase in ("Succeeded", "Failed"):
-                break
-            time.sleep(_PACKAGES_POLL_INTERVAL)
-
-        if phase not in ("Succeeded", "Failed"):
-            return {
-                "packages_error": f"Pod '{pod_name}' did not complete within {_PACKAGES_POD_TIMEOUT}s (phase: {phase})"
-            }
+        phase, poll_err = _poll_pip_list_pod(core, pod_name, ns)
+        if poll_err is not None:
+            return poll_err
 
         # Read full log to avoid dropping header/first packages with tail_lines
-        logs = core.read_namespaced_pod_log(
-            name=pod_name, namespace=ns, limit_bytes=_PACKAGES_LOG_LIMIT_BYTES
-        )
+        try:
+            logs = core.read_namespaced_pod_log(
+                name=pod_name, namespace=ns, limit_bytes=_PACKAGES_LOG_LIMIT_BYTES
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed reading logs from pip-list pod %s/%s: %s", ns, pod_name, e, exc_info=True
+            )
+            msg = _pod_error_message("reading logs", pod_name, e)
+            if phase == "Failed":
+                return {"packages_error": f"pip-list pod failed ({msg})"}
+            return {"packages_error": msg}
 
         if phase == "Failed":
             return {
@@ -550,21 +652,11 @@ def _fetch_packages_via_pod(runtime_name: str, runtime_obj: Any = None) -> dict[
                 "logs": logs[-500:] if logs else "no logs",
             }
 
-        if logs.rstrip().endswith(_PIP_NOT_FOUND):
-            return {"packages_error": "pip is not installed in the runtime image"}
-
-        packages = []
-        for line in logs.strip().splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0] != "Package" and parts[0].strip("-"):
-                packages.append({"name": parts[0], "version": parts[1]})
-        return {"packages": packages, "total": len(packages)}
+        return _parse_pip_list_output(logs, pod_name)
 
     finally:
-        try:
-            core.delete_namespaced_pod(name=pod_name, namespace=ns, grace_period_seconds=0)
-        except Exception:
-            logger.warning("Failed to delete pip-list pod %s/%s", ns, pod_name)
+        if core is not None and needs_cleanup:
+            _cleanup_pip_list_pod(core, pod_name, ns)
 
 
 def _extract_runtime_metadata(rt: Any) -> dict[str, Any]:
