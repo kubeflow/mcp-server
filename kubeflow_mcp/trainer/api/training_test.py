@@ -972,14 +972,31 @@ def test_make_train_func_args_appear_as_params():
 
 
 @pytest.mark.parametrize(
-    "script,expected",
+    ("script", "expected"),
     [
-        ("def train():\n    pass\ntrain()", True),
-        ("def train():\n    pass", False),
+        ("train()", True),
+        ("def main():\n    train()\nmain()", True),
+        ("def main():\n    def step():\n        train()\n    step()\nmain()", True),
+        ("fire.Fire(train)", True),
+        ("wandb.agent(sweep_id, function=train)", True),
+        ("def main():\n    train()\nmp.spawn(main, nprocs=2)", True),
+        ("ray.get(train.remote())", True),
+        # Nothing here runs train(), so leaving out the call would skip the training.
+        ("", False),
+        ("def main():\n    train()", False),
+        ("def main():\n    def unused():\n        train()\nmain()", False),
+        ("def run():\n    pass\nclass App:\n    def run(self):\n        train()\nrun()", False),
+        ("@keep\ndef unused():\n    train()", False),
+        ("callbacks = [train]", False),
+        ("logger.info('entry point: %s', train)", False),
+        # Another "train" than the function.
+        ("def main(train):\n    fit(train)\nmain(data)", False),
+        ("def main():\n    train, test = split()\n    fit(train)\nmain()", False),
+        ("model.train()", False),
     ],
 )
-def test_has_train_call(script, expected):
-    tree = ast.parse(script)
+def test_has_train_call(script: str, expected: bool) -> None:
+    tree = ast.parse(f"def train(n=1):\n    pass\n{script}")
     assert _has_train_call(tree.body) is expected
 
 
