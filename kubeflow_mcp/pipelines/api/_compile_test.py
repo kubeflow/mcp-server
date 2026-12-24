@@ -237,6 +237,14 @@ class TestRejectedTopLevel:
         )
         assert "expanded size" in _error(code)
 
+    def test_json_escaped_control_chars_count_toward_size_limit(self):
+        # Each control char expands 6x (\u0001) in JSON; 12 doublings exceed MAX_EXPANDED_CONSTANT_CHARS.
+        lines = [HEADER, r'a0 = "\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"']
+        for i in range(1, 13):
+            lines.append(f"a{i} = [a{i - 1}, a{i - 1}]")
+        lines.append("@dsl.pipeline\ndef p(x: list = a12):\n    step(x=1)\n")
+        assert "expanded size" in _error("\n".join(lines))
+
     def test_repeated_large_constant_in_decorator_is_rejected(self):
         big = "x" * 20_000
         refs = ", ".join(["BIG"] * 6)
@@ -437,6 +445,18 @@ class TestRejectedPipelineBody:
     def test_oversized_hex_literal_in_body_is_rejected(self):
         body = f"x = 0x{'f' * 5000}\nstep(x=x)"
         assert "expanded size" in _error(_pipeline(body))
+
+    def test_inline_oversized_hex_literal_in_call_is_rejected(self):
+        body = f"step(x=0x{'f' * 5000})"
+        assert "expanded size" in _error(_pipeline(body))
+
+    def test_body_container_wrapping_max_depth_constant_is_rejected(self):
+        depth = _compile.MAX_STATIC_VALUE_DEPTH
+        lines = [HEADER, "a0 = []"]
+        for i in range(1, depth):
+            lines.append(f"a{i} = [a{i - 1}]")
+        lines.append(f"@dsl.pipeline\ndef p():\n    step(x=[a{depth - 1}])\n")
+        assert "nested too deeply" in _error("\n".join(lines))
 
     @pytest.mark.parametrize(
         "body",

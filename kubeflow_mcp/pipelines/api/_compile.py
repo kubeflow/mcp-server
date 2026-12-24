@@ -38,6 +38,7 @@ something.
 """
 
 import ast
+import json
 import os
 import subprocess
 import sys
@@ -233,7 +234,11 @@ def _literal_metrics(value: Any, limit: int, max_depth: int) -> tuple[int, int] 
         item, depth = stack.pop()
         if item is None or isinstance(item, bool):
             cost += 5
-        elif isinstance(item, (str, bytes)):
+        elif isinstance(item, str):
+            if len(item) > limit:
+                return "size"
+            cost += len(json.dumps(item))
+        elif isinstance(item, bytes):
             cost += len(item) + 3
         elif isinstance(item, (list, tuple, set)):
             next_depth = depth + 1
@@ -518,7 +523,7 @@ class _PipelineBodyChecker:
         self.module = module
         self.scope = set(scope)
         self.loop_vars: set[str] = set()
-        self.local_literal_costs: dict[str, int] = {}
+        self.local_literal_metrics: dict[str, tuple[int, int]] = {}
         self.expanded_constant_chars = 0
 
     def check_block(self, body: list[ast.stmt], *, allow_docstring: bool = False) -> None:
@@ -541,13 +546,13 @@ class _PipelineBodyChecker:
         elif isinstance(stmt, ast.Assign):
             if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
                 raise _CodeError(stmt, "assign each task to one plain name")
-            literal_cost = self.check_assigned_value(stmt.value)
+            literal_metrics = self.check_assigned_value(stmt.value)
             target_name = stmt.targets[0].id
             self.define(target_name, stmt)
-            if literal_cost is not None:
-                self.local_literal_costs[target_name] = literal_cost
+            if literal_metrics is not None:
+                self.local_literal_metrics[target_name] = literal_metrics
             else:
-                self.local_literal_costs.pop(target_name, None)
+                self.local_literal_metrics.pop(target_name, None)
         elif isinstance(stmt, ast.With):
             self.check_with(stmt)
         else:
@@ -558,7 +563,7 @@ class _PipelineBodyChecker:
                 "dsl.ParallelFor / dsl.ExitHandler'",
             )
 
-    def check_assigned_value(self, value: ast.AST) -> int | None:
+    def check_assigned_value(self, value: ast.AST) -> tuple[int, int] | None:
         """Only tasks, task outputs and literals can be stored in a pipeline variable.
 
         Building a value from other variables (``x = x + x``, ``s = f"{s}{s}"``) would let
@@ -594,7 +599,7 @@ class _PipelineBodyChecker:
         )
         if isinstance(metrics, str):
             raise _limit_error(value, metrics)
-        return metrics[0]
+        return metrics
 
     @staticmethod
     def is_output_subscript(node: ast.Subscript) -> bool:
@@ -640,7 +645,7 @@ class _PipelineBodyChecker:
                     raise _CodeError(stmt, "bind the 'with' target to one plain name")
                 self.define(item.optional_vars.id, stmt)
                 self.loop_vars.add(item.optional_vars.id)
-                self.local_literal_costs.pop(item.optional_vars.id, None)
+                self.local_literal_metrics.pop(item.optional_vars.id, None)
         self.check_block(stmt.body)
 
     def check_arguments(self, call: ast.Call) -> None:
@@ -679,26 +684,39 @@ class _PipelineBodyChecker:
             "components, task methods (after, set_cpu_limit, ...) or dsl / kubernetes helpers",
         )
 
-    def check_expr(self, node: ast.AST) -> None:  # noqa: C901 - one branch per node type
+    def check_expr(self, node: ast.AST, *, container_depth: int = 0) -> None:  # noqa: C901 - one branch per node type
         if isinstance(node, ast.Constant):
+            metrics = _literal_metrics(
+                node.value,
+                limit=MAX_EXPANDED_CONSTANT_CHARS,
+                max_depth=MAX_STATIC_VALUE_DEPTH,
+            )
+            if isinstance(metrics, str):
+                raise _limit_error(node, metrics)
             return
         if isinstance(node, ast.Call):
             self.check_call(node)
         elif isinstance(node, ast.Name):
-            self.check_name(node)
+            self.check_name(node, container_depth=container_depth)
         elif isinstance(node, ast.Attribute):
             self.check_attribute(node)
         elif isinstance(node, ast.Subscript):
             self.check_expr(node.value)
             self.check_expr(node.slice)
         elif isinstance(node, (ast.List, ast.Tuple)):
+            next_depth = container_depth + 1
+            if next_depth > MAX_STATIC_VALUE_DEPTH:
+                raise _limit_error(node, "depth")
             for element in node.elts:
-                self.check_expr(element)
+                self.check_expr(element, container_depth=next_depth)
         elif isinstance(node, ast.Dict):
             if any(key is None for key in node.keys):
                 raise _CodeError(node, "'**' in a dict is not allowed")
+            next_depth = container_depth + 1
+            if next_depth > MAX_STATIC_VALUE_DEPTH:
+                raise _limit_error(node, "depth")
             for child in [*node.keys, *node.values]:
-                self.check_expr(child)
+                self.check_expr(child, container_depth=next_depth)
         elif isinstance(node, ast.Compare):
             for child in [node.left, *node.comparators]:
                 self.check_expr(child)
@@ -721,7 +739,12 @@ class _PipelineBodyChecker:
                     raise _CodeError(node, "format specs are not allowed in f-strings here")
                 self.check_expr(value.value)
 
-    def _charge_expanded(self, node: ast.AST, cost: int) -> None:
+    def _charge_expanded(
+        self, node: ast.AST, metrics: tuple[int, int], container_depth: int
+    ) -> None:
+        cost, depth = metrics
+        if container_depth + depth > MAX_STATIC_VALUE_DEPTH:
+            raise _limit_error(node, "depth")
         self.expanded_constant_chars += cost
         if self.expanded_constant_chars > MAX_EXPANDED_CONSTANT_CHARS:
             raise _CodeError(
@@ -730,15 +753,14 @@ class _PipelineBodyChecker:
                 f"(max {MAX_EXPANDED_CONSTANT_CHARS} chars)",
             )
 
-    def check_name(self, node: ast.Name) -> None:
+    def check_name(self, node: ast.Name, *, container_depth: int = 0) -> None:
         if node.id in self.scope:
-            cost = self.local_literal_costs.get(node.id)
-            if cost is not None:
-                self._charge_expanded(node, cost)
+            metrics = self.local_literal_metrics.get(node.id)
+            if metrics is not None:
+                self._charge_expanded(node, metrics, container_depth)
             return
         if node.id in self.module.constants:
-            cost, _ = self.module.constant_metrics[node.id]
-            self._charge_expanded(node, cost)
+            self._charge_expanded(node, self.module.constant_metrics[node.id], container_depth)
             return
         resolved = (self.module.aliases.get(node.id) or "").removeprefix("kfp.dsl.")
         if resolved in _DSL_TYPES or resolved in _DSL_PLACEHOLDERS:
