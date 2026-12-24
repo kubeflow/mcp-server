@@ -84,6 +84,15 @@ def test_a_yes_typed_before_the_prompt_does_not_count(monkeypatch: pytest.Monkey
         os.close(tty)
 
 
+def test_keys_typed_early_are_dropped_on_windows_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    queued = list("y\r")
+    console = SimpleNamespace(kbhit=lambda: bool(queued), getwch=lambda: queued.pop(0))
+    monkeypatch.setitem(sys.modules, "termios", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", console)
+    terminal._discard_typed_ahead()
+    assert queued == []
+
+
 @pytest.mark.parametrize("is_terminal", [True, False])
 def test_the_working_line_is_only_for_terminals(
     answers: Answers,
@@ -103,11 +112,12 @@ def test_the_preview_shows_scripts_as_readable_text(
     answers("n")
     preview = {
         "status": "preview",
-        "message": "set confirmed=True",
+        "message": "Will delete it, including its trials. Set confirmed=True to proceed.",
         "config": {"nodes": 2, "script": "import os\nprint('hi')\n"},
     }
     terminal.ask_approval("run_custom_training", preview)
     shown = capsys.readouterr().out
+    assert "Will delete it, including its trials.\n" in shown
     assert "nodes: 2" in shown
     assert "    import os\n    print('hi')\n" in shown
     assert "confirmed" not in shown

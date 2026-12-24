@@ -15,8 +15,9 @@
 """Tests for the agent loop against real FastMCP servers and a scripted model."""
 
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from fastmcp import FastMCP
@@ -227,6 +228,21 @@ def test_a_long_chat_forgets_its_oldest_questions_and_says_so(session: ServerSes
     assert [agent.run(q) for q in ("one", "two", "three")] == ["one", "one two", "two three"]
     assert forgotten == [True]
     assert agent.run("four") == "three four"
+
+
+def test_forgetting_is_reported_even_when_the_next_attempt_fails(session: ServerSession) -> None:
+    forgotten: list[bool] = []
+    provider = Mock(side_effect=[Reply("a"), ContextOverflowError("long"), ProviderError("down")])
+    agent = Agent(
+        session,
+        SimpleNamespace(chat=provider),
+        lambda *_: False,
+        on_forget=lambda: forgotten.append(True),
+    )
+    agent.run("one")
+    with pytest.raises(ProviderError, match="down"):
+        agent.run("two")
+    assert forgotten == [True]
 
 
 def test_a_hint_is_forgotten_with_its_question(session: ServerSession) -> None:

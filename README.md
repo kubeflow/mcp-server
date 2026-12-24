@@ -144,8 +144,9 @@ you set `--server-log`.
 
 When a chat outgrows the model's context window, the agent forgets the oldest questions and says so;
 raise `--num-ctx` to keep more. `--mode progressive` also saves context, but local models use the
-tools less accurately in it. Set `OLLAMA_HOST` to use Ollama on another machine, and see
-`kubeflow-mcp agent --help` for the rest.
+tools less accurately in it. Set `OLLAMA_HOST` to use Ollama on another machine; the chat, including
+tool results such as logs, is sent there, so prefer an `https://` address. See `kubeflow-mcp agent
+--help` for the rest.
 
 ## Agent Skills
 

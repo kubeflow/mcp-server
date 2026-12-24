@@ -341,10 +341,13 @@ def agent(
             closing(OllamaProvider(model, thinking=thinking, num_ctx=num_ctx)) as backend,
             connect(serve_transport(options, server_log)) as session,
         ):
+            click.echo(f"Model: {model} at {backend.url}")
             chat(session, backend)
     except ServerStartError as e:
-        reason = server_log.read_bytes()[log_start:].decode(errors="replace").strip()
-        raise click.ClickException(f"{e}\n{printable(reason[-2000:])}") from e
+        with server_log.open("rb") as log:
+            log.seek(max(log_start, server_log.stat().st_size - 2000))
+            reason = log.read().decode(errors="replace").strip()
+        raise click.ClickException(f"{e}\n{printable(reason)}") from e
     except ServerError as e:
         raise click.ClickException(f"{e}\nThe server's log is in {server_log}") from e
     except ProviderError as e:

@@ -17,6 +17,7 @@
 import json
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -124,3 +125,16 @@ def test_connection_failures_are_explained(error: Exception, expected: str) -> N
 )
 def test_ollama_host_forms(host: str, url: str) -> None:
     assert _base_url(host) == url
+
+
+@pytest.mark.parametrize(
+    ("host", "proxied"),
+    [("", False), ("localhost", False), ("[::1]", False), ("gpu-box", True)],
+)
+def test_a_local_model_is_never_reached_through_a_proxy(
+    monkeypatch: pytest.MonkeyPatch, host: str, proxied: bool
+) -> None:
+    monkeypatch.setenv("OLLAMA_HOST", host)
+    with patch("kubeflow_mcp.agents.ollama.httpx2.Client") as client:
+        OllamaProvider("qwen3:8b")
+    assert client.call_args.kwargs["trust_env"] is proxied

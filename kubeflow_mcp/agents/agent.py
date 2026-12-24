@@ -149,7 +149,7 @@ class Agent:
         forgot = False
         while True:
             try:
-                reply = self._provider.chat(self.messages, self._tools)
+                return self._provider.chat(self.messages, self._tools)
             except ContextOverflowError as e:
                 if len(self._turns) == 1:
                     raise ProviderError(
@@ -159,11 +159,10 @@ class Agent:
                 oldest, following = self._turns[:2]
                 del self.messages[oldest:following]
                 self._turns = [start - (following - oldest) for start in self._turns[1:]]
+                if not forgot:
+                    # Said now, since the next attempt may fail or be interrupted.
+                    self._on_forget()
                 forgot = True
-                continue
-            if forgot:
-                self._on_forget()
-            return reply
 
     def _run_calls(self, calls: list[ToolCall]) -> None:
         for index, call in enumerate(calls):

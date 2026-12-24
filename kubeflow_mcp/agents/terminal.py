@@ -15,6 +15,7 @@
 """Interactive terminal chat."""
 
 import json
+import re
 import sys
 from typing import Any
 
@@ -27,8 +28,10 @@ from kubeflow_mcp.agents.session import ServerSession
 from kubeflow_mcp.core.security import mask_sensitive_data
 
 EXIT_COMMANDS = frozenset({"exit", "quit"})
-# Parts of a preview that tell the model what to do rather than what would change.
-_PREVIEW_ENVELOPE = frozenset({"success", "status", "message", "_meta"})
+# Parts of a preview that say nothing about what would change.
+_PREVIEW_ENVELOPE = frozenset({"success", "status", "_meta"})
+# How previews tell an MCP client to go on. Here the user answers a prompt instead.
+_CONFIRM_SENTENCE = re.compile(r"\s*Set confirmed=True[^.]*\.?$")
 
 
 class _BlockDumper(yaml.SafeDumper):
@@ -89,6 +92,10 @@ def _discard_typed_ahead() -> None:
     try:
         import termios
     except ImportError:  # Windows
+        import msvcrt
+
+        while msvcrt.kbhit():  # type: ignore[attr-defined]
+            msvcrt.getwch()  # type: ignore[attr-defined]
         return
     if sys.stdin.isatty():
         termios.tcflush(sys.stdin, termios.TCIFLUSH)
@@ -97,7 +104,10 @@ def _discard_typed_ahead() -> None:
 def ask_approval(name: str, preview: dict[str, Any]) -> bool:
     """Show a preview and ask the user. Anything other than yes declines."""
     details = {key: value for key, value in preview.items() if key not in _PREVIEW_ENVELOPE}
+    message = _CONFIRM_SENTENCE.sub("", str(details.pop("message", "")))
     click.secho(printable(f"\n{name} wants to make this change:"), fg="yellow", bold=True)
+    if message:
+        click.echo(printable(message))
     click.echo(
         printable(yaml.dump(details, Dumper=_BlockDumper, sort_keys=False, allow_unicode=True))
     )
