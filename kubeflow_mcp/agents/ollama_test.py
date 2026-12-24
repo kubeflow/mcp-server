@@ -22,7 +22,14 @@ import httpx2
 import pytest
 
 from kubeflow_mcp.agents.ollama import OllamaProvider, _base_url
-from kubeflow_mcp.agents.provider import Message, ProviderError, Reply, ToolCall, ToolSpec
+from kubeflow_mcp.agents.provider import (
+    ContextOverflowError,
+    Message,
+    ProviderError,
+    Reply,
+    ToolCall,
+    ToolSpec,
+)
 
 
 def _provider(handler: Callable[[httpx2.Request], httpx2.Response], **options: Any):
@@ -52,6 +59,7 @@ def test_sends_the_conversation_and_parses_tool_calls() -> None:
     body = sent[0]
     assert body["stream"] is False
     assert body["options"] == {"num_ctx": 4096}
+    assert body["truncate"] is False
     assert body["tools"][0]["function"]["name"] == "get_training_job"
     assert body["messages"][1]["tool_calls"] == [
         {"function": {"name": "list_training_jobs", "arguments": {"limit": 5}}}
@@ -80,6 +88,12 @@ def test_thinking_is_switched_off_unless_enabled(enabled: bool, shown: str) -> N
 def test_error_answers_are_explained(response: httpx2.Response, expected: str) -> None:
     with pytest.raises(ProviderError, match=expected):
         _provider(lambda request: response).chat([], [])
+
+
+def test_a_conversation_that_is_too_long_has_its_own_error() -> None:
+    error = "request (6984 tokens) exceeds the available context size (2048 tokens)"
+    with pytest.raises(ContextOverflowError):
+        _provider(lambda request: httpx2.Response(400, json={"error": error})).chat([], [])
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@
 
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -704,29 +705,56 @@ def test_clients_help_lists_pipelines_with_spacing():
 # --- agent ---
 
 
-def test_agent_passes_its_options_to_the_server_and_model() -> None:
+def test_agent_passes_its_options_to_the_server_and_model(tmp_path: Path) -> None:
     with (
         patch("kubeflow_mcp.agents.session.serve_transport") as serve,
         patch("kubeflow_mcp.agents.session.connect") as connect,
         patch("kubeflow_mcp.agents.ollama.OllamaProvider") as provider,
         patch("kubeflow_mcp.agents.terminal.chat") as chat,
+        patch.object(Path, "home", return_value=tmp_path),
     ):
         result = CliRunner().invoke(
             cli, ["agent", "--model", "llama3.1", "--persona", "ml-engineer", "--thinking"]
         )
     assert result.exit_code == 0, result.output
-    serve.assert_called_once_with(
-        {"clients": None, "persona": "ml-engineer", "mode": None, "log-level": "WARNING"}, None
-    )
+    log = tmp_path / ".kubeflow-mcp-agent.log"
+    # No log level is forced on the server: audit records are INFO, so WARNING would lose them.
+    serve.assert_called_once_with({"clients": None, "persona": "ml-engineer", "mode": None}, log)
+    assert log.stat().st_mode & 0o777 == 0o600
     provider.assert_called_once_with("llama3.1", thinking=True, num_ctx=16384)
     chat.assert_called_once_with(connect.return_value.__enter__.return_value, provider.return_value)
     provider.return_value.close.assert_called_once_with()
 
 
-def test_agent_reports_a_server_failure_without_a_traceback() -> None:
+def test_agent_says_why_the_server_did_not_start(tmp_path: Path) -> None:
+    log = tmp_path / "server.log"
+    log.write_text("an earlier run\n")
+    result = CliRunner().invoke(cli, ["agent", "--persona", "nope", "--server-log", str(log)])
+    assert result.exit_code == 1
+    assert "The server did not start." in result.output
+    assert "Unknown persona: nope" in result.output
+    assert "an earlier run" not in result.output
+
+
+def test_agent_points_to_the_log_when_the_server_goes_away(tmp_path: Path) -> None:
     from kubeflow_mcp.agents.session import ServerError
 
-    with patch("kubeflow_mcp.agents.session.connect", side_effect=ServerError("no server")):
-        result = CliRunner().invoke(cli, ["agent"])
+    log = tmp_path / "server.log"
+    with patch("kubeflow_mcp.agents.session.connect", side_effect=ServerError("Lost it.")):
+        result = CliRunner().invoke(cli, ["agent", "--server-log", str(log)])
     assert result.exit_code == 1
-    assert "Error: no server" in result.output
+    assert "Error: Lost it." in result.output
+    assert str(log) in result.output
+
+
+def test_agent_needs_a_writable_log(tmp_path: Path) -> None:
+    result = CliRunner().invoke(cli, ["agent", "--server-log", str(tmp_path / "missing" / "log")])
+    assert result.exit_code == 1
+    assert "Cannot write the server log" in result.output
+
+
+def test_agent_explains_a_bad_ollama_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OLLAMA_HOST", "gpu-box:abc")
+    result = CliRunner().invoke(cli, ["agent", "--server-log", str(tmp_path / "log")])
+    assert result.exit_code == 1
+    assert "OLLAMA_HOST is not a valid address: gpu-box:abc" in result.output

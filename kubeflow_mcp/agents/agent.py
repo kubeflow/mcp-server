@@ -18,7 +18,15 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from kubeflow_mcp.agents.provider import AgentProvider, Message, ToolCall, ToolSpec
+from kubeflow_mcp.agents.provider import (
+    AgentProvider,
+    ContextOverflowError,
+    Message,
+    ProviderError,
+    Reply,
+    ToolCall,
+    ToolSpec,
+)
 from kubeflow_mcp.agents.session import ServerSession
 from kubeflow_mcp.core.server import _is_preview
 
@@ -98,24 +106,29 @@ class Agent:
         approve: Callable[[str, dict[str, Any]], bool],
         on_tool_call: Callable[[str, dict[str, Any]], None] = lambda name, arguments: None,
         on_thinking: Callable[[str], None] = lambda text: None,
+        on_forget: Callable[[], None] = lambda: None,
     ) -> None:
         self._session = session
         self._provider = provider
         self._approve = approve
         self._on_tool_call = on_tool_call
         self._on_thinking = on_thinking
+        self._on_forget = on_forget
         self._tools = [
             ToolSpec(tool.name, tool.description or "", _model_view(tool.input_schema))
             for tool in session.tools
         ]
         self.messages = [Message("system", f"{AGENT_INSTRUCTIONS}\n{session.instructions}".strip())]
+        # Where each question starts in ``messages``, so that whole turns can be forgotten.
+        self._turns: list[int] = []
 
     def run(self, text: str) -> str:
         """Answer one user message, running as many tool calls as the model needs."""
+        self._turns.append(len(self.messages))
         self.messages.append(Message("user", text))
         hinted = False
         for _ in range(MAX_STEPS):
-            reply = self._provider.chat(self.messages, self._tools)
+            reply = self._ask_model()
             if reply.thinking:
                 self._on_thinking(reply.thinking)
             self.messages.append(Message("assistant", reply.content, reply.tool_calls))
@@ -130,6 +143,27 @@ class Agent:
                 self.messages.append(Message("user", _empty_reply_hint(self._tools)))
                 hinted = True
         return f"Stopped after {MAX_STEPS} steps without an answer. Try a narrower question."
+
+    def _ask_model(self) -> Reply:
+        """Get the next reply, forgetting the oldest turns when the conversation is too long."""
+        forgot = False
+        while True:
+            try:
+                reply = self._provider.chat(self.messages, self._tools)
+            except ContextOverflowError as e:
+                if len(self._turns) == 1:
+                    raise ProviderError(
+                        "This question and its tool results do not fit in the model's context "
+                        "window. Ask for less at once, or raise --num-ctx."
+                    ) from e
+                oldest, following = self._turns[:2]
+                del self.messages[oldest:following]
+                self._turns = [start - (following - oldest) for start in self._turns[1:]]
+                forgot = True
+                continue
+            if forgot:
+                self._on_forget()
+            return reply
 
     def _run_calls(self, calls: list[ToolCall]) -> None:
         for index, call in enumerate(calls):

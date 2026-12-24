@@ -58,11 +58,16 @@ class ProviderError(Exception):
     """The model could not answer. The message is shown to the user as is."""
 
 
+class ContextOverflowError(ProviderError):
+    """The conversation is longer than the model's context window."""
+
+
 class AgentProvider(Protocol):
     """A language model backend.
 
     The agent keeps the conversation and runs the tools, so a provider only turns
-    messages into one reply and raises ``ProviderError`` when it cannot.
+    messages into one reply and raises ``ProviderError`` when it cannot. A conversation
+    that is too long must raise ``ContextOverflowError`` rather than be cut silently.
     """
 
     def chat(self, messages: list[Message], tools: list[ToolSpec]) -> Reply:

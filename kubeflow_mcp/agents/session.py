@@ -47,7 +47,11 @@ def serve_transport(options: dict[str, str | None], log_file: Path | None = None
 
 
 class ServerError(Exception):
-    """The server did not start or went away. The message is shown to the user as is."""
+    """The server went away. The message is shown to the user as is."""
+
+
+class ServerStartError(ServerError):
+    """The server did not start."""
 
 
 class ServerSession:
@@ -103,5 +107,5 @@ def connect(server: Any) -> Iterator[ServerSession]:
             stack.enter_context(portal.wrap_async_context_manager(client))
             session = ServerSession(portal, client)
         except MCPError as e:
-            raise ServerError(f"The server did not start: {e}") from e
+            raise ServerStartError("The server did not start.") from e
         yield session

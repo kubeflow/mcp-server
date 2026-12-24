@@ -15,13 +15,14 @@
 """Interactive terminal chat."""
 
 import json
+import sys
 from typing import Any
 
 import click
 import yaml
 
 from kubeflow_mcp.agents.agent import Agent
-from kubeflow_mcp.agents.provider import AgentProvider, ProviderError
+from kubeflow_mcp.agents.provider import AgentProvider, Message, ProviderError, Reply, ToolSpec
 from kubeflow_mcp.agents.session import ServerSession
 from kubeflow_mcp.core.security import mask_sensitive_data
 
@@ -62,6 +63,37 @@ def show_thinking(text: str) -> None:
     click.secho(printable(text.strip()), dim=True, italic=True)
 
 
+def show_forgotten() -> None:
+    """Say that the model no longer remembers the start of the chat."""
+    click.secho("  (The chat got too long, so the oldest questions were forgotten.)", dim=True)
+
+
+class _WithStatus:
+    """Shows that the model is working, since a local one can be silent for minutes."""
+
+    def __init__(self, provider: AgentProvider) -> None:
+        self._provider = provider
+
+    def chat(self, messages: list[Message], tools: list[ToolSpec]) -> Reply:
+        if not sys.stdout.isatty():
+            return self._provider.chat(messages, tools)
+        click.secho("  Working... (Ctrl-C to stop)", dim=True, nl=False)
+        try:
+            return self._provider.chat(messages, tools)
+        finally:
+            click.echo("\r\033[K", nl=False)
+
+
+def _discard_typed_ahead() -> None:
+    """Drop keys typed before a prompt appeared, so they cannot answer it."""
+    try:
+        import termios
+    except ImportError:  # Windows
+        return
+    if sys.stdin.isatty():
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+
+
 def ask_approval(name: str, preview: dict[str, Any]) -> bool:
     """Show a preview and ask the user. Anything other than yes declines."""
     details = {key: value for key, value in preview.items() if key not in _PREVIEW_ENVELOPE}
@@ -69,6 +101,7 @@ def ask_approval(name: str, preview: dict[str, Any]) -> bool:
     click.echo(
         printable(yaml.dump(details, Dumper=_BlockDumper, sort_keys=False, allow_unicode=True))
     )
+    _discard_typed_ahead()
     try:
         answer = input("Run it? [y/N] ")
     except EOFError:
@@ -78,7 +111,14 @@ def ask_approval(name: str, preview: dict[str, Any]) -> bool:
 
 def chat(session: ServerSession, provider: AgentProvider) -> None:
     """Talk to the agent until the user leaves."""
-    agent = Agent(session, provider, ask_approval, show_tool_call, show_thinking)
+    agent = Agent(
+        session,
+        _WithStatus(provider),
+        approve=ask_approval,
+        on_tool_call=show_tool_call,
+        on_thinking=show_thinking,
+        on_forget=show_forgotten,
+    )
     click.echo(f"Connected: {len(session.tools)} tools. Type 'exit' to leave.")
     while True:
         try:

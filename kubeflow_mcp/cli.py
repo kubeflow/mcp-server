@@ -298,10 +298,10 @@ def status() -> None:
 )
 @click.option(
     "--server-log",
-    default=None,
+    default=lambda: Path.home() / ".kubeflow-mcp-agent.log",
+    show_default="~/.kubeflow-mcp-agent.log",
     type=click.Path(dir_okay=False, writable=True, path_type=Path),
-    help="Append the server's logs, including the audit log, to this file. "
-    "Without it only warnings are shown, in the terminal.",
+    help="Append the server's logs, including the audit log, to this file.",
 )
 def agent(
     provider: str,
@@ -311,7 +311,7 @@ def agent(
     clients: str | None,
     persona: str | None,
     mode: str | None,
-    server_log: Path | None,
+    server_log: Path,
 ) -> None:
     """Chat with an AI agent that uses the Kubeflow tools.
 
@@ -319,19 +319,35 @@ def agent(
     Every change is previewed and runs only after you approve it.
     """
     from kubeflow_mcp.agents.ollama import OllamaProvider
-    from kubeflow_mcp.agents.session import ServerError, connect, serve_transport
-    from kubeflow_mcp.agents.terminal import chat
+    from kubeflow_mcp.agents.provider import ProviderError
+    from kubeflow_mcp.agents.session import (
+        ServerError,
+        ServerStartError,
+        connect,
+        serve_transport,
+    )
+    from kubeflow_mcp.agents.terminal import chat, printable
+
+    try:
+        # The audit log names jobs and tool arguments, so keep a new file private.
+        server_log.touch(mode=0o600)
+        log_start = server_log.stat().st_size
+    except OSError as e:
+        raise click.ClickException(f"Cannot write the server log: {e}. Set --server-log.") from e
 
     options = {"clients": clients, "persona": persona, "mode": mode}
-    if server_log is None:
-        options["log-level"] = "WARNING"
     try:
         with (
             closing(OllamaProvider(model, thinking=thinking, num_ctx=num_ctx)) as backend,
             connect(serve_transport(options, server_log)) as session,
         ):
             chat(session, backend)
+    except ServerStartError as e:
+        reason = server_log.read_bytes()[log_start:].decode(errors="replace").strip()
+        raise click.ClickException(f"{e}\n{printable(reason[-2000:])}") from e
     except ServerError as e:
+        raise click.ClickException(f"{e}\nThe server's log is in {server_log}") from e
+    except ProviderError as e:
         raise click.ClickException(str(e)) from e
 
 

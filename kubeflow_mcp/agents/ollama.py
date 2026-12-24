@@ -19,7 +19,14 @@ from typing import Any
 
 import httpx2
 
-from kubeflow_mcp.agents.provider import Message, ProviderError, Reply, ToolCall, ToolSpec
+from kubeflow_mcp.agents.provider import (
+    ContextOverflowError,
+    Message,
+    ProviderError,
+    Reply,
+    ToolCall,
+    ToolSpec,
+)
 
 DEFAULT_PORT = 11434
 DEFAULT_HOST = f"http://127.0.0.1:{DEFAULT_PORT}"
@@ -66,12 +73,16 @@ class OllamaProvider:
         self._model = model
         self._thinking = thinking
         self._num_ctx = num_ctx
-        self._url = _base_url(host or os.environ.get("OLLAMA_HOST", ""))
-        self._http = httpx2.Client(
-            base_url=self._url,
-            timeout=httpx2.Timeout(CHAT_TIMEOUT, connect=CONNECT_TIMEOUT),
-            transport=transport,
-        )
+        host = host or os.environ.get("OLLAMA_HOST", "")
+        try:
+            self._url = _base_url(host)
+            self._http = httpx2.Client(
+                base_url=self._url,
+                timeout=httpx2.Timeout(CHAT_TIMEOUT, connect=CONNECT_TIMEOUT),
+                transport=transport,
+            )
+        except httpx2.InvalidURL as e:
+            raise ProviderError(f"OLLAMA_HOST is not a valid address: {host} ({e})") from e
 
     def close(self) -> None:
         """Close the HTTP connection."""
@@ -94,9 +105,11 @@ class OllamaProvider:
                 for tool in tools
             ],
             "stream": False,
-            # Ollama drops the start of a longer prompt without an error, and its default
-            # window can be smaller than the tool definitions.
+            # The default window can be smaller than the tool definitions.
             "options": {"num_ctx": self._num_ctx},
+            # Otherwise Ollama cuts a long conversation without an error, and the user's
+            # question can be part of what it drops.
+            "truncate": False,
             # Always sent, because Ollama turns thinking on by default for models that have it.
             "think": self._thinking,
         }
@@ -123,7 +136,10 @@ class OllamaProvider:
                 f"Ollama has no model '{self._model}'. Run 'ollama pull {self._model}'."
             )
         if response.status_code != 200:
-            raise ProviderError(f"Ollama: {payload.get('error') or f'HTTP {response.status_code}'}")
+            error = str(payload.get("error") or f"HTTP {response.status_code}")
+            if response.status_code == 400 and "context" in error:
+                raise ContextOverflowError(f"Ollama: {error}")
+            raise ProviderError(f"Ollama: {error}")
 
         message = payload.get("message") or {}
         calls = [call.get("function") or {} for call in message.get("tool_calls") or []]

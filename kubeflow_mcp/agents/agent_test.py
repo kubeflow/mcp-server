@@ -22,7 +22,14 @@ import pytest
 from fastmcp import FastMCP
 
 from kubeflow_mcp.agents.agent import EMPTY_REPLY, MAX_STEPS, Agent, _model_view, _with_confirmed
-from kubeflow_mcp.agents.provider import Message, Reply, ToolCall, ToolSpec
+from kubeflow_mcp.agents.provider import (
+    ContextOverflowError,
+    Message,
+    ProviderError,
+    Reply,
+    ToolCall,
+    ToolSpec,
+)
 from kubeflow_mcp.agents.session import ServerSession, connect
 from kubeflow_mcp.core import dynamic_tools
 from kubeflow_mcp.core.server import CLIENT_MODULES, create_server
@@ -197,6 +204,46 @@ def test_an_empty_reply_gets_one_hint_and_another_try(session: ServerSession) ->
 def test_a_model_that_stays_empty_is_explained(session: ServerSession) -> None:
     model = ScriptedModel(Reply(""), Reply(""), Reply("too late"))
     assert Agent(session, model, approve=lambda *_: False).run("hi") == EMPTY_REPLY
+
+
+class SmallWindow:
+    """Answers with the questions it can still see, up to a number of messages."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+
+    def chat(self, messages: list[Message], tools: list[ToolSpec]) -> Reply:
+        if len(messages) > self.limit:
+            raise ContextOverflowError("too long")
+        assert messages[0].role == "system"
+        return Reply(" ".join(m.content for m in messages if m.role == "user"))
+
+
+def test_a_long_chat_forgets_its_oldest_questions_and_says_so(session: ServerSession) -> None:
+    forgotten: list[bool] = []
+    agent = Agent(
+        session, SmallWindow(4), lambda *_: False, on_forget=lambda: forgotten.append(True)
+    )
+    assert [agent.run(q) for q in ("one", "two", "three")] == ["one", "one two", "two three"]
+    assert forgotten == [True]
+    assert agent.run("four") == "three four"
+
+
+def test_a_hint_is_forgotten_with_its_question(session: ServerSession) -> None:
+    agent = Agent(session, ScriptedModel(Reply(""), Reply("done")), approve=lambda *_: False)
+    agent.run("one")
+    agent._provider = SmallWindow(3)
+    assert agent.run("two") == "two"
+
+
+def test_a_question_that_cannot_fit_is_an_error_and_the_chat_goes_on(
+    session: ServerSession,
+) -> None:
+    agent = Agent(session, SmallWindow(1), approve=lambda *_: False)
+    with pytest.raises(ProviderError, match="--num-ctx"):
+        agent.run("one")
+    agent._provider = SmallWindow(2)
+    assert agent.run("two") == "two"
 
 
 def test_a_model_that_never_answers_is_stopped(session: ServerSession) -> None:

@@ -15,6 +15,7 @@
 """Tests for the terminal chat and the server subprocess."""
 
 import os
+import select
 import signal
 import sys
 import threading
@@ -31,7 +32,7 @@ from fastmcp.client.transports import StdioTransport
 
 from kubeflow_mcp.agents import terminal
 from kubeflow_mcp.agents.provider import Message, ProviderError, Reply, ToolSpec
-from kubeflow_mcp.agents.session import ServerError, connect, serve_transport
+from kubeflow_mcp.agents.session import ServerError, ServerStartError, connect, serve_transport
 
 Answers = Callable[..., None]
 
@@ -60,6 +61,40 @@ def test_only_an_explicit_yes_approves(
 ) -> None:
     answers(answer)
     assert terminal.ask_approval("delete_training_job", {"config": {}}) is approved
+
+
+def test_a_yes_typed_before_the_prompt_does_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    keyboard, tty = os.openpty()
+    try:
+        with open(tty, closefd=False) as stdin:
+            monkeypatch.setattr("sys.stdin", stdin)
+            os.write(keyboard, b"y\n")
+            assert select.select([tty], [], [], 5)[0]
+            waiting: list[Any] = []
+
+            def prompt(text: str) -> str:
+                waiting.extend(select.select([tty], [], [], 0)[0])
+                return "n"
+
+            monkeypatch.setattr("builtins.input", prompt)
+            terminal.ask_approval("delete_training_job", {"config": {}})
+            assert waiting == []
+    finally:
+        os.close(keyboard)
+        os.close(tty)
+
+
+@pytest.mark.parametrize("is_terminal", [True, False])
+def test_the_working_line_is_only_for_terminals(
+    answers: Answers,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    is_terminal: bool,
+) -> None:
+    monkeypatch.setattr("sys.stdout.isatty", lambda: is_terminal, raising=False)
+    answers("hi", "exit")
+    _chat(lambda messages, tools: Reply("hello"))
+    assert ("Working..." in capsys.readouterr().out) is is_terminal
 
 
 def test_the_preview_shows_scripts_as_readable_text(
@@ -185,6 +220,6 @@ def test_a_server_that_dies_is_reported(tmp_path: Path) -> None:
 
 def test_a_server_that_cannot_start_is_explained(tmp_path: Path) -> None:
     transport = serve_transport({"persona": "nope"}, tmp_path / "server.log")
-    with pytest.raises(ServerError, match="did not start"):
+    with pytest.raises(ServerStartError):
         with connect(transport):
             pass
