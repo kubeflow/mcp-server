@@ -32,6 +32,7 @@ from kubeflow_mcp.common.types import (
     is_k8s_not_found,
 )
 from kubeflow_mcp.common.utils import (
+    K8S_TIMEOUT,
     get_core_v1_api,
     get_custom_objects_api,
     get_trainer_client,
@@ -464,7 +465,12 @@ def _pod_error_message(action: str, pod_name: str, exc: Exception) -> str:
 def _cleanup_pip_list_pod(core: Any, pod_name: str, namespace: str) -> None:
     """Best-effort deletion of a temporary pip-list pod (ignoring 404s)."""
     try:
-        core.delete_namespaced_pod(name=pod_name, namespace=namespace, grace_period_seconds=0)
+        core.delete_namespaced_pod(
+            name=pod_name,
+            namespace=namespace,
+            grace_period_seconds=0,
+            _request_timeout=K8S_TIMEOUT,
+        )
     except Exception as e:
         if not is_k8s_not_found(e):
             logger.warning("Failed to delete pip-list pod %s/%s", namespace, pod_name)

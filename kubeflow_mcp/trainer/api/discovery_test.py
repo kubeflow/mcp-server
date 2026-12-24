@@ -28,6 +28,7 @@ from kubernetes.client.exceptions import ApiException
 from tests.common import RESOURCE_NOT_FOUND
 
 from kubeflow_mcp.common.constants import ErrorCode
+from kubeflow_mcp.common.utils import K8S_TIMEOUT
 from kubeflow_mcp.conftest import (
     NOT_FOUND_NAME,
     VALID_JOB_NAME,
@@ -822,6 +823,8 @@ class TestGetRuntime:
             assert "Failed to create pip-list pod" in result["data"]["packages_error"]
             if expect_delete:
                 mock_core.delete_namespaced_pod.assert_called_once()
+                cleanup_kwargs = mock_core.delete_namespaced_pod.call_args.kwargs
+                assert cleanup_kwargs["_request_timeout"] == K8S_TIMEOUT
             else:
                 mock_core.delete_namespaced_pod.assert_not_called()
 
