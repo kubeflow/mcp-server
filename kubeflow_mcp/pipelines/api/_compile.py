@@ -686,13 +686,15 @@ class _PipelineBodyChecker:
 
     def check_expr(self, node: ast.AST, *, container_depth: int = 0) -> None:  # noqa: C901 - one branch per node type
         if isinstance(node, ast.Constant):
+            remaining = MAX_EXPANDED_CONSTANT_CHARS - self.expanded_constant_chars
             metrics = _literal_metrics(
                 node.value,
-                limit=MAX_EXPANDED_CONSTANT_CHARS,
+                limit=remaining,
                 max_depth=MAX_STATIC_VALUE_DEPTH,
             )
             if isinstance(metrics, str):
                 raise _limit_error(node, metrics)
+            self._charge_expanded(node, metrics, container_depth)
             return
         if isinstance(node, ast.Call):
             self.check_call(node)
@@ -707,6 +709,7 @@ class _PipelineBodyChecker:
             next_depth = container_depth + 1
             if next_depth > MAX_STATIC_VALUE_DEPTH:
                 raise _limit_error(node, "depth")
+            self._charge_expanded(node, (2 + 2 * len(node.elts), 0), container_depth)
             for element in node.elts:
                 self.check_expr(element, container_depth=next_depth)
         elif isinstance(node, ast.Dict):
@@ -715,6 +718,7 @@ class _PipelineBodyChecker:
             next_depth = container_depth + 1
             if next_depth > MAX_STATIC_VALUE_DEPTH:
                 raise _limit_error(node, "depth")
+            self._charge_expanded(node, (2 + 4 * len(node.keys), 0), container_depth)
             for child in [*node.keys, *node.values]:
                 self.check_expr(child, container_depth=next_depth)
         elif isinstance(node, ast.Compare):
@@ -723,8 +727,8 @@ class _PipelineBodyChecker:
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd, ast.Not)):
             self.check_expr(node.operand)
         elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
-            self.check_expr(node.left)
-            self.check_expr(node.right)
+            self.check_expr(node.left, container_depth=container_depth)
+            self.check_expr(node.right, container_depth=container_depth)
         elif isinstance(node, ast.JoinedStr):
             self.check_joined_str(node)
         else:
@@ -734,7 +738,9 @@ class _PipelineBodyChecker:
 
     def check_joined_str(self, node: ast.JoinedStr) -> None:
         for value in node.values:
-            if isinstance(value, ast.FormattedValue):
+            if isinstance(value, ast.Constant):
+                self.check_expr(value)
+            elif isinstance(value, ast.FormattedValue):
                 if value.format_spec is not None:
                     raise _CodeError(node, "format specs are not allowed in f-strings here")
                 self.check_expr(value.value)
@@ -747,11 +753,7 @@ class _PipelineBodyChecker:
             raise _limit_error(node, "depth")
         self.expanded_constant_chars += cost
         if self.expanded_constant_chars > MAX_EXPANDED_CONSTANT_CHARS:
-            raise _CodeError(
-                node,
-                f"constant references in @dsl.pipeline exceed the expanded size limit "
-                f"(max {MAX_EXPANDED_CONSTANT_CHARS} chars)",
-            )
+            raise _limit_error(node, "size")
 
     def check_name(self, node: ast.Name, *, container_depth: int = 0) -> None:
         if node.id in self.scope:

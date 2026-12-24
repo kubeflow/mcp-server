@@ -458,6 +458,30 @@ class TestRejectedPipelineBody:
         lines.append(f"@dsl.pipeline\ndef p():\n    step(x=[a{depth - 1}])\n")
         assert "nested too deeply" in _error("\n".join(lines))
 
+    def test_body_binop_preserves_enclosing_container_depth(self):
+        depth = _compile.MAX_STATIC_VALUE_DEPTH
+        prefix = [HEADER, "a0 = []"]
+        for i in range(1, depth):
+            prefix.append(f"a{i} = [a{i - 1}]")
+        ok_code = "\n".join(prefix + [f"@dsl.pipeline\ndef p():\n    step(x=a{depth - 1} + [])\n"])
+        _, err = check_pipeline_code(ok_code)
+        assert err is None, err and err.details
+        too_deep = "\n".join(
+            prefix + [f"@dsl.pipeline\ndef p():\n    step(x=[a{depth - 1} + []])\n"]
+        )
+        assert "nested too deeply" in _error(too_deep)
+
+    @pytest.mark.parametrize("prefix", ["", "f"])
+    def test_oversized_escaped_fstring_and_string_chunks_are_rejected(self, prefix):
+        escaped = repr("\x01" * 20_000)
+        assert "expanded size" in _error(_pipeline(f"step(x={prefix}{escaped})"))
+
+    def test_combined_inline_escaped_literals_exceeding_budget_are_rejected(self):
+        half = repr("\x01" * 10_000)
+        _, err = check_pipeline_code(_pipeline(f"step(x={half})"))
+        assert err is None, err and err.details
+        assert "expanded size" in _error(_pipeline(f"step(x=[{half}, {half}])"))
+
     @pytest.mark.parametrize(
         "body",
         [
