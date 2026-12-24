@@ -54,7 +54,10 @@ logger = logging.getLogger(__name__)
 # RFC 1123 it must start with a letter.
 _K8S_NAME_RE = re.compile(r"^[a-z]([-a-z0-9]*[a-z0-9])?$")
 # The operator names the server pod and Service "<name>-server" and caps names at
-# 56 characters so that fits a 63-character label; 52 keeps extra headroom.
+# 56 characters so that fits a 63-character label. 52 is this module's original,
+# stricter limit, kept as is: the operator needs no more than those 7 characters
+# today, so the 4 spare ones are only margin against a longer suffix later. Names
+# of 53-56 characters pass the webhook but are refused here.
 _MAX_NAME_LEN = 52
 
 # A typo (1000 instead of 100) would otherwise ask the cluster for 1000 executor
@@ -117,9 +120,10 @@ def _validate_session_name(name: str) -> str | None:
     """Return an error message if *name* is not a valid session name, else None.
 
     Applies the shared :func:`validate_k8s_name` check first (conventions require
-    it for every resource name), then the stricter SparkConnect-specific limit —
-    names become Kubernetes *service* names, so they need more headroom than a
-    generic object name.
+    it for every resource name), then the stricter SparkConnect-specific rules.
+    Names become Kubernetes *service* names, so they must be DNS-1035 labels
+    (start with a letter, which RFC 1123 does not require) and need more length
+    headroom than a generic object name.
     """
     shared_err = validate_k8s_name(name)
     if shared_err is not None:
