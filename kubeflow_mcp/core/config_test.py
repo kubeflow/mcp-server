@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -37,6 +38,7 @@ def test_server_config_defaults():
     assert cfg.transport == "stdio"
     assert cfg.instruction_tier == "full"
     assert cfg.mode == "full"
+    assert cfg.confirmation == "off"
     assert cfg.clients == ["trainer"]
 
 
@@ -106,6 +108,11 @@ def test_resilience_config_allows_zero_recovery_timeout():
             expected_output={"field": "server.mode", "value": "progressive"},
         ),
         TestCase(
+            name="KUBEFLOW_MCP_CONFIRMATION overrides confirmation",
+            config={"env": {"KUBEFLOW_MCP_CONFIRMATION": "require"}},
+            expected_output={"field": "server.confirmation", "value": "require"},
+        ),
+        TestCase(
             name="KUBEFLOW_MCP_RATE_LIMIT overrides rate limit",
             config={"env": {"KUBEFLOW_MCP_RATE_LIMIT": "5.0"}},
             expected_output={"field": "resilience.rate_limit", "value": 5.0},
@@ -170,6 +177,21 @@ def test_load_config_env_overrides_file(tmp_path):
     with patch.dict("os.environ", {"KUBEFLOW_MCP_PERSONA": "platform-admin"}):
         cfg = load_config(config_path=config_file)
     assert cfg.server.persona == "platform-admin"
+
+
+@pytest.mark.parametrize("mode", ["off", "elicit", "require"])
+def test_load_config_reads_confirmation_from_file(tmp_path: Path, mode: str) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(f"server:\n  confirmation: {mode}\n")  # YAML reads a bare off as false
+    assert load_config(config_path=config_file).server.confirmation == mode
+
+
+@pytest.mark.parametrize("mode", ["sometimes", "on"])
+def test_load_config_rejects_unknown_confirmation(tmp_path: Path, mode: str) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(f"server:\n  confirmation: {mode}\n")
+    with pytest.raises(ValidationError):
+        load_config(config_path=config_file)
 
 
 @pytest.mark.parametrize(

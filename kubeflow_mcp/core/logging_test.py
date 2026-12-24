@@ -34,6 +34,7 @@ from kubeflow_mcp.core.logging import (
     get_logger,
     request_context,
     setup_logging,
+    share_correlation_id,
     with_correlation_id,
 )
 
@@ -298,6 +299,11 @@ class TestCorrelationId:
             yield
         finally:
             correlation_id.reset(token)
+
+    def test_share_correlation_id_ends_with_its_block(self):
+        with share_correlation_id("approval-1"):
+            assert with_correlation_id() == correlation_id.get() == "approval-1"
+        assert with_correlation_id() != "approval-1"
 
     def test_with_correlation_id_sets_and_returns_uuid(self):
         cid = with_correlation_id()

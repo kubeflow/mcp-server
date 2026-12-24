@@ -16,6 +16,7 @@
 
 from unittest.mock import MagicMock
 
+import pytest
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
@@ -67,6 +68,19 @@ class TestIsInfrastructureError:
     def test_rate_limited_is_not_infrastructure(self):
         result = {"error": "rate limited", "error_code": ErrorCode.RATE_LIMITED}
         assert is_infrastructure_error(result) is False
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            ErrorCode.CONFIRMATION_DECLINED,
+            ErrorCode.CONFIRMATION_UNAVAILABLE,
+            ErrorCode.CONFIRMATION_FAILED,
+            ErrorCode.CONFIRMATION_MISMATCH,
+        ],
+    )
+    def test_confirmation_outcomes_are_not_infrastructure(self, code: str) -> None:
+        """A user saying no, or a client that cannot ask, says nothing about the cluster."""
+        assert is_infrastructure_error({"error": "not approved", "error_code": code}) is False
 
 
 class TestRecordToolResult:

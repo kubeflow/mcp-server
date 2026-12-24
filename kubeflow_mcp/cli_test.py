@@ -140,6 +140,7 @@ def test_serve_passes_clients_and_persona():
         mode="full",
         instruction_tier="full",
         auth_provider=None,
+        confirmation="off",
     )
     mock_server.run.assert_called_once()
 
@@ -320,6 +321,7 @@ def test_serve_progressive_mode():
         mode="progressive",
         instruction_tier="full",
         auth_provider=None,
+        confirmation="off",
     )
     mock_server.run.assert_called_once()
 
@@ -337,7 +339,35 @@ def test_serve_semantic_mode():
         mode="semantic",
         instruction_tier="full",
         auth_provider=None,
+        confirmation="off",
     )
+
+
+def test_serve_passes_confirmation_flag() -> None:
+    _, mock_create_server, modules_patch = _make_serve_mocks()
+
+    with patch.dict(sys.modules, modules_patch):
+        CliRunner().invoke(cli, ["serve", "--confirmation", "require"])
+
+    assert mock_create_server.call_args.kwargs["confirmation"] == "require"
+
+
+def test_serve_confirmation_falls_back_to_config() -> None:
+    _, mock_create_server, modules_patch = _make_serve_mocks(
+        config=_make_default_config(confirmation="elicit")
+    )
+
+    with patch.dict(sys.modules, modules_patch):
+        CliRunner().invoke(cli, ["serve"])
+
+    assert mock_create_server.call_args.kwargs["confirmation"] == "elicit"
+
+
+def test_serve_rejects_invalid_confirmation() -> None:
+    result = CliRunner().invoke(cli, ["serve", "--confirmation", "maybe"])
+
+    assert result.exit_code == 2
+    assert "maybe" in result.output
 
 
 def test_serve_rejects_invalid_mode():

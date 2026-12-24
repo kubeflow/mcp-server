@@ -29,6 +29,7 @@ client (Claude, Cursor, VS Code, MCP Inspector) benefits from reduced
 tool schema overhead.
 """
 
+import functools
 import inspect
 import logging
 import threading
@@ -44,6 +45,7 @@ from kubeflow_mcp.common.constants import (
     ErrorCode,
     record_tool_result,
 )
+from kubeflow_mcp.core.confirmation import ConfirmationMode, confirm_call
 from kubeflow_mcp.core.resilience import get_breaker
 
 logger = logging.getLogger(__name__)
@@ -270,6 +272,27 @@ def execute_tool(tool_name: str, arguments: dict[str, Any] | None = None) -> dic
     if isinstance(result, dict):
         return result
     return {"result": result}
+
+
+def ask_first_for_target(execute: Callable[..., Any], mode: ConfirmationMode) -> Callable[..., Any]:
+    """``confirmation.ask_first`` for execute_tool: ask about the tool the call names."""
+    if mode == "off":
+        return execute
+
+    @functools.wraps(execute)
+    def wrapper(tool_name: str, arguments: dict[str, Any] | None = None) -> Any:
+        def run(args: dict[str, Any] | None) -> Any:
+            return execute(tool_name=tool_name, arguments=args)
+
+        try:
+            # Validated here too, so that confirmed="false" does not count as confirmed.
+            validated = TOOL_REGISTRY[tool_name]["args_model"].model_validate(arguments or {})
+        except (KeyError, ValidationError):
+            return run(arguments)  # execute_tool says what is wrong
+        args = {name: getattr(validated, name) for name in type(validated).model_fields}
+        return confirm_call(tool_name, args, run, mode)
+
+    return wrapper
 
 
 PROGRESSIVE_TOOLS: list[Callable] = [list_tools, describe_tools, execute_tool]

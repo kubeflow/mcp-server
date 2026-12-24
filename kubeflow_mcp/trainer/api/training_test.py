@@ -1801,6 +1801,26 @@ def test_fine_tune_preview_preserves_unknown_availability_on_cluster_failure(fai
     inspect.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        (
+            fine_tune,
+            {"model": "hf://org/model", "dataset": "hf://org/data", "runtime": "torchtune-a"},
+        ),
+        (run_custom_training, {"script": "print('hello')"}),
+        (run_container_training, {"image": "pytorch/pytorch:2.0"}),
+    ],
+)
+@pytest.mark.parametrize(("namespace", "shown"), [("team-a", "team-a"), (None, "(server default)")])
+def test_preview_names_the_namespace(
+    tool, arguments: dict, namespace: str | None, shown: str
+) -> None:
+    result = tool(**arguments, namespace=namespace)
+    assert result["status"] == "preview"
+    assert result["config"]["namespace"] == shown
+
+
 def test_fine_tune_healthy_resource_preview_has_no_warnings() -> None:
     from kubeflow_mcp.trainer.api.training import _fine_tune_resource_preview
 

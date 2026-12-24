@@ -39,7 +39,12 @@ from kubeflow_mcp.common.constants import (
     ErrorCode,
     record_tool_result,
 )
-from kubeflow_mcp.core.dynamic_tools import get_mode_tools, init_dynamic_tools
+from kubeflow_mcp.core.confirmation import ask_first, validate_mode
+from kubeflow_mcp.core.dynamic_tools import (
+    ask_first_for_target,
+    get_mode_tools,
+    init_dynamic_tools,
+)
 from kubeflow_mcp.core.health import (
     HEALTH_TOOL_ANNOTATIONS,
     HEALTH_TOOL_DESCRIPTIONS,
@@ -449,6 +454,8 @@ def create_server(  # noqa: C901
     mode: str = "full",
     instruction_tier: str = "full",
     auth_provider: Any = None,
+    *,
+    confirmation: str = "off",
 ) -> FastMCP:
     """Create MCP server with dynamic client loading.
 
@@ -462,12 +469,17 @@ def create_server(  # noqa: C901
               - "semantic": 2 meta-tools (find_tools, execute_tool)
         instruction_tier: Instruction verbosity — "full", "compact", or "minimal"
         auth_provider: Optional FastMCP auth provider for HTTP transport.
+        confirmation: Human confirmation for mutating tools (``core/confirmation.py``):
+              - "off": the agent's ``confirmed=True`` is enough (default)
+              - "elicit": ask the user through MCP elicitation when the client can
+              - "require": ask the user; refuse when the client cannot ask
 
     Returns:
         Configured FastMCP server instance
     """
     if clients is None:
         clients = ["trainer"]
+    confirmation_mode = validate_mode(confirmation)
 
     from kubeflow_mcp.core.policy import set_effective_persona
 
@@ -563,10 +575,10 @@ def create_server(  # noqa: C901
         meta_tools = get_mode_tools(mode)
 
         for meta_func in meta_tools:
-            audited = _audit_wrap(
-                meta_func,
-                is_dynamic_execute_tool=meta_func.__name__ == "execute_tool",
-            )
+            is_execute_tool = meta_func.__name__ == "execute_tool"
+            audited = _audit_wrap(meta_func, is_dynamic_execute_tool=is_execute_tool)
+            if is_execute_tool:
+                audited = ask_first_for_target(audited, confirmation_mode)
             mcp.tool()(audited)
             logger.debug(f"Registered meta-tool: {meta_func.__name__}")
 
@@ -579,7 +591,7 @@ def create_server(  # noqa: C901
             tool_name = tool_func.__name__
             annotations = all_annotations.get(tool_name)
             description = all_descriptions.get(tool_name)
-            audited = _audit_wrap(tool_func)
+            audited = ask_first(_audit_wrap(tool_func), confirmation_mode)
 
             tool_kwargs: dict[str, Any] = {}
             if description:

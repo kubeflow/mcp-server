@@ -55,6 +55,13 @@ Stub: `MODULE_INFO` + `TOOLS = []`. Implemented: all exports above + tests.
 entry in `DESTRUCTIVE_TOOLS`. Legacy exceptions: trainer runtime
 previews use `ToolResponse` not `PreviewResponse` — do not extend.
 
+**Human confirmation:** with `--confirmation require`, the server shows the preview to
+the user through MCP elicitation before a `confirmed=True` call runs, and refuses the
+call when the client cannot ask (`elicit` runs it instead). Tools need nothing extra:
+`core/confirmation.py` finds every tool that takes `confirmed` and builds the question
+from its `confirmed=False` preview. So a preview must name everything the call will
+change, its namespace included, in words a person can approve.
+
 **Annotations** (every tool): `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`,
 `openWorldHint`, `tags` (include phase). `create_server` passes `tags` to FastMCP separately,
 and clients see them as `_meta.fastmcp.tags`, since MCP `ToolAnnotations` has no `tags` field.

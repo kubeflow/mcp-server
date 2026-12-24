@@ -20,6 +20,8 @@ import re
 import sys
 import uuid
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
@@ -29,6 +31,8 @@ from kubeflow_mcp.core.telemetry import current_trace_ids
 
 correlation_id: ContextVar[str] = ContextVar("correlation_id", default="")
 request_context: ContextVar[dict[str, Any] | None] = ContextVar("request_context", default=None)
+# Set inside share_correlation_id(): the ID every call in the block gets.
+_shared_id: ContextVar[str] = ContextVar("shared_correlation_id", default="")
 
 _log_buffer: deque[dict[str, Any]] = deque(maxlen=1000)
 
@@ -104,7 +108,15 @@ class StructuredFormatter(logging.Formatter):
         if ctx is not None:
             log_dict["context"] = _redact_dict(ctx)
 
-        extra_keys = {"audit", "tool", "parameters", "success", "duration_ms", "tracing_enabled"}
+        extra_keys = {
+            "audit",
+            "tool",
+            "parameters",
+            "success",
+            "duration_ms",
+            "tracing_enabled",
+            "confirmation",
+        }
         for key in extra_keys:
             if hasattr(record, key):
                 value = getattr(record, key)
@@ -200,9 +212,20 @@ def get_logger(name: str) -> logging.Logger:
 
 def with_correlation_id() -> str:
     """Generate and set a new correlation ID."""
-    cid = str(uuid.uuid4())
+    cid = _shared_id.get() or str(uuid.uuid4())
     correlation_id.set(cid)
     return cid
+
+
+@contextmanager
+def share_correlation_id(cid: str) -> Iterator[None]:
+    """Give every call made in this block ``cid`` instead of a correlation ID of its own."""
+    token = _shared_id.set(cid)
+    correlation_id.set(cid)
+    try:
+        yield
+    finally:
+        _shared_id.reset(token)
 
 
 def get_log_buffer() -> list[dict[str, Any]]:
