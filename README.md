@@ -231,7 +231,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `KUBEFLOW_MCP_JWKS_URI` | _(none)_ | JWKS endpoint for JWT verification (production) |
 | `KUBEFLOW_MCP_JWT_ISSUER` | _(none)_ | Expected JWT issuer (required with `KUBEFLOW_MCP_JWKS_URI`) |
 | `KUBEFLOW_MCP_JWT_AUDIENCE` | _(none)_ | Expected JWT audience (required with `KUBEFLOW_MCP_JWKS_URI`) |
-| `KUBEFLOW_MCP_PUBLIC_URL` | _(none)_ | Public base URL of the server (for example `https://mcp.example.com`). With JWT auth, publishes OAuth Protected Resource Metadata so MCP clients can sign in through the issuer |
+| `KUBEFLOW_MCP_PUBLIC_URL` | _(none)_ | Public base URL of the server (for example `https://mcp.example.com`). With JWT auth, publishes OAuth Protected Resource Metadata so MCP clients can sign in through the issuer. Also add the public host to `KUBEFLOW_MCP_ALLOWED_HOSTS`, and configure the issuer to put `KUBEFLOW_MCP_JWT_AUDIENCE` in the tokens' `aud` claim |
 | `KUBEFLOW_MCP_ALLOWED_HOSTS` | _(loopback)_ | Allowed `Host` headers for DNS rebinding protection |
 | `KUBEFLOW_MCP_ALLOWED_ORIGINS` | _(loopback)_ | Allowed `Origin` headers |
 | `KUBEFLOW_MCP_DNS_REBINDING_PROTECTION` | `true` | Set `false` to disable Host/Origin checks (not recommended) |

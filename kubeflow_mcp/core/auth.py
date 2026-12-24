@@ -109,8 +109,15 @@ def build_auth_provider(auth_config: AuthConfig) -> AuthProvider | None:
 
     Raises:
         ValueError: ``jwks_uri`` is set without both ``issuer`` and ``audience``, or
-            ``public_url`` is set without JWT auth.
+            ``public_url`` is set without JWT auth or ends in ``/mcp``.
     """
+    if auth_config.public_url and auth_config.public_url.rstrip("/").endswith("/mcp"):
+        # The server adds /mcp itself; a doubled path would publish a resource that no
+        # client request matches.
+        raise ValueError(
+            "KUBEFLOW_MCP_PUBLIC_URL (auth.public_url) must be the server's base URL without "
+            "/mcp (for example https://mcp.example.com): the server appends /mcp itself."
+        )
     if auth_config.public_url and not auth_config.jwks_uri:
         raise ValueError(
             "KUBEFLOW_MCP_PUBLIC_URL (auth.public_url) only works with JWT auth: it publishes "

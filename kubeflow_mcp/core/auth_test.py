@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -194,6 +195,17 @@ class TestBuildAuthProvider:
         with pytest.raises(ValueError, match="KUBEFLOW_MCP_PUBLIC_URL"):
             build_auth_provider(config)
 
+    @pytest.mark.parametrize("url", [f"{PUBLIC_URL}/mcp", f"{PUBLIC_URL}/mcp/"])
+    def test_public_url_ending_in_mcp_is_refused(self, url):
+        config = AuthConfig(
+            jwks_uri="https://example.com/jwks.json",
+            issuer=ISSUER,
+            audience=AUDIENCE,
+            public_url=url,
+        )
+        with pytest.raises(ValueError, match="without /mcp"):
+            build_auth_provider(config)
+
 
 class TestJWTVerification:
     async def test_accepts_token_issued_for_this_server(self, jwt_verifier):
@@ -276,7 +288,7 @@ class TestProtectedResourceMetadata:
     """With public_url set, MCP clients can find the issuer and still face the same checks."""
 
     @pytest.fixture
-    def client(self):
+    def client(self) -> Iterator[TestClient]:
         provider = build_auth_provider(
             AuthConfig(
                 jwks_uri="https://idp.example.com/jwks",
