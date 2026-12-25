@@ -413,6 +413,9 @@ class TestResourceKeys:
             ("cpu", "inf"),
             ("cpu", "1025"),
             ("cpu", "1.5m"),
+            ("cpu", "1_0"),
+            ("cpu", "1_000m"),
+            ("cpu", "1e2m"),
             ("cpu", "bad"),
             ("cpu", ""),
             ("memory", "0Gi"),
@@ -433,14 +436,33 @@ class TestResourceKeys:
         assert f"{field}.{key}" in out["error"]
         check.assert_not_called()
 
-    @pytest.mark.parametrize(
-        "cpu,expected", [("100m", "1"), ("1500m", "2"), ("1.2", "2"), ("1024", "1024")]
-    )
-    def test_preview_shows_sdk_cpu_rounding_without_mutating_input(self, cpu, expected):
+    @pytest.mark.parametrize("field", ["driver_resources", "executor_resources"])
+    @pytest.mark.parametrize("cpu", ["100m", "500m", "1500m", "1.2", "1024"])
+    def test_preview_preserves_physical_cpu_values(self, field, cpu):
         resources = {"cpu": cpu, "memory": "1Gi"}
-        out = sessions.create_spark_session(driver_resources=resources)
-        assert out["config"]["driver_resources"]["cpu"] == expected
+        out = sessions.create_spark_session(**{field: resources})
+        assert out["config"][field]["cpu"] == cpu
+        assert out["config"][field]["memory"] == "1Gi"
         assert resources["cpu"] == cpu
+        assert resources["memory"] == "1Gi"
+
+    @pytest.mark.parametrize(
+        ("resources", "expected_cores"),
+        [
+            (None, 1),
+            ({"memory": "2Gi"}, 1),
+            ({"cpu": "500m", "memory": "2Gi"}, 1),
+            ({"cpu": "1500m", "memory": "2Gi"}, 2),
+            ({"cpu": "1.5", "memory": "2Gi"}, 2),
+            ({"cpu": "2.5", "memory": "2Gi"}, 3),
+            ({"cpu": "1024", "memory": "2Gi"}, 1024),
+        ],
+    )
+    def test_preview_reports_resolved_executor_cores(self, resources, expected_cores):
+        out = sessions.create_spark_session(name="etl", executor_resources=resources)
+        assert out["status"] == "preview"
+        assert out["config"]["executor_resources"] == resources
+        assert out["config"]["executor_cores"] == expected_cores
 
     @pytest.mark.parametrize("memory", ["512Mi", "2Gi", "1.5Gi", "1g", "1GB", "1024", "1Ei"])
     def test_supported_memory_values_still_preview(self, memory):
@@ -480,8 +502,15 @@ class TestDriverServiceAccount:
         assert out["error_code"] == "VALIDATION_ERROR"
         check.assert_not_called()
 
-    @pytest.mark.parametrize("resources", [None, {"cpu": "2", "memory": "2Gi"}])
-    def test_account_reaches_generated_spec(self, mock_spark_client, resources):
+    @pytest.mark.parametrize(
+        ("resources", "expected_cpu"),
+        [
+            (None, "1"),
+            ({"cpu": "2", "memory": "2Gi"}, "2"),
+            ({"cpu": "500m", "memory": "2Gi"}, "500m"),
+        ],
+    )
+    def test_account_reaches_generated_spec(self, mock_spark_client, resources, expected_cpu):
         pytest.importorskip("kubeflow.spark")
         from kubeflow.spark.backends.kubernetes.utils import build_spark_connect_cr
 
@@ -492,7 +521,9 @@ class TestDriverServiceAccount:
         driver = mock_spark_client.connect.call_args.kwargs["driver"]
         cr = build_spark_connect_cr(name="etl", namespace="default", driver=driver)
         assert cr.spec.server.template.spec.service_account_name == "spark.driver"
-        assert cr.spec.server.cores == (2 if resources else 1)
+        assert cr.spec.server.cores is None
+        assert cr.spec.server.core_request.actual_instance == expected_cpu
+        assert cr.spec.server.core_limit.actual_instance == expected_cpu
 
     def test_omitted_account_keeps_sdk_default(self, mock_spark_client):
         sessions.create_spark_session("etl", confirmed=True)

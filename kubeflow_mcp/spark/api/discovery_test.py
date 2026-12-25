@@ -87,7 +87,16 @@ class TestListSessions:
         assert out["data"]["total"] == 1
         assert out["data"]["sessions"][0]["name"] == "b"
 
-    @pytest.mark.parametrize("state", ["Redy", "Complete", "   ", ""])
+    def test_unknown_state_filter_matches_unrecognized_status(self, mock_spark_client):
+        mock_spark_client.list_sessions.return_value = [
+            make_spark_session_info("a"),
+            make_spark_session_info("b", state="Unknown"),
+        ]
+        out = discovery.list_spark_sessions(state="Unknown")
+        assert out["data"]["total"] == 1
+        assert out["data"]["sessions"][0]["name"] == "b"
+
+    @pytest.mark.parametrize("state", ["Redy", "Complete", "Running", "   ", ""])
     def test_unsupported_state_is_rejected_before_sdk_call(self, mock_spark_client, state):
         """A filter no session can match used to read as "no sessions exist"."""
         out = discovery.list_spark_sessions(state=state)
@@ -153,6 +162,13 @@ class TestGetSession:
         mock_spark_client.get_session.return_value = make_spark_session_info("x", state="Failed")
         out = discovery.get_spark_session("x")
         assert "next_steps" in out["data"]
+
+    def test_unknown_state_has_operator_and_log_hints(self, mock_spark_client):
+        mock_spark_client.get_session.return_value = make_spark_session_info("x", state="Unknown")
+        out = discovery.get_spark_session("x")
+        steps = out["data"]["next_steps"]
+        assert any("Spark Operator v2.6.0+" in step for step in steps)
+        assert any("get_spark_session_logs" in step for step in steps)
 
 
 def _forbidden() -> Exception:

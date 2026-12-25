@@ -69,9 +69,9 @@ class TestLogs:
     @pytest.mark.parametrize(
         "message",
         [
-            # Wording raised by released kubeflow[spark] 0.4.x.
+            # Wording raised by kubeflow[spark] 0.4.x.
             "No server pod for SparkConnect: default/x",
-            # Wording matching the `driver_pod_name` field on SDK `main`.
+            # Wording raised by kubeflow[spark] 0.5.0+ (current 0.6.0 baseline).
             "No driver pod for SparkConnect: default/x",
         ],
     )

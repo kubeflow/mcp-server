@@ -21,11 +21,12 @@ monitor, and tear down SparkConnect sessions. Structure mirrors ``trainer/``:
 ├── types/     # SDK-object serialization helpers
 └── resources/ # Agent-facing guides (SKILL/how-to markdown)
 
-The ``kubeflow.spark`` SDK and its ``pyspark`` dependency ship behind the
+The ``kubeflow.spark`` SDK and its ``pyspark-client`` dependency ship behind the
 optional ``kubeflow[spark]`` extra; every SDK import in this module is lazy so
 the module — and its metadata — load even when the extra is absent.
 """
 
+from kubeflow_mcp.common.constants import KUBEFLOW_SDK_VERSION_SPEC
 from kubeflow_mcp.spark.api.discovery import get_spark_session, list_spark_sessions
 from kubeflow_mcp.spark.api.monitoring import get_spark_session_logs
 from kubeflow_mcp.spark.api.sessions import create_spark_session, delete_spark_session
@@ -34,7 +35,7 @@ MODULE_INFO = {
     "name": "spark",
     "description": "SparkConnect session management on Kubernetes",
     "sdk_client": "kubeflow.spark.SparkClient",
-    "sdk_version": ">=0.5.0",
+    "sdk_version": KUBEFLOW_SDK_VERSION_SPEC,
     "extra": "spark",
     "status": "implemented",
 }
@@ -133,10 +134,11 @@ INSTRUCTION_SECTIONS: dict[str, dict[str, str]] = {
     "monitoring": {
         "full": """\
 SPARK SESSIONS (SparkConnect):
-- list_spark_sessions() -> discover sessions; filter by state=Ready/Failed/Provisioning
+- list_spark_sessions() -> discover sessions; filter by state=Ready/NotReady/Failed/Provisioning/Unknown
 - get_spark_session(name) -> state, driver pod, service name, connect info
 - get_spark_session_logs(name) -> driver-pod logs (bounded; pass tail_lines). Streaming is not exposed
-- A session with no driver pod is still provisioning — poll get_spark_session(name) until state=Ready
+- A session with no driver pod is still provisioning - poll get_spark_session(name) until state=Ready
+- Unknown means the CR status is not recognized by SDK 0.6.0; often an older Spark Operator
 - Read spark://guides/troubleshooting for SparkConnect error-to-fix tables""",
     },
     "training": {
@@ -145,8 +147,11 @@ SPARK SESSION LIFECYCLE:
 - create_spark_session(...) -> ALWAYS preview first (confirmed=False), show the config, then confirmed=True
 - The MCP server provisions the session and returns connect info; the data plane attaches with PySpark
   (the server does NOT proxy Spark RPCs). Requires the kubeflow[spark] extra on the server host
+  and Spark Operator v2.6.0+ on the cluster
 - Size with num_executors + executor_resources={"cpu": "1", "memory": "2Gi"}; driver_resources for the driver
 - Only cpu/memory resource keys are supported; GPU and other extended resource keys are rejected
+- CPU values become both physical requests and limits; fractional values such as 500m are preserved
+- The SDK also sets Spark executor cores to ceil(cpu); the preview reports it as executor_cores
 - Select an existing driver identity with service_account_name; its namespace RBAC must allow executor management
 - delete_spark_session(name) -> ALWAYS preview first (confirmed=False), then confirmed=True to tear down permanently
 - Read spark://guides/session-patterns for end-to-end create -> attach -> delete examples""",

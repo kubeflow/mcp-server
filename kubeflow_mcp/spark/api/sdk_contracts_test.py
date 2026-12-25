@@ -16,9 +16,9 @@
 
 These pin the SDK surface that ``SDK_COMPATIBILITY`` claims to cover, plus the
 serializer that adapts SDK types to MCP responses. They exist because field
-names differed between the released SDK and its ``main`` branch (the driver pod
-was ``pod_name`` on release, ``driver_pod_name`` on ``main``) — a divergence that
-silently returned ``None`` until it was pinned here.
+names differed between SDK releases (the driver pod was ``pod_name`` in 0.4.x,
+``driver_pod_name`` in 0.5.0+) — a divergence that silently returned ``None``
+until it was pinned here.
 """
 
 import inspect
@@ -46,6 +46,7 @@ class TestSerialization:
         data = session_info_to_dict(make_spark_session_info())
         assert data["name"] == "spark-connect-ab12"
         assert data["state"] == "Ready"  # enum .value extracted
+        assert data["driver_pod_name"] == "drv-0"
         assert data["service_name"] == "spark-connect-ab12-svc"
         assert data["creation_timestamp"] == "2026-07-09T12:00:00"  # datetime -> ISO
 
@@ -54,9 +55,9 @@ class TestSerialization:
         info.state = "Failed"  # tolerate a plain string state
         assert session_info_to_dict(info)["state"] == "Failed"
 
-    def test_driver_pod_name_from_released_pod_name_field(self):
-        # Released kubeflow[spark] 0.4.x exposes the driver pod as `pod_name`;
-        # the serializer must surface it under `driver_pod_name`.
+    def test_driver_pod_name_from_legacy_pod_name_field(self):
+        # Older kubeflow[spark] 0.4.x exposed the driver pod as `pod_name`;
+        # the serializer must still surface it under `driver_pod_name`.
         info = SimpleNamespace(
             name="s",
             namespace="default",
@@ -68,9 +69,9 @@ class TestSerialization:
         )
         assert session_info_to_dict(info)["driver_pod_name"] == "server-pod-0"
 
-    def test_driver_pod_name_fallback_to_main_field(self):
-        # Unreleased SDK `main` renamed the field to `driver_pod_name`; the
-        # serializer falls back to it when `pod_name` is absent.
+    def test_driver_pod_name_from_current_field(self):
+        # kubeflow[spark] 0.5.0+ renamed the field to `driver_pod_name`; the
+        # serializer prefers it and the contract test above pins the fallback.
         info = SimpleNamespace(
             name="s",
             namespace="default",
@@ -119,12 +120,101 @@ class TestSDKSurface:
                 num_instances=3, resources_per_executor={"cpu": "4", "memory": "8Gi"}
             ),
         )
-        assert (cr.spec.server.cores, cr.spec.server.memory) == (2, "2g")
-        assert (cr.spec.executor.instances, cr.spec.executor.cores, cr.spec.executor.memory) == (
-            3,
-            4,
-            "8g",
+        assert cr.spec.server.cores is None
+        assert cr.spec.server.core_request.actual_instance == "2"
+        assert cr.spec.server.core_limit.actual_instance == "2"
+        assert cr.spec.server.memory == "2g"
+        assert cr.spec.executor.instances == 3
+        assert cr.spec.executor.cores == 4
+        assert cr.spec.executor.core_request.actual_instance == "4"
+        assert cr.spec.executor.core_limit.actual_instance == "4"
+        assert cr.spec.executor.memory == "8g"
+
+    @pytest.mark.parametrize(
+        ("driver_cpu", "executor_cpu", "executor_cores"),
+        [
+            ("500m", "1500m", 2),
+            ("1.5", "2.5", 3),
+            ("100m", "1024", 1024),
+        ],
+    )
+    def test_fractional_cpu_reaches_physical_requests_and_limits(
+        self, driver_cpu: str, executor_cpu: str, executor_cores: int
+    ) -> None:
+        from kubeflow.spark.backends.kubernetes.utils import build_spark_connect_cr
+
+        cr = build_spark_connect_cr(
+            name="etl",
+            namespace="default",
+            driver=sdk_spark.Driver(resources={"cpu": driver_cpu, "memory": "2Gi"}),
+            executor=sdk_spark.Executor(
+                num_instances=2, resources_per_executor={"cpu": executor_cpu, "memory": "4Gi"}
+            ),
         )
+        # Driver CPU is physical-only; executor keeps its integer `cores`
+        # shorthand next to the exact requests/limits.
+        assert cr.spec.server.cores is None
+        assert cr.spec.server.core_request.actual_instance == driver_cpu
+        assert cr.spec.server.core_limit.actual_instance == driver_cpu
+        assert cr.spec.executor.cores == executor_cores
+        assert cr.spec.executor.core_request.actual_instance == executor_cpu
+        assert cr.spec.executor.core_limit.actual_instance == executor_cpu
+
+    @pytest.mark.parametrize(
+        ("resources_per_executor", "expected_cores"),
+        [
+            (None, 1),
+            ({"memory": "1Gi"}, 1),
+            ({"cpu": "500m"}, 1),
+            ({"cpu": "100m"}, 1),
+            ({"cpu": "1500m"}, 2),
+            ({"cpu": "1.5"}, 2),
+            ({"cpu": "2.5"}, 3),
+            ({"cpu": "1024"}, 1024),
+        ],
+    )
+    def test_preview_executor_cores_match_generated_spec(
+        self, resources_per_executor: dict[str, str] | None, expected_cores: int
+    ) -> None:
+        from kubeflow.spark.backends.kubernetes.utils import build_spark_connect_cr
+
+        from kubeflow_mcp.spark.api.sessions import _executor_cores
+
+        executor = (
+            sdk_spark.Executor(num_instances=1, resources_per_executor=resources_per_executor)
+            if resources_per_executor is not None
+            else None
+        )
+        cr = build_spark_connect_cr(name="etl", namespace="default", executor=executor)
+        assert cr.spec.executor.cores == expected_cores
+        assert _executor_cores(resources_per_executor) == cr.spec.executor.cores
+
+    @pytest.mark.parametrize(
+        ("raw_status_state", "expected"),
+        [
+            (None, "Provisioning"),
+            ("Ready", "Ready"),
+            ("NotReady", "NotReady"),
+            ("Failed", "Failed"),
+            ("Running", "Unknown"),
+            ("FutureState", "Unknown"),
+        ],
+    )
+    def test_cr_status_states_are_serialized(
+        self, raw_status_state: str | None, expected: str
+    ) -> None:
+        from kubeflow.spark.backends.kubernetes.utils import (
+            build_spark_connect_cr,
+            get_spark_connect_info_from_cr,
+        )
+        from kubeflow_spark_api import models
+
+        payload = build_spark_connect_cr(name="etl", namespace="default").to_dict()
+        if raw_status_state is not None:
+            payload["status"] = {"state": raw_status_state}
+        cr = models.SparkV1alpha1SparkConnect.from_dict(payload)
+        info = get_spark_connect_info_from_cr(cr)
+        assert session_info_to_dict(info)["state"] == expected
 
     def test_sdk_drops_gpu_keys_so_mcp_must_reject_them(self):
         from kubeflow.spark.backends.kubernetes.utils import build_spark_connect_cr
@@ -182,9 +272,10 @@ class TestSDKSurface:
 
     def test_session_states_match_the_sdk_enum(self):
         # list_spark_sessions refuses any state filter outside SESSION_STATES.
+        from kubeflow.common.constants import UNKNOWN
         from kubeflow.spark.types.types import SparkConnectState
 
-        assert set(SESSION_STATES) == {s.value for s in SparkConnectState}
+        assert set(SESSION_STATES) == {s.value for s in SparkConnectState} | {UNKNOWN}
 
 
 # ─── Compatibility bookkeeping ──────────────────────────────────────────────

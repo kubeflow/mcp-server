@@ -53,6 +53,17 @@ logger = logging.getLogger(__name__)
 _K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 _MAX_NAME_LEN = 52  # leave headroom for operator-appended suffixes (-svc, -server)
 
+# Supported Kubernetes CPU quantity forms: integer millicores or a decimal
+# (optionally with exponent) core count. Keep underscores and other Python-only
+# numeric syntax out of values forwarded to the SDK.
+_CPU_QUANTITY_RE = re.compile(
+    r"(?:[0-9]+m|[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)",
+    re.ASCII,
+)
+
+# SDK 0.6.0 defaults executor CPU to 1 when resources are omitted.
+_DEFAULT_EXECUTOR_CPU = "1"
+
 # A typo (1000 instead of 100) would otherwise ask the cluster for 1000 executor
 # pods. The ceiling is deliberately generous; it only stops runaway requests.
 _MAX_EXECUTORS = 100
@@ -194,7 +205,7 @@ def _validate_create_inputs(
 
 
 def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolError | None:
-    """SDK 0.5.0 only writes CPU and memory into SparkConnect specifications."""
+    """SDK 0.6.0 only writes CPU and memory into SparkConnect specifications."""
     if resources is not None and not isinstance(resources, dict):
         return ToolError(
             error=f"{field} must be a resource dictionary", error_code=ErrorCode.VALIDATION_ERROR
@@ -202,7 +213,7 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
     unsupported = sorted(set(resources or {}) - {"cpu", "memory"})
     if unsupported:
         return ToolError(
-            error=f"{field} supports only cpu and memory on SDK 0.5.0; "
+            error=f"{field} supports only cpu and memory; "
             f"unsupported keys: {', '.join(unsupported)}",
             error_code=ErrorCode.VALIDATION_ERROR,
         )
@@ -213,6 +224,8 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
                 raise ValueError("resource quantities must be strings")
             if key == "cpu":
                 normalized = value.strip()
+                if not _CPU_QUANTITY_RE.fullmatch(normalized):
+                    raise ValueError("invalid CPU quantity syntax")
                 cores = (
                     int(normalized[:-1]) / 1000 if normalized.endswith("m") else float(normalized)
                 )
@@ -239,16 +252,19 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
     return None
 
 
-def _normalize_cpu(resources: dict[str, str] | None) -> dict[str, str] | None:
-    """Expose SDK whole-core rounding in the preview, without mutating caller input."""
-    if resources is None:
-        return None
-    normalized = dict(resources)
-    if "cpu" in normalized:
-        value = normalized["cpu"].strip()
-        cores = int(value[:-1]) / 1000 if value.endswith("m") else float(value)
-        normalized["cpu"] = str(math.ceil(cores))
-    return normalized
+def _executor_cores(executor_resources: dict[str, str] | None) -> int:
+    """Return the integer ``spec.executor.cores`` SDK 0.6.0 derives from CPU.
+
+    The SDK preserves the caller's CPU quantity in the executor's physical
+    requests and limits, but also writes Spark's whole-core ``cores`` field as
+    ``ceil(cpu)``. Surface that derived value in the preview so the confirmed
+    configuration shows both the physical CPU quantity and the Spark core
+    count. ``sdk_contracts_test.py`` pins this against the installed SDK.
+    """
+    cpu = (executor_resources or {}).get("cpu", _DEFAULT_EXECUTOR_CPU)
+    normalized = cpu.strip()
+    cores = int(normalized[:-1]) / 1000 if normalized.endswith("m") else float(normalized)
+    return math.ceil(cores)
 
 
 def _validate_confirmation(confirmed: bool) -> ToolError | None:
@@ -290,15 +306,20 @@ def create_spark_session(
         name: Session name (RFC 1123). Auto-generated when omitted.
         num_executors: Number of executor pods.
         executor_resources: Per-executor resources, e.g.
-            ``{"cpu": "1", "memory": "2Gi"}``. Only cpu and memory are supported.
+            ``{"cpu": "1", "memory": "2Gi"}``. Only cpu and memory are supported;
+            CPU values become the executor CPU requests and limits. The SDK also
+            sets the executor's integer Spark core count to ``ceil(cpu)``, shown
+            in the preview as ``executor_cores``.
         driver_resources: Driver pod resources, e.g. ``{"cpu": "1", "memory": "2Gi"}``.
+            CPU values become the driver CPU requests and limits.
         spark_conf: Extra Spark configuration properties.
         timeout: Seconds to wait for the session to become Ready.
         connect_timeout: Seconds to wait for the driver connection.
         namespace: K8s namespace. Uses default from kubeconfig when omitted.
         confirmed: Set True to actually create the session.
         service_account_name: Existing driver ServiceAccount in the target namespace.
-            Omit to use the cluster default. Its RBAC must permit executor management.
+            Omit to use the Spark Operator's default service account. Its RBAC must
+            permit executor management.
 
     Returns:
         dict: Preview config (``confirmed=False``) or the created session's
@@ -328,8 +349,6 @@ def create_spark_session(
     ns_err = check_namespace_allowed(namespace)
     if ns_err is not None:
         return ns_err.model_dump()
-    driver_resources = _normalize_cpu(driver_resources)
-    executor_resources = _normalize_cpu(executor_resources)
 
     # Show the namespace the session will actually land in, not the bare None the
     # caller passed: the user is confirming a mutation and should see its target.
@@ -345,6 +364,7 @@ def create_spark_session(
         "namespace": effective_ns,
         "num_executors": num_executors,
         "executor_resources": executor_resources,
+        "executor_cores": _executor_cores(executor_resources),
         "driver_resources": driver_resources,
         "spark_conf": spark_conf,
         "timeout": timeout,
