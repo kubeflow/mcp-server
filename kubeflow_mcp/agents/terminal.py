@@ -36,9 +36,9 @@ _CONFIRM_SENTENCE = re.compile(r"\s*Set confirmed=True[^.]*\.?$")
 
 # Kubernetes fields that point to a Secret, and the parts that only name it.
 _SECRET_REFERENCES = {
-    "secret": ("secretName",),
-    "secretRef": ("name",),
-    "secretKeyRef": ("name", "key"),
+    "secret": ("secretName", "items", "optional"),
+    "secretRef": ("name", "optional"),
+    "secretKeyRef": ("name", "key", "optional"),
 }
 _PULL_SECRETS = frozenset({"image_pull_secrets", "imagePullSecrets"})
 
@@ -68,8 +68,8 @@ def _masked(data: dict[str, Any]) -> dict[str, Any]:
     """Mask credentials, but keep the names of the Secrets a change would use."""
     result = mask_sensitive_data(data)
     for key, value in data.items():
-        if key in _PULL_SECRETS:
-            result[key] = value
+        if key in _PULL_SECRETS and isinstance(value, list):
+            result[key] = [item.get("name") if isinstance(item, dict) else item for item in value]
         elif key in _SECRET_REFERENCES and isinstance(value, dict):
             names = {part: value[part] for part in _SECRET_REFERENCES[key] if part in value}
             result[key] = names or "***"
@@ -115,6 +115,11 @@ class _WithStatus:
             click.echo("\r\033[K", nl=False)
 
 
+def _is_interactive() -> bool:
+    """Report whether the user both sees the preview and types the answer in a terminal."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def _discard_typed_ahead() -> None:
     """Drop keys typed before a prompt appeared, so they cannot answer it."""
     try:
@@ -140,9 +145,14 @@ def ask_approval(name: str, preview: dict[str, Any]) -> bool:
     click.echo(
         printable(yaml.dump(details, Dumper=_BlockDumper, sort_keys=False, allow_unicode=True))
     )
-    if not sys.stdin.isatty():
-        # A piped answer was written before anyone could read this preview.
-        click.secho("Not run: a change can only be approved in a terminal.", fg="yellow")
+    if not _is_interactive():
+        # A piped answer was written before anyone could read this preview, and with the
+        # output redirected the user may not see it at all.
+        click.secho(
+            "Not run: a change can only be approved in a terminal, without redirection.",
+            fg="yellow",
+            err=True,
+        )
         return False
     _discard_typed_ahead()
     try:

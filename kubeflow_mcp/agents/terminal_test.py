@@ -14,7 +14,6 @@
 
 """Tests for the terminal chat and the server subprocess."""
 
-import io
 import os
 import select
 import signal
@@ -44,7 +43,7 @@ def answers(monkeypatch: pytest.MonkeyPatch) -> Answers:
 
     def set_answers(*lines: str | type[BaseException]) -> None:
         monkeypatch.setattr("builtins.input", MagicMock(side_effect=lines))
-        monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+        monkeypatch.setattr(terminal, "_is_interactive", lambda: True)
         monkeypatch.setattr(terminal, "_discard_typed_ahead", lambda: None)
 
     return set_answers
@@ -71,6 +70,7 @@ def test_a_yes_typed_before_the_prompt_does_not_count(monkeypatch: pytest.Monkey
     try:
         with open(tty, closefd=False) as stdin:
             monkeypatch.setattr("sys.stdin", stdin)
+            monkeypatch.setattr(terminal, "_is_interactive", lambda: True)
             os.write(keyboard, b"y\n")
             assert select.select([tty], [], [], 5)[0]
             waiting: list[Any] = []
@@ -126,29 +126,43 @@ def test_the_preview_shows_scripts_as_readable_text(
     assert "confirmed" not in shown
 
 
-def test_a_piped_answer_cannot_approve(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("stdin", "stdout", "asked"), [(True, True, True), (False, True, False), (True, False, False)]
+)
+def test_only_a_terminal_can_approve(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stdin: bool,
+    stdout: bool,
+    asked: bool,
 ) -> None:
-    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
-    assert terminal.ask_approval("delete_training_job", {"config": {}}) is False
-    assert "only be approved in a terminal" in capsys.readouterr().out
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    monkeypatch.setattr(terminal, "_discard_typed_ahead", lambda: None)
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: stdin))
+    monkeypatch.setattr("sys.stdout.isatty", lambda: stdout, raising=False)
+    assert terminal.ask_approval("delete_training_job", {"config": {}}) is asked
+    assert ("only be approved in a terminal" in capsys.readouterr().err) is not asked
 
 
 def test_secret_names_stay_visible_and_their_values_do_not(
     answers: Answers, capsys: pytest.CaptureFixture[str]
 ) -> None:
     answers("n")
-    secret = {"secretName": "hf-volume", "password": "hunter2"}
+    items = [{"key": "token", "path": "hf/login"}]
+    secret = {"secretName": "hf-volume", "items": items, "password": "hunter2"}
     env = {"valueFrom": {"secretKeyRef": {"name": "s3-login", "key": "id", "token": "hunter2"}}}
     config = {
         "volumes": [{"name": "v", "secret": secret}],
-        "image_pull_secrets": ["registry-login"],
+        "image_pull_secrets": ["registry-login", {"name": "mirror-login", "password": "hunter2"}],
         "env": [env],
         "secret": "hunter2",
     }
     terminal.ask_approval("run_custom_training", {"config": config})
     shown = capsys.readouterr().out
-    assert all(name in shown for name in ("hf-volume", "registry-login", "s3-login"))
+    assert all(
+        name in shown
+        for name in ("hf-volume", "hf/login", "registry-login", "mirror-login", "s3-login")
+    )
     assert "hunter2" not in shown
 
 

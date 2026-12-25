@@ -34,6 +34,14 @@ from kubeflow_mcp.agents.provider import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the proxy and Ollama settings of whoever runs the tests out of them."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "OLLAMA_HOST"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+
+
 def _provider(handler: Callable[[httpx2.Request], httpx2.Response], **options: Any):
     return OllamaProvider("qwen3:8b", transport=httpx2.MockTransport(handler), **options)
 
@@ -143,9 +151,6 @@ def test_ollama_host_forms(host: str, url: str) -> None:
 def test_a_local_model_is_never_reached_through_a_proxy(
     monkeypatch: pytest.MonkeyPatch, variable: str, host: str, proxied: bool
 ) -> None:
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "OLLAMA_HOST"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.lower(), raising=False)
     monkeypatch.setenv(variable, "http://proxy.example.com:3128")
     http = OllamaProvider("qwen3:8b", host=host or None)._http
     transport = http._transport_for_url(http.base_url)

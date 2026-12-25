@@ -139,8 +139,9 @@ kubeflow-mcp agent --persona ml-engineer
 It starts its own `kubeflow-mcp serve`, so personas, policy files and audit logging work as usual,
 and the default persona is still `readonly`. When a tool would change something, the agent shows the
 preview and runs it only if you answer `y` in the terminal; the model cannot approve its own
-changes, and neither can piped input. The model needs tool support. The server's log, with the audit
-records, goes to `~/.kubeflow-mcp-agent.log` unless you set `--server-log`.
+changes, and neither can piped input. The model needs tool support. The server's log goes to
+`~/.kubeflow-mcp-agent.log` unless you set `--server-log`. It includes the audit records at the
+default log level; `WARNING` or higher leaves them out.
 
 When a chat outgrows the model's context window, the agent forgets the oldest questions and says so;
 raise `--num-ctx` to keep more. `--mode progressive` also saves context, but local models use the
