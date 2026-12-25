@@ -311,7 +311,7 @@ def test_accepts_dotted_runtime_names(tool, kwargs, client_path):
 
 class TestGetRuntime:
     @patch("kubeflow_mcp.trainer.api.discovery.get_trainer_client")
-    def test_get_runtime_omits_sdk_unknown_device(self, mock_client_fn):
+    def test_get_runtime_omits_sdk_unknown_device(self, mock_client_fn: MagicMock) -> None:
         from kubeflow.trainer.types import types as sdk_types
 
         # SDK default for a runtime without resource limits: device == "Unknown".
