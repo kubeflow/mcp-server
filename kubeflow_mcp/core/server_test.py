@@ -32,7 +32,8 @@ from kubeflow_mcp import __version__
 from kubeflow_mcp.common import utils as mcp_utils
 from kubeflow_mcp.common.constants import TOOL_NEXT_HINTS, TOOL_TO_PHASE
 from kubeflow_mcp.common.types import PreviewResponse, ToolResponse
-from kubeflow_mcp.core.policy import get_effective_persona, set_effective_persona
+from kubeflow_mcp.core.health import HEALTH_TOOLS
+from kubeflow_mcp.core.policy import PERSONAS, get_effective_persona, set_effective_persona
 from kubeflow_mcp.core.resilience import reset_breakers
 from kubeflow_mcp.core.server import _inject_meta, create_server
 from kubeflow_mcp.trainer import CLIENT_TOOL_ANNOTATIONS, CLIENT_TOOL_DESCRIPTIONS
@@ -57,9 +58,47 @@ class TestToolDescriptionIntegrity:
         assert all(len(digest) == 16 for digest in checksums.values())
 
     # TODO(test): pin checksum baseline and assert equality across releases
-    # TODO(test): test create_server produces deterministic tool set per persona
-    # TODO(test): test health tools are always included regardless of persona
-    # TODO(test): test dynamic mode tools are subset of full mode
+
+
+async def _registered_tool_names(persona: str, mode: str = "full") -> set[str]:
+    previous = get_effective_persona()
+    try:
+        async with Client(create_server(persona=persona, mode=mode)) as client:
+            return {tool.name for tool in await client.list_tools()}
+    finally:
+        set_effective_persona(previous)
+
+
+class TestCreateServerToolsets:
+    """create_server tool registration, as called out by TODO(test) in this file."""
+
+    @pytest.mark.parametrize("persona", sorted(PERSONAS))
+    async def test_tool_set_is_deterministic_per_persona(self, persona: str) -> None:
+        first = await _registered_tool_names(persona)
+        second = await _registered_tool_names(persona)
+        assert first == second
+        assert first
+
+    @pytest.mark.parametrize("persona", sorted(PERSONAS))
+    async def test_health_tools_are_registered_for_every_persona(self, persona: str) -> None:
+        names = await _registered_tool_names(persona)
+        health = {tool.__name__ for tool in HEALTH_TOOLS}
+        assert health <= names
+
+    @pytest.mark.parametrize("mode", ["progressive", "semantic"])
+    async def test_dynamic_mode_proxies_a_subset_of_full_mode_tools(self, mode: str) -> None:
+        from kubeflow_mcp.core.dynamic_tools import TOOL_REGISTRY
+
+        full = await _registered_tool_names("platform-admin", mode="full")
+        previous = get_effective_persona()
+        try:
+            create_server(persona="platform-admin", mode=mode)
+            proxied = set(TOOL_REGISTRY)
+        finally:
+            set_effective_persona(previous)
+
+        assert proxied
+        assert proxied <= full
 
 
 class TestInjectMetaBlockedResponses:
