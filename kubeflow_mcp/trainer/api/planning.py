@@ -690,7 +690,9 @@ def estimate_resources(
 
 
 def _qlora_hint(estimate: dict[str, Any]) -> str | None:
-    """Suggest QLoRA when the estimated GPU memory exceeds 24 GB."""
+    """Suggest QLoRA when the estimated GPU memory exceeds 24 GB, unless already int4."""
+    if estimate.get("quantization") == "int4":
+        return None  # estimate already assumes 4-bit base weights, nothing left to save
     memory = estimate.get("gpu_memory_required", "")
     if isinstance(memory, str) and memory.endswith("GB"):
         try:
