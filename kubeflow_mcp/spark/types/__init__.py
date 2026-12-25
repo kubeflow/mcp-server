@@ -45,15 +45,15 @@ def session_info_to_dict(info: Any) -> dict[str, Any]:
     created = getattr(info, "creation_timestamp", None)
     created_str = created.isoformat() if hasattr(created, "isoformat") else created
 
-    # The field was renamed across SDK releases: 0.4.x exposes the driver pod as
-    # ``pod_name``, 0.5.0 (the baseline this module targets) as
-    # ``driver_pod_name``. Read ``pod_name`` first and fall back to
-    # ``driver_pod_name`` (first non-``None`` wins) so both spellings work and a
-    # future rename cannot silently return ``None``. The MCP-facing key stays
+    # The field was renamed across SDK releases: 0.4.x exposed the driver pod as
+    # ``pod_name``, while 0.5.0+ (including the 0.6.0 baseline) exposes
+    # ``driver_pod_name``. Read the current spelling first and fall back to the
+    # legacy one (first non-``None`` wins) so both work and a future rename
+    # cannot silently return ``None``. The MCP-facing key stays
     # ``driver_pod_name`` regardless.
-    driver_pod_name = getattr(info, "pod_name", None)
+    driver_pod_name = getattr(info, "driver_pod_name", None)
     if driver_pod_name is None:
-        driver_pod_name = getattr(info, "driver_pod_name", None)
+        driver_pod_name = getattr(info, "pod_name", None)
 
     return {
         "name": getattr(info, "name", None),

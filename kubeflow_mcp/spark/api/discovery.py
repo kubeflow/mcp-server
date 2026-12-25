@@ -33,10 +33,11 @@ logger = logging.getLogger(__name__)
 
 MAX_LIST_LIMIT = 500
 
-# SparkConnectState values in kubeflow[spark] 0.5.0. A filter outside them can
-# never match, so it is refused instead of silently returning nothing. Pinned by
-# ``sdk_contracts_test.py``.
-SESSION_STATES = ("Provisioning", "Ready", "Running", "NotReady", "Failed")
+# SparkConnectState values in kubeflow[spark] 0.6.0, plus the plain "Unknown"
+# string the SDK returns when CR status is not a recognized state. A filter
+# outside these can never match, so it is refused instead of silently returning
+# nothing. Pinned by ``sdk_contracts_test.py``.
+SESSION_STATES = ("Provisioning", "Ready", "NotReady", "Failed", "Unknown")
 
 
 def list_spark_sessions(
@@ -47,9 +48,10 @@ def list_spark_sessions(
     """List SparkConnect sessions.
 
     Args:
-        state: Filter by session state: ``Provisioning``, ``Ready``, ``Running``,
-            ``NotReady``, ``Failed``. Case-insensitive. Any other value is
-            rejected with ``VALIDATION_ERROR``.
+        state: Filter by session state: ``Provisioning``, ``Ready``,
+            ``NotReady``, ``Failed``, or ``Unknown`` for a CR status the SDK
+            does not recognize. Case-insensitive. Any other value is rejected
+            with ``VALIDATION_ERROR``.
         namespace: K8s namespace. Uses default from kubeconfig when omitted.
         limit: Maximum sessions to return. Defaults to 50.
 

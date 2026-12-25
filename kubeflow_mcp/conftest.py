@@ -127,15 +127,15 @@ def make_spark_session_info(
 ) -> Any:
     """Build a duck-typed SparkConnectInfo (str-enum state, datetime timestamp).
 
-    Uses ``pod_name`` to match the released ``kubeflow[spark]`` 0.4.x SDK (the
-    declared compatibility baseline); unreleased SDK ``main`` renamed it to
-    ``driver_pod_name`` (covered by the fallback contract test).
+    Uses ``driver_pod_name``, the field exposed by ``kubeflow[spark]`` 0.5.0+
+    (0.6.0 is the declared compatibility baseline). The legacy ``pod_name``
+    spelling is covered by the serializer contract test.
     """
     return SimpleNamespace(
         name=name,
         namespace=namespace,
         state=SimpleNamespace(value=state),
-        pod_name=driver_pod,
+        driver_pod_name=driver_pod,
         pod_ip="10.0.0.5",
         service_name=f"{name}-svc",
         creation_timestamp=datetime(2026, 7, 9, 12, 0, 0),

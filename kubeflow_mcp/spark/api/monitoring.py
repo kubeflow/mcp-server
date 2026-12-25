@@ -38,9 +38,9 @@ MAX_LOG_CHARS = 10_000
 _TRUNCATION_MARKER = "... (logs truncated)\n"
 
 # A session whose server pod has not been scheduled yet has no typed SDK error:
-# the backend raises a plain ``RuntimeError``. Released kubeflow[spark] 0.4.x
-# words it "No server pod for SparkConnect: <ns>/<name>"; SDK ``main`` renamed
-# the field to ``driver_pod_name``, so tolerate either noun. Pinned by
+# the backend raises a plain ``RuntimeError``. Older kubeflow[spark] 0.4.x
+# words it "No server pod for SparkConnect: <ns>/<name>"; 0.5.0+ says
+# "No driver pod for ...", so tolerate either noun. Pinned by
 # ``sdk_contracts_test.py`` against the installed SDK.
 _MISSING_POD_RE = re.compile(r"\bno (?:server|driver) pod\b", re.IGNORECASE)
 

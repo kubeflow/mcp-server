@@ -14,7 +14,8 @@ Error-to-fix reference for the `spark` client tools.
 | Session `Failed` | Driver crashed at startup | Read logs, `delete_spark_session(name)` to preview then repeat with `confirmed=True`, recreate with corrected config |
 | Driver reports `Forbidden` for pods/services/configmaps | Driver ServiceAccount lacks workload RBAC | Use `service_account_name` with an existing account and the namespace-scoped Role/RoleBinding in `spark://guides/session-patterns` |
 | Create returns `PERMISSION_DENIED` | MCP credentials or admission policy deny the create/account selection | Ask the namespace administrator to check RBAC and admission policy; on OpenShift check SCC separately |
-| Unsupported resource key, such as `nvidia.com/gpu` | SDK 0.5.0's session builder only writes CPU/memory | Use `cpu` and `memory`; GPU resources are rejected rather than silently ignored |
+| Unsupported resource key, such as `nvidia.com/gpu` | SDK 0.6.0's session builder only writes CPU/memory | Use `cpu` and `memory`; GPU resources are rejected rather than silently ignored |
+| Session reports state `Unknown` or CPU sizing has no effect | Spark Operator older than v2.6.0 lacks the physical CPU fields and status states used by SDK 0.6.0 | Upgrade Spark Operator to v2.6.0+; then inspect `get_spark_session_logs(name)` |
 | Create fails with an existing-name conflict | A session already uses that name | Inspect it or choose a different name; MCP does not adopt or relabel it as newly created |
 
 ## Known limitations
@@ -29,8 +30,10 @@ Error-to-fix reference for the `spark` client tools.
   driver connection. A provision-only SDK method would remove that requirement — tracked
   as a follow-up.
 - **Batch (`SparkApplication`) jobs are outside this MCP module's current scope.**
-  SDK 0.5.0 already supports them through `FileJob` and `FuncJob`. MCP submission,
+  SDK 0.6.0 already supports them through `FileJob` and `FuncJob`. MCP submission,
   discovery, status/waiting, logs and deletion are deferred to
   [#331](https://github.com/kubeflow/mcp-server/issues/331); #5 remains the umbrella.
-- **Log limits bound the MCP response, not the backend transfer.** SDK 0.5.0 fetches
+- **Log limits bound the MCP response, not the backend transfer.** SDK 0.6.0 fetches
   the full pod log before yielding lines. Server-side tail/byte limits remain follow-up work.
+- **Spark Operator v2.6.0+ is required.** SDK 0.6.0 writes physical CPU requests and
+  limits (`coreRequest`/`coreLimit`) into SparkConnect specs and targets Spark 4.2.1.
