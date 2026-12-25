@@ -30,13 +30,18 @@ from typing import Any
 from kubeflow_mcp.core.logging import _redact_text
 
 # shortcut: fixed token shapes, not a scanner rule set; extend when a provider is missed.
+# Runs before _redact_text, which would otherwise eat the "-----BEGIN" of a labelled key.
+# The body may not contain another BEGIN, so an unclosed marker scans only up to the next one.
+_PEM = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?!-----BEGIN ).)*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.S,
+)
+
 _PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-        "***",
-    ),
-    # Password inside a URL: scheme://user:password@host -> scheme://user:***@host
-    (re.compile(r"(?<=://)([^/\s:@]+):[^/\s@]+@"), r"\1:***@"),
+    # Password inside a URL: scheme://user:password@host -> scheme://user:***@host.
+    # User may be empty (redis://:pw@host); the password may hold "@" and runs to the last
+    # "@" before a / ? # or space, so a later "@" in a query is not read as credentials.
+    (re.compile(r"(?<=://)([^/\s:@?#]*):[^/\s?#]+@"), r"\1:***@"),
     (re.compile(r"\b(?:hf|gh[pousr])_[A-Za-z0-9]{16,}"), "***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "***"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "***"),
@@ -47,7 +52,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
 
 def redact_text(text: str) -> str:
     """Mask ``KEY=value`` pairs with sensitive keys, then known secret shapes."""
-    text = _redact_text(text)
+    text = _redact_text(_PEM.sub("***", text))
     for pattern, repl in _PATTERNS:
         text = pattern.sub(repl, text)
     return text

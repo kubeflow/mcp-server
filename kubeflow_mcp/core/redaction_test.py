@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -37,14 +40,26 @@ PEM = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"
         ("aws AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
         ("Authorization: Bearer eyJhbGciOi.eyJzdWIiOiIx.c2ln", "eyJhbGciOi"),
         (f"dump:\n{PEM}\nend", "MIIabc"),
+        (f"private_key: {PEM}", "MIIabc"),
+        ("REDIS_URL=redis://:DUMMYpw123@cache:6379/0", "DUMMYpw123"),
+        ("postgres://admin:p@ssDUMMY@db:5432/x", "ssDUMMY"),
     ],
 )
-def test_secret_is_redacted(text, leaked):
+def test_secret_is_redacted(text: str, leaked: str) -> None:
     assert leaked not in redact_text(text)
 
 
-def test_url_keeps_user_and_host():
+def test_url_keeps_user_and_host() -> None:
     assert redact_text("postgres://admin:pw@db:5432/x") == "postgres://admin:***@db:5432/x"
+    assert redact_text("postgres://admin:p@ss@db:5432/x") == "postgres://admin:***@db:5432/x"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["http://host:8080?email=a@b.com", "http://host:8080/p#a@b.com", "http://host:8080/a@b"],
+)
+def test_url_without_credentials_is_unchanged(text: str) -> None:
+    assert redact_text(text) == text
 
 
 @pytest.mark.parametrize(
@@ -58,11 +73,11 @@ def test_url_keeps_user_and_host():
         "starting training job",
     ],
 )
-def test_ordinary_text_is_unchanged(text):
+def test_ordinary_text_is_unchanged(text: str) -> None:
     assert redact_text(text) == text
 
 
-def test_redact_result_recurses_and_keeps_non_strings():
+def test_redact_result_recurses_and_keeps_non_strings() -> None:
     result = {
         "success": True,
         "data": {
@@ -82,27 +97,34 @@ def test_redact_result_recurses_and_keeps_non_strings():
     assert "hf_DUMMY" in result["data"]["logs"], "input must not be mutated"
 
 
-def test_large_log_is_fast():
+def test_large_log_is_fast() -> None:
     big = ("epoch 1 loss: 0.31 step 100\n" * 40_000)[:1_000_000]
     start = time.monotonic()
     redact_text(big)
     assert time.monotonic() - start < 5
 
 
-def _log_tool():
-    def get_training_logs():
+def test_unclosed_pem_markers_are_fast() -> None:
+    start = time.monotonic()
+    out = redact_text("-----BEGIN RSA PRIVATE KEY----- " * 8_000)
+    assert time.monotonic() - start < 1
+    assert out.count("BEGIN") == 8_000
+
+
+def _log_tool() -> Callable[[], dict[str, Any]]:
+    def get_training_logs() -> dict[str, Any]:
         return {"success": True, "data": {"logs": "HF_TOKEN=hf_DUMMYAbCdEf1234567890"}}
 
     return get_training_logs
 
 
-def test_audit_wrap_redacts_result(monkeypatch):
+def test_audit_wrap_redacts_result(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "_redact_output", True)
     out = server._audit_wrap(_log_tool())()
     assert "hf_DUMMY" not in out["data"]["logs"]
 
 
-def test_audit_wrap_opt_out_leaves_result(monkeypatch):
+def test_audit_wrap_opt_out_leaves_result() -> None:
     server.configure_redaction(False)
     try:
         out = server._audit_wrap(_log_tool())()
@@ -111,9 +133,11 @@ def test_audit_wrap_opt_out_leaves_result(monkeypatch):
     assert "hf_DUMMY" in out["data"]["logs"]
 
 
-def test_config_flag(monkeypatch):
+def test_config_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     from kubeflow_mcp.core.config import load_config
 
-    assert load_config().security.redact_tool_output is True
-    monkeypatch.setenv("KUBEFLOW_MCP_REDACT_TOOL_OUTPUT", "off")
-    assert load_config().security.redact_tool_output is False
+    # Ignore any developer config file so only the env var is under test.
+    with patch("kubeflow_mcp.core.config._find_config_file", return_value=None):
+        assert load_config().security.redact_tool_output is True
+        monkeypatch.setenv("KUBEFLOW_MCP_REDACT_TOOL_OUTPUT", "off")
+        assert load_config().security.redact_tool_output is False
