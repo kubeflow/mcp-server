@@ -311,6 +311,25 @@ def test_accepts_dotted_runtime_names(tool, kwargs, client_path):
 
 class TestGetRuntime:
     @patch("kubeflow_mcp.trainer.api.discovery.get_trainer_client")
+    def test_get_runtime_omits_sdk_unknown_device(self, mock_client_fn: MagicMock) -> None:
+        from kubeflow.trainer.types import types as sdk_types
+
+        # SDK default for a runtime without resource limits: device == "Unknown".
+        trainer = sdk_types.RuntimeTrainer(
+            trainer_type=sdk_types.TrainerType.CUSTOM_TRAINER,
+            framework="torch",
+            image="img",
+        )
+        rt = MagicMock(spec=["name", "trainer"])
+        rt.name = "torch-distributed"
+        rt.trainer = trainer
+        mock_client_fn.return_value.get_runtime.return_value = rt
+
+        data = get_runtime("torch-distributed")["data"]
+        assert "device" not in data
+        assert "device_count" not in data
+
+    @patch("kubeflow_mcp.trainer.api.discovery.get_trainer_client")
     def test_get_runtime_extracts_sdk_trainer_metadata(self, mock_client_fn):
         mock_trainer = MagicMock()
         mock_trainer.framework = "torch"
