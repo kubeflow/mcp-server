@@ -993,3 +993,19 @@ def test_from_spec_still_allows_hyperband_with_its_settings():
     with cluster():
         result = opt.create_hpo_experiment_from_spec(spec=manifest)
     assert result["status"] == "preview"
+
+
+@pytest.mark.parametrize(
+    ("entry", "unknown"),
+    [
+        ({"min": 0.0001, "max": 0.1, "distribution": "loguniform"}, "distribution"),
+        ({"choices": [0.01, 0.1], "values": [0.5]}, "values"),
+    ],
+)
+def test_search_space_rejects_unknown_keys(entry, unknown):
+    """An ignored key would change how the range is sampled without any warning."""
+    with cluster() as api:
+        result = _create(search_space={"lr": entry}, trial_template=_template_for("lr"))
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert f"search_space['lr'] has unknown keys ['{unknown}']" in result["error"]
+    api.create_namespaced_custom_object.assert_not_called()
