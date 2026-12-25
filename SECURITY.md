@@ -42,6 +42,7 @@ Fix timelines depend on severity: critical — ASAP, high — 2 weeks, medium �
 - **Image Scanning**: Container images are scanned for vulnerabilities via Trivy.
 - **Input Validation**: AST-based script safety checks, K8s name validation, training parameter bounds (`core/security.py`).
 - **Sensitive Data Masking**: Audit logs redact tokens, passwords, and credentials before storage.
+- **Tool Result Redaction**: Secret-shaped strings in tool results (for example pod logs from `get_training_logs`) are masked before they reach the model. This is best-effort pattern matching, not a guarantee. Disable with `KUBEFLOW_MCP_REDACT_TOOL_OUTPUT=false` or `redact_tool_output: false` in the `security` config section.
 
 ## Security Model
 

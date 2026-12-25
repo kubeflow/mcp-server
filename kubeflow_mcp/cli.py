@@ -125,7 +125,7 @@ def serve(
     from kubeflow_mcp.core.logging import setup_logging
     from kubeflow_mcp.core.policy import PolicyFileError, get_allowed_tools
     from kubeflow_mcp.core.resilience import configure_circuit_breaker
-    from kubeflow_mcp.core.server import configure_resilience, create_server
+    from kubeflow_mcp.core.server import configure_redaction, configure_resilience, create_server
     from kubeflow_mcp.core.telemetry import setup_tracing
 
     try:
@@ -181,6 +181,7 @@ def serve(
         failure_threshold=cfg.resilience.cb_failure_threshold,
         recovery_timeout=cfg.resilience.cb_recovery_timeout,
     )
+    configure_redaction(cfg.security.redact_tool_output)
 
     auth_provider = None
     http_middleware = None
