@@ -193,8 +193,8 @@ def serve(
             logger.warning(
                 "HTTP transport with no auth configured — server is open. "
                 "Set --auth-token or KUBEFLOW_MCP_AUTH_TOKEN for bearer auth, "
-                "or KUBEFLOW_MCP_JWKS_URI with KUBEFLOW_MCP_JWT_ISSUER and "
-                "KUBEFLOW_MCP_JWT_AUDIENCE for JWT verification."
+                "or KUBEFLOW_MCP_JWT_ISSUER and KUBEFLOW_MCP_JWT_AUDIENCE "
+                "for JWT verification."
             )
 
         from starlette.middleware import Middleware

@@ -17,9 +17,12 @@
 from __future__ import annotations
 
 import time
-from unittest.mock import AsyncMock, patch
+from collections.abc import Iterator
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
+from fastmcp.server.auth import RemoteAuthProvider
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from joserfc import jwk, jwt
 from starlette.testclient import TestClient
@@ -35,6 +38,8 @@ from kubeflow_mcp.core.server import create_server
 
 ISSUER = "https://idp.example.com"
 AUDIENCE = "kubeflow-mcp"
+PUBLIC_URL = "https://mcp.example.com"
+METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
 SIGNING_KEY = jwk.RSAKey.generate_key(2048, parameters={"kid": "test-key"})
 OTHER_KEY = jwk.RSAKey.generate_key(2048, parameters={"kid": "test-key"})
 
@@ -167,6 +172,153 @@ class TestBuildAuthProvider:
             build_auth_provider(config)
         assert "KUBEFLOW_MCP_JWT_ISSUER" in str(exc.value)
 
+    def test_public_url_publishes_the_issuer_and_keeps_strict_checks(self):
+        config = AuthConfig(
+            jwks_uri="https://example.com/jwks.json",
+            issuer=ISSUER,
+            audience=AUDIENCE,
+            public_url=PUBLIC_URL,
+        )
+        provider = build_auth_provider(config)
+
+        assert isinstance(provider, RemoteAuthProvider)
+        assert isinstance(provider.token_verifier, StrictJWTVerifier)
+        assert [str(s).rstrip("/") for s in provider.authorization_servers] == [ISSUER]
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            pytest.param(AuthConfig(public_url=PUBLIC_URL), id="no-auth"),
+            pytest.param(AuthConfig(auth_token="t", public_url=PUBLIC_URL), id="api-key"),
+        ],
+    )
+    def test_public_url_without_jwt_is_refused(self, config):
+        with pytest.raises(ValueError, match="KUBEFLOW_MCP_PUBLIC_URL"):
+            build_auth_provider(config)
+
+    @pytest.mark.parametrize("url", [f"{PUBLIC_URL}/mcp", f"{PUBLIC_URL}/mcp/"])
+    def test_public_url_ending_in_mcp_is_refused(self, url):
+        config = AuthConfig(
+            jwks_uri="https://example.com/jwks.json",
+            issuer=ISSUER,
+            audience=AUDIENCE,
+            public_url=url,
+        )
+        with pytest.raises(ValueError, match="without /mcp"):
+            build_auth_provider(config)
+
+
+DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
+DISCOVERED_JWKS = f"{ISSUER}/protocol/openid-connect/certs"
+
+
+def _discovery(doc: object = None, error: Exception | None = None) -> MagicMock:
+    """A stand-in for httpx2.get that serves one OpenID configuration document."""
+    response = MagicMock()
+    if error is not None:
+        response.raise_for_status.side_effect = error
+    response.json.return_value = (
+        {"issuer": ISSUER, "jwks_uri": DISCOVERED_JWKS} if doc is None else doc
+    )
+    return MagicMock(return_value=response)
+
+
+class TestOIDCDiscovery:
+    """An issuer without jwks_uri reads the JWKS location from the issuer, or refuses to start."""
+
+    def test_issuer_without_jwks_uri_discovers_it(self):
+        get = _discovery()
+        with patch("kubeflow_mcp.core.auth.httpx2.get", get):
+            provider = build_auth_provider(AuthConfig(issuer=ISSUER, audience=AUDIENCE))
+
+        assert isinstance(provider, StrictJWTVerifier)
+        assert provider.jwks_uri == DISCOVERED_JWKS
+        get.assert_called_once()
+        assert get.call_args.args[0] == DISCOVERY_URL
+
+    def test_trailing_slash_on_the_issuer_is_tolerated(self):
+        get = _discovery({"issuer": f"{ISSUER}/", "jwks_uri": DISCOVERED_JWKS})
+        with patch("kubeflow_mcp.core.auth.httpx2.get", get):
+            provider = build_auth_provider(AuthConfig(issuer=f"{ISSUER}/", audience=AUDIENCE))
+
+        assert provider.jwks_uri == DISCOVERED_JWKS
+        assert get.call_args.args[0] == DISCOVERY_URL
+
+    def test_explicit_jwks_uri_skips_discovery(self):
+        get = _discovery()
+        config = AuthConfig(
+            jwks_uri="https://example.com/jwks.json", issuer=ISSUER, audience=AUDIENCE
+        )
+        with patch("kubeflow_mcp.core.auth.httpx2.get", get):
+            provider = build_auth_provider(config)
+
+        assert provider.jwks_uri == "https://example.com/jwks.json"
+        get.assert_not_called()
+
+    def test_issuer_without_audience_is_refused_before_any_request(self):
+        get = _discovery()
+        with (
+            patch("kubeflow_mcp.core.auth.httpx2.get", get),
+            pytest.raises(ValueError, match="KUBEFLOW_MCP_JWT_AUDIENCE"),
+        ):
+            build_auth_provider(AuthConfig(issuer=ISSUER))
+        get.assert_not_called()
+
+    def test_issuer_wins_over_api_key_like_jwks_uri_does(self):
+        with patch("kubeflow_mcp.core.auth.httpx2.get", _discovery()):
+            provider = build_auth_provider(
+                AuthConfig(auth_token="t", issuer=ISSUER, audience=AUDIENCE)
+            )
+
+        assert isinstance(provider, StrictJWTVerifier)
+
+    def test_public_url_works_with_a_discovered_jwks(self):
+        config = AuthConfig(issuer=ISSUER, audience=AUDIENCE, public_url=PUBLIC_URL)
+        with patch("kubeflow_mcp.core.auth.httpx2.get", _discovery()):
+            provider = build_auth_provider(config)
+
+        assert isinstance(provider, RemoteAuthProvider)
+        assert provider.token_verifier.jwks_uri == DISCOVERED_JWKS
+
+    @pytest.mark.parametrize(
+        ("get", "reason"),
+        [
+            pytest.param(
+                MagicMock(side_effect=httpx2.ConnectError("connection refused")),
+                "connection refused",
+                id="unreachable",
+            ),
+            pytest.param(
+                _discovery(error=httpx2.HTTPError("404 Not Found")), "404", id="http-error"
+            ),
+            pytest.param(
+                _discovery(error=ValueError("Expecting value")), "Expecting value", id="not-json"
+            ),
+            pytest.param(_discovery(["not", "an", "object"]), "not a JSON object", id="list"),
+            pytest.param(
+                _discovery({"issuer": "https://evil.example.com", "jwks_uri": DISCOVERED_JWKS}),
+                "evil.example.com",
+                id="other-issuer",
+            ),
+            pytest.param(_discovery({"jwks_uri": DISCOVERED_JWKS}), "names issuer", id="no-issuer"),
+            pytest.param(_discovery({"issuer": ISSUER}), "no valid jwks_uri", id="no-jwks-uri"),
+            pytest.param(
+                _discovery({"issuer": ISSUER, "jwks_uri": "file:///etc/keys"}),
+                "no valid jwks_uri",
+                id="non-http-jwks-uri",
+            ),
+        ],
+    )
+    def test_discovery_failure_refuses_to_start(self, get, reason):
+        with (
+            patch("kubeflow_mcp.core.auth.httpx2.get", get),
+            pytest.raises(ValueError, match="OIDC discovery failed") as exc,
+        ):
+            build_auth_provider(AuthConfig(issuer=ISSUER, audience=AUDIENCE))
+
+        assert reason in str(exc.value)
+        assert "KUBEFLOW_MCP_JWKS_URI" in str(exc.value)
+
 
 class TestJWTVerification:
     async def test_accepts_token_issued_for_this_server(self, jwt_verifier):
@@ -236,6 +388,64 @@ class TestJWTOverHTTP:
 
     def test_request_without_a_token_gets_401(self, client):
         assert self._initialize(client, None).status_code == 401
+
+    def test_probes_stay_open(self, client):
+        assert client.get("/health").status_code == 200
+
+    def test_no_metadata_without_public_url(self, client):
+        assert client.get(METADATA_PATH).status_code == 404
+        assert "resource_metadata" not in self._initialize(client, None).headers["www-authenticate"]
+
+
+class TestProtectedResourceMetadata:
+    """With public_url set, MCP clients can find the issuer and still face the same checks."""
+
+    @pytest.fixture
+    def client(self) -> Iterator[TestClient]:
+        provider = build_auth_provider(
+            AuthConfig(
+                jwks_uri="https://idp.example.com/jwks",
+                issuer=ISSUER,
+                audience=AUDIENCE,
+                public_url=PUBLIC_URL,
+            )
+        )
+        public_pem = SIGNING_KEY.as_pem(private=False)
+        with patch.object(
+            provider.token_verifier,
+            "_get_verification_key",
+            AsyncMock(return_value=public_pem),
+        ):
+            mcp = create_server(auth_provider=provider)
+            with TestClient(mcp.http_app(transport="streamable-http")) as client:
+                yield client
+
+    def test_metadata_names_the_resource_and_the_issuer(self, client):
+        response = client.get(METADATA_PATH)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["resource"] == f"{PUBLIC_URL}/mcp"
+        assert [s.rstrip("/") for s in body["authorization_servers"]] == [ISSUER]
+
+    def test_401_points_to_the_metadata(self, client):
+        response = TestJWTOverHTTP._initialize(client, None)
+
+        assert response.status_code == 401
+        assert (
+            f'resource_metadata="{PUBLIC_URL}{METADATA_PATH}"'
+            in response.headers["www-authenticate"]
+        )
+
+    def test_token_issued_for_this_server_is_served(self, client):
+        response = TestJWTOverHTTP._initialize(client, _token())
+
+        assert response.status_code == 200
+        assert '"serverInfo"' in response.text
+
+    @pytest.mark.parametrize("claims", REJECTED_CLAIMS)
+    def test_rejected_token_still_gets_401(self, client, claims):
+        assert TestJWTOverHTTP._initialize(client, _token(**claims)).status_code == 401
 
     def test_probes_stay_open(self, client):
         assert client.get("/health").status_code == 200
