@@ -234,6 +234,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `KUBEFLOW_MCP_ALLOWED_HOSTS` | _(loopback)_ | Allowed `Host` headers for DNS rebinding protection |
 | `KUBEFLOW_MCP_ALLOWED_ORIGINS` | _(loopback)_ | Allowed `Origin` headers |
 | `KUBEFLOW_MCP_DNS_REBINDING_PROTECTION` | `true` | Set `false` to disable Host/Origin checks (not recommended) |
+| `KUBEFLOW_MCP_CONTROLLER_NAMESPACE` | _(auto)_ | Namespace of the Trainer controller (if unset, searches `kubeflow`, then `kubeflow-system`) |
 | `KUBEFLOW_MCP_PIPELINES_URL` | _(auto)_ | Override Kubeflow Pipelines endpoint URL |
 | `KUBEFLOW_MCP_PIPELINES_TOKEN` | _(auto)_ | Override Kubeflow Pipelines auth token |
 | `KUBEFLOW_MCP_PIPELINES_NAMESPACE` | _(auto)_ | Override Kubeflow Pipelines namespace |
