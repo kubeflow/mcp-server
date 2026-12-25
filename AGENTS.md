@@ -38,6 +38,7 @@ tests/                           # Integration, e2e, conformance suites; shared 
 kubeflow_mcp/                    # Main Python package (unit tests co-located as *_test.py)
 ├── cli.py                       # Click CLI entry (`kubeflow-mcp serve`)
 ├── __main__.py                  # python -m kubeflow_mcp
+├── agents/                      # Terminal agent (`kubeflow-mcp agent`) and model providers
 ├── common/                      # Shared constants, types, and utils
 ├── core/                        # MCP server runtime
 │   ├── server.py                # FastMCP factory, client loading, tool wrapping

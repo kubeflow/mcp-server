@@ -15,6 +15,8 @@
 """Kubeflow MCP Server CLI."""
 
 import warnings
+from contextlib import closing
+from pathlib import Path
 
 import click
 
@@ -270,54 +272,86 @@ def status() -> None:
 
 @cli.command()
 @click.option(
-    "--backend",
-    "-b",
+    "--provider",
     default="ollama",
+    show_default=True,
     type=click.Choice(["ollama"]),
-    help="Agent backend",
+    help="Language model backend.",
 )
+@click.option("--model", default="qwen3:8b", show_default=True, help="Model with tool support.")
+@click.option("--thinking", is_flag=True, help="Show the model's reasoning, if it supports it.")
 @click.option(
-    "--model",
-    "-m",
-    default="qwen3:8b",
-    help="Model name for the agent",
+    "--num-ctx",
+    default=16384,
+    show_default=True,
+    type=click.IntRange(min=2048),
+    help="Context window in tokens. Larger windows need more memory.",
 )
+@click.option("--clients", "-c", default=None, help="Client modules, as in 'serve'.")
+@click.option("--persona", "-p", default=None, help="Persona, as in 'serve'.")
 @click.option(
     "--mode",
-    default="full",
-    type=click.Choice(["full", "progressive", "semantic", "static", "mcp"]),
-    help="Tool loading mode (static/mcp are legacy aliases for full)",
+    "-m",
+    default=None,
+    type=click.Choice(["full", "progressive", "semantic"]),
+    help="Tool loading mode, as in 'serve'.",
 )
 @click.option(
-    "--thinking/--no-thinking",
-    default=False,
-    help="Enable thinking output for supported models",
+    "--server-log",
+    default=lambda: Path.home() / ".kubeflow-mcp-agent.log",
+    show_default="~/.kubeflow-mcp-agent.log",
+    type=click.Path(dir_okay=False, writable=True, path_type=Path),
+    help="Append the server's logs, including the audit log, to this file.",
 )
-def agent(backend: str, model: str, mode: str, thinking: bool) -> None:
-    """Run an interactive AI agent."""
-    if backend == "ollama":
-        try:
-            from kubeflow_mcp.agents.ollama import main as ollama_main
-        except ImportError:
-            click.echo("Error: Agent dependencies not installed.", err=True)
-            click.echo("Install with: pip install ollama", err=True)
-            raise SystemExit(1) from None
+def agent(
+    provider: str,
+    model: str,
+    thinking: bool,
+    num_ctx: int,
+    clients: str | None,
+    persona: str | None,
+    mode: str | None,
+    server_log: Path,
+) -> None:
+    """Chat with an AI agent that uses the Kubeflow tools.
 
-        import sys
+    Starts its own 'kubeflow-mcp serve', so personas, policy and audit logging apply.
+    Every change is previewed and runs only after you approve it.
+    """
+    from kubeflow_mcp.agents.ollama import OllamaProvider
+    from kubeflow_mcp.agents.provider import ProviderError
+    from kubeflow_mcp.agents.session import (
+        ServerError,
+        ServerStartError,
+        connect,
+        serve_transport,
+    )
+    from kubeflow_mcp.agents.terminal import chat, printable
 
-        sys.argv = [
-            "kubeflow-mcp-agent",
-            "--model",
-            model,
-            "--mode",
-            mode,
-        ]
-        if thinking:
-            sys.argv.append("--thinking")
-        ollama_main()
-    else:
-        click.echo(f"Backend '{backend}' not yet implemented.", err=True)
-        raise SystemExit(1)
+    try:
+        # The audit log names jobs and tool arguments, so keep a new file private.
+        server_log.touch(mode=0o600)
+        log_start = server_log.stat().st_size
+    except OSError as e:
+        raise click.ClickException(f"Cannot write the server log: {e}. Set --server-log.") from e
+
+    options = {"clients": clients, "persona": persona, "mode": mode}
+    try:
+        with (
+            closing(OllamaProvider(model, thinking=thinking, num_ctx=num_ctx)) as backend,
+            connect(serve_transport(options, server_log)) as session,
+        ):
+            click.echo(f"Model: {model} at {backend.address}")
+            chat(session, backend)
+    except ServerStartError as e:
+        with server_log.open("rb") as log:
+            log.seek(max(log_start, server_log.stat().st_size - 2000))
+            reason = log.read().decode(errors="replace").strip()
+        raise click.ClickException(f"{e}\n{printable(reason)}") from e
+    except ServerError as e:
+        raise click.ClickException(f"{e}\nThe server's log is in {server_log}") from e
+    except ProviderError as e:
+        raise click.ClickException(str(e)) from e
 
 
 if __name__ == "__main__":
