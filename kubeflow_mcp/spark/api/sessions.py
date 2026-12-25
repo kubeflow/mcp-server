@@ -53,6 +53,17 @@ logger = logging.getLogger(__name__)
 _K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 _MAX_NAME_LEN = 52  # leave headroom for operator-appended suffixes (-svc, -server)
 
+# Supported Kubernetes CPU quantity forms: integer millicores or a decimal
+# (optionally with exponent) core count. Keep underscores and other Python-only
+# numeric syntax out of values forwarded to the SDK.
+_CPU_QUANTITY_RE = re.compile(
+    r"(?:[0-9]+m|[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)",
+    re.ASCII,
+)
+
+# SDK 0.6.0 defaults executor CPU to 1 when resources are omitted.
+_DEFAULT_EXECUTOR_CPU = "1"
+
 # A typo (1000 instead of 100) would otherwise ask the cluster for 1000 executor
 # pods. The ceiling is deliberately generous; it only stops runaway requests.
 _MAX_EXECUTORS = 100
@@ -213,6 +224,8 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
                 raise ValueError("resource quantities must be strings")
             if key == "cpu":
                 normalized = value.strip()
+                if not _CPU_QUANTITY_RE.fullmatch(normalized):
+                    raise ValueError("invalid CPU quantity syntax")
                 cores = (
                     int(normalized[:-1]) / 1000 if normalized.endswith("m") else float(normalized)
                 )
@@ -237,6 +250,21 @@ def _validate_resources(resources: dict[str, str] | None, field: str) -> ToolErr
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
     return None
+
+
+def _executor_cores(executor_resources: dict[str, str] | None) -> int:
+    """Return the integer ``spec.executor.cores`` SDK 0.6.0 derives from CPU.
+
+    The SDK preserves the caller's CPU quantity in the executor's physical
+    requests and limits, but also writes Spark's whole-core ``cores`` field as
+    ``ceil(cpu)``. Surface that derived value in the preview so the confirmed
+    configuration shows both the physical CPU quantity and the Spark core
+    count. ``sdk_contracts_test.py`` pins this against the installed SDK.
+    """
+    cpu = (executor_resources or {}).get("cpu", _DEFAULT_EXECUTOR_CPU)
+    normalized = cpu.strip()
+    cores = int(normalized[:-1]) / 1000 if normalized.endswith("m") else float(normalized)
+    return math.ceil(cores)
 
 
 def _validate_confirmation(confirmed: bool) -> ToolError | None:
@@ -279,7 +307,9 @@ def create_spark_session(
         num_executors: Number of executor pods.
         executor_resources: Per-executor resources, e.g.
             ``{"cpu": "1", "memory": "2Gi"}``. Only cpu and memory are supported;
-            CPU values become the executor CPU requests and limits.
+            CPU values become the executor CPU requests and limits. The SDK also
+            sets the executor's integer Spark core count to ``ceil(cpu)``, shown
+            in the preview as ``executor_cores``.
         driver_resources: Driver pod resources, e.g. ``{"cpu": "1", "memory": "2Gi"}``.
             CPU values become the driver CPU requests and limits.
         spark_conf: Extra Spark configuration properties.
@@ -334,6 +364,7 @@ def create_spark_session(
         "namespace": effective_ns,
         "num_executors": num_executors,
         "executor_resources": executor_resources,
+        "executor_cores": _executor_cores(executor_resources),
         "driver_resources": driver_resources,
         "spark_conf": spark_conf,
         "timeout": timeout,

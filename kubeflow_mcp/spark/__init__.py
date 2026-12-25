@@ -134,10 +134,11 @@ INSTRUCTION_SECTIONS: dict[str, dict[str, str]] = {
     "monitoring": {
         "full": """\
 SPARK SESSIONS (SparkConnect):
-- list_spark_sessions() -> discover sessions; filter by state=Ready/NotReady/Failed/Provisioning
+- list_spark_sessions() -> discover sessions; filter by state=Ready/NotReady/Failed/Provisioning/Unknown
 - get_spark_session(name) -> state, driver pod, service name, connect info
 - get_spark_session_logs(name) -> driver-pod logs (bounded; pass tail_lines). Streaming is not exposed
 - A session with no driver pod is still provisioning - poll get_spark_session(name) until state=Ready
+- Unknown means the CR status is not recognized by SDK 0.6.0; often an older Spark Operator
 - Read spark://guides/troubleshooting for SparkConnect error-to-fix tables""",
     },
     "training": {
@@ -149,7 +150,8 @@ SPARK SESSION LIFECYCLE:
   and Spark Operator v2.6.0+ on the cluster
 - Size with num_executors + executor_resources={"cpu": "1", "memory": "2Gi"}; driver_resources for the driver
 - Only cpu/memory resource keys are supported; GPU and other extended resource keys are rejected
-- CPU values become both requests and limits; fractional values such as 500m are preserved
+- CPU values become both physical requests and limits; fractional values such as 500m are preserved
+- The SDK also sets Spark executor cores to ceil(cpu); the preview reports it as executor_cores
 - Select an existing driver identity with service_account_name; its namespace RBAC must allow executor management
 - delete_spark_session(name) -> ALWAYS preview first (confirmed=False), then confirmed=True to tear down permanently
 - Read spark://guides/session-patterns for end-to-end create -> attach -> delete examples""",

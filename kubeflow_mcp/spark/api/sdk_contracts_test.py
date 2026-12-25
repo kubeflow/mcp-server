@@ -139,8 +139,8 @@ class TestSDKSurface:
         ],
     )
     def test_fractional_cpu_reaches_physical_requests_and_limits(
-        self, driver_cpu, executor_cpu, executor_cores
-    ):
+        self, driver_cpu: str, executor_cpu: str, executor_cores: int
+    ) -> None:
         from kubeflow.spark.backends.kubernetes.utils import build_spark_connect_cr
 
         cr = build_spark_connect_cr(
@@ -161,6 +161,35 @@ class TestSDKSurface:
         assert cr.spec.executor.core_limit.actual_instance == executor_cpu
 
     @pytest.mark.parametrize(
+        ("resources_per_executor", "expected_cores"),
+        [
+            (None, 1),
+            ({"memory": "1Gi"}, 1),
+            ({"cpu": "500m"}, 1),
+            ({"cpu": "100m"}, 1),
+            ({"cpu": "1500m"}, 2),
+            ({"cpu": "1.5"}, 2),
+            ({"cpu": "2.5"}, 3),
+            ({"cpu": "1024"}, 1024),
+        ],
+    )
+    def test_preview_executor_cores_match_generated_spec(
+        self, resources_per_executor: dict[str, str] | None, expected_cores: int
+    ) -> None:
+        from kubeflow.spark.backends.kubernetes.utils import build_spark_connect_cr
+
+        from kubeflow_mcp.spark.api.sessions import _executor_cores
+
+        executor = (
+            sdk_spark.Executor(num_instances=1, resources_per_executor=resources_per_executor)
+            if resources_per_executor is not None
+            else None
+        )
+        cr = build_spark_connect_cr(name="etl", namespace="default", executor=executor)
+        assert cr.spec.executor.cores == expected_cores
+        assert _executor_cores(resources_per_executor) == cr.spec.executor.cores
+
+    @pytest.mark.parametrize(
         ("raw_status_state", "expected"),
         [
             (None, "Provisioning"),
@@ -171,7 +200,9 @@ class TestSDKSurface:
             ("FutureState", "Unknown"),
         ],
     )
-    def test_cr_status_states_are_serialized(self, raw_status_state, expected):
+    def test_cr_status_states_are_serialized(
+        self, raw_status_state: str | None, expected: str
+    ) -> None:
         from kubeflow.spark.backends.kubernetes.utils import (
             build_spark_connect_cr,
             get_spark_connect_info_from_cr,

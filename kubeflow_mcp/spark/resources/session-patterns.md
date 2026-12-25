@@ -41,7 +41,9 @@ create_spark_session(
 - Omit `num_executors` / resources to use operator defaults.
 - CPU and memory must be positive. CPU values are written as physical requests and
   limits (for example `500m` stays `500m`, `1.5` stays `1.5`), and the preview shows
-  the exact values you passed.
+  the exact values you passed. The SDK also sets Spark's integer executor core
+  count to `ceil(cpu)` (for example `500m` → 1, `1500m` → 2, `2.5` → 3); the preview
+  reports that derived value as `config.executor_cores`.
 - Physical CPU requests and limits require Spark Operator v2.6.0+; SDK 0.6.0 writes
   the v2.6 SparkConnect fields and defaults to Spark 4.2.1.
 - GPUs and other extended resources are not supported by this MCP session path.
@@ -56,6 +58,11 @@ the driver pod is still starting; keep polling. `Failed` means the session will 
 become usable — read the logs, then delete and recreate. `Unknown` means the CR
 status is not a state recognized by SDK 0.6.0, often because the cluster is running
 an older Spark Operator.
+
+`list_spark_sessions(state=...)` accepts only these five states. The pre-0.6.0
+`Running` filter is rejected with `VALIDATION_ERROR`; a stored CR whose status is
+`Running` is reported as `Unknown` by SDK 0.6.0. Treat `Unknown` as unclassified,
+not as ready or missing.
 
 ## Driver ServiceAccount and RBAC
 

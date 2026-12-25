@@ -92,7 +92,7 @@ class TestToolMetadataConsistency:
         assert MODULE_INFO["status"] == "implemented"
         assert MODULE_INFO["name"] and MODULE_INFO["description"]
 
-    def test_module_info_sdk_version_matches_compatibility(self):
+    def test_module_info_sdk_version_matches_compatibility(self) -> None:
         assert MODULE_INFO["sdk_version"] == KUBEFLOW_SDK_VERSION_SPEC
 
     def test_read_tools_marked_readonly(self):

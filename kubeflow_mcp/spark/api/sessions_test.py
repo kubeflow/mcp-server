@@ -413,6 +413,9 @@ class TestResourceKeys:
             ("cpu", "inf"),
             ("cpu", "1025"),
             ("cpu", "1.5m"),
+            ("cpu", "1_0"),
+            ("cpu", "1_000m"),
+            ("cpu", "1e2m"),
             ("cpu", "bad"),
             ("cpu", ""),
             ("memory", "0Gi"),
@@ -438,7 +441,28 @@ class TestResourceKeys:
     def test_preview_preserves_physical_cpu_values(self, field, cpu):
         resources = {"cpu": cpu, "memory": "1Gi"}
         out = sessions.create_spark_session(**{field: resources})
-        assert out["config"][field] == resources
+        assert out["config"][field]["cpu"] == cpu
+        assert out["config"][field]["memory"] == "1Gi"
+        assert resources["cpu"] == cpu
+        assert resources["memory"] == "1Gi"
+
+    @pytest.mark.parametrize(
+        ("resources", "expected_cores"),
+        [
+            (None, 1),
+            ({"memory": "2Gi"}, 1),
+            ({"cpu": "500m", "memory": "2Gi"}, 1),
+            ({"cpu": "1500m", "memory": "2Gi"}, 2),
+            ({"cpu": "1.5", "memory": "2Gi"}, 2),
+            ({"cpu": "2.5", "memory": "2Gi"}, 3),
+            ({"cpu": "1024", "memory": "2Gi"}, 1024),
+        ],
+    )
+    def test_preview_reports_resolved_executor_cores(self, resources, expected_cores):
+        out = sessions.create_spark_session(name="etl", executor_resources=resources)
+        assert out["status"] == "preview"
+        assert out["config"]["executor_resources"] == resources
+        assert out["config"]["executor_cores"] == expected_cores
 
     @pytest.mark.parametrize("memory", ["512Mi", "2Gi", "1.5Gi", "1g", "1GB", "1024", "1Ei"])
     def test_supported_memory_values_still_preview(self, memory):

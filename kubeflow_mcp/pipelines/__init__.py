@@ -14,7 +14,7 @@
 
 """Pipelines client module — MCP tools for Kubeflow Pipelines.
 
-Wraps ``kubeflow.pipelines.PipelinesClient`` (Kubeflow SDK 0.5.0, backed by kfp 2.17)
+Wraps ``kubeflow.pipelines.PipelinesClient`` (Kubeflow SDK 0.6.0, backed by kfp >=2.17,<2.19)
 so agents can register pipelines from KFP code, manage experiments, start runs and
 follow them. Structure mirrors ``trainer/``:
 

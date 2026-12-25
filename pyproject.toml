@@ -37,12 +37,17 @@ dependencies = [
 
 [project.optional-dependencies]
 hub = ["kubeflow[hub]>=0.6.0,<0.7.0"]
-spark = ["kubeflow[spark]>=0.6.0,<0.7.0"]
+spark = [
+    "kubeflow[spark]>=0.6.0,<0.7.0",
+    # Imported directly to deserialize SparkConnect CR snapshots during create recovery.
+    "kubeflow-spark-api>=2.6.0,<2.7.0",
+]
 pipelines = ["kubeflow[pipelines]>=0.6.0,<0.7.0"]
 all = [
     "kubeflow[hub]>=0.6.0,<0.7.0",
     "kubeflow[spark]>=0.6.0,<0.7.0",
     "kubeflow[pipelines]>=0.6.0,<0.7.0",
+    "kubeflow-spark-api>=2.6.0,<2.7.0",
 ]
 
 [dependency-groups]

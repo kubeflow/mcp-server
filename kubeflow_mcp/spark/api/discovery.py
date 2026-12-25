@@ -136,7 +136,7 @@ def get_spark_session(name: str, namespace: str | None = None) -> dict[str, Any]
     Returns:
         dict: Response containing ``name``, ``namespace``, ``state``,
         ``service_name``, ``driver_pod_name``, ``pod_ip``, ``creation_timestamp``,
-        and (for failed/not-ready sessions) ``next_steps``.
+        and (for failed/not-ready/unknown sessions) ``next_steps``.
 
     Raises:
         ToolError: If the session is not found (``RESOURCE_NOT_FOUND``).
@@ -165,6 +165,12 @@ def get_spark_session(name: str, namespace: str | None = None) -> dict[str, Any]
         elif state in ("notready", "provisioning"):
             next_steps = [
                 f"get_spark_session(name='{name}') — poll until state is Ready",
+            ]
+        elif state == "unknown":
+            next_steps = [
+                "State 'Unknown' means the CR status is not recognized by SDK 0.6.0; "
+                "verify the cluster runs Spark Operator v2.6.0+",
+                f"get_spark_session_logs(name='{name}') — inspect driver output",
             ]
         if next_steps:
             data["next_steps"] = next_steps
