@@ -99,6 +99,14 @@ def _build_parameter(name: str, spec: dict[str, Any]) -> models.V1beta1Parameter
     if not isinstance(spec, dict):
         raise TypeError(f"search_space['{name}'] must be an object, got {type(spec).__name__}")
 
+    allowed = {"min", "max", "type", "step", "choices"}
+    unknown = spec.keys() - allowed
+    if unknown:
+        raise ValueError(
+            f"search_space['{name}'] has unknown keys {sorted(unknown, key=str)}; "
+            f"allowed keys are {sorted(allowed)}"
+        )
+
     if "choices" in spec:
         choices = spec["choices"]
         if not isinstance(choices, list) or not choices:
