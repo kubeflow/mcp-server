@@ -1008,6 +1008,41 @@ class TestPreFlight:
         data = res["data"]
         assert any("consider QLoRA" in rec for rec in data["recommendations"])
 
+    @pytest.mark.parametrize(
+        "quantization, expect_hint",
+        [("bf16", True), ("int8", True), ("int4", False)],
+    )
+    @patch("kubeflow_mcp.trainer.api.discovery.list_runtimes")
+    @patch("kubeflow_mcp.trainer.api.planning.estimate_resources")
+    @patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources")
+    @patch("kubeflow_mcp.trainer.api.planning.check_compatibility")
+    def test_pre_flight_qlora_hint_skipped_when_already_int4(
+        self,
+        mock_compat: MagicMock,
+        mock_cluster: MagicMock,
+        mock_estimate: MagicMock,
+        mock_runtimes: MagicMock,
+        quantization: str,
+        expect_hint: bool,
+    ) -> None:
+        mock_compat.return_value = {
+            "success": True,
+            "data": {"compatible": True, "blockers": [], "platform": "kubernetes"},
+        }
+        mock_cluster.return_value = {"success": True, "data": {"gpu_total": 8}}
+        mock_estimate.return_value = {
+            "success": True,
+            "data": {"gpu_memory_required": "54GB", "quantization": quantization},
+        }
+        mock_runtimes.return_value = {
+            "success": True,
+            "data": {"runtimes": [{"name": "torchtune"}]},
+        }
+
+        data = pre_flight(model="Qwen/Qwen2.5-72B", quantization=quantization)["data"]
+        has_hint = any("consider QLoRA" in rec for rec in data["recommendations"])
+        assert has_hint is expect_hint
+
     @patch("kubeflow_mcp.trainer.api.discovery.list_runtimes")
     @patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources")
     @patch("kubeflow_mcp.trainer.api.planning.check_compatibility")
