@@ -20,6 +20,7 @@ import uuid
 from collections import Counter
 from typing import Any
 
+from kubeflow.common.constants import UNKNOWN
 from kubeflow.trainer.constants import constants as trainer_constants
 
 from kubeflow_mcp.common.constants import TOOL_PHASES, ErrorCode
@@ -584,10 +585,10 @@ def _extract_runtime_metadata(rt: Any) -> dict[str, Any]:
         if num_nodes is not None:
             data["num_nodes"] = num_nodes
         device = getattr(trainer, "device", None)
-        if device and device != "UNKNOWN":
+        if device and device != UNKNOWN:
             data["device"] = device
         device_count = getattr(trainer, "device_count", None)
-        if device_count and device_count != "UNKNOWN":
+        if device_count and device_count != UNKNOWN:
             data["device_count"] = device_count
         tt = getattr(trainer, "trainer_type", None)
         if tt is not None:
