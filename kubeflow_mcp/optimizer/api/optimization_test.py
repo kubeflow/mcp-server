@@ -1005,7 +1005,10 @@ def test_from_spec_still_allows_hyperband_with_its_settings():
 def test_search_space_rejects_unknown_keys(entry, unknown):
     """An ignored key would change how the range is sampled without any warning."""
     with cluster() as api:
-        result = _create(search_space={"lr": entry}, trial_template=_template_for("lr"))
+        result = _create(
+            search_space={"lr": entry}, trial_template=_template_for("lr"), confirmed=True
+        )
     assert result["error_code"] == "VALIDATION_ERROR"
     assert f"search_space['lr'] has unknown keys ['{unknown}']" in result["error"]
+    assert "allowed keys are ['choices', 'max', 'min', 'step', 'type']" in result["error"]
     api.create_namespaced_custom_object.assert_not_called()
