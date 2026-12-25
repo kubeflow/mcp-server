@@ -15,8 +15,10 @@
 """Tests for the Ollama provider. No Ollama server is needed."""
 
 import json
+import sys
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -161,3 +163,18 @@ def test_credentials_are_used_but_not_shown() -> None:
     with pytest.raises(ProviderError) as error:
         provider.chat([], [])
     assert "hunter2" not in str(error.value)
+
+
+def test_a_socks_proxy_does_not_matter_for_a_local_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+    with patch.dict(sys.modules, {"socksio": None}):
+        OllamaProvider("qwen3:8b", host="localhost").close()
+        with pytest.raises(ProviderError, match="proxy"):
+            OllamaProvider("qwen3:8b", host="gpu-box")
+
+
+def test_a_local_model_still_uses_the_configured_certificates() -> None:
+    with patch("kubeflow_mcp.agents.ollama.httpx2", wraps=httpx2) as library:
+        OllamaProvider("qwen3:8b", host="https://localhost").close()
+    # This is what reads SSL_CERT_FILE; a client that does not trust the environment skips it.
+    library.create_ssl_context.assert_called_once_with()

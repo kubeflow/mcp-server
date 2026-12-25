@@ -84,18 +84,26 @@ class OllamaProvider:
         host = host or os.environ.get("OLLAMA_HOST", "")
         try:
             url = httpx2.URL(_base_url(host))
-            # HTTP_PROXY would otherwise send a chat with a local model off the machine.
-            no_proxy = {"http://": None, "https://": None} if _is_loopback(url.host) else None
+            is_local = _is_loopback(url.host)
             self._http = httpx2.Client(
                 base_url=url,
                 timeout=httpx2.Timeout(CHAT_TIMEOUT, connect=CONNECT_TIMEOUT),
                 transport=transport,
-                mounts=no_proxy,
+                # Proxy settings would otherwise send a chat with a local model off the
+                # machine. SSL_CERT_FILE is read here, since trust_env covers that as well.
+                trust_env=not is_local,
+                verify=httpx2.create_ssl_context() if is_local else True,
             )
             # For messages, so without a user name or password.
             self.address = str(url.copy_with(userinfo=b""))
         except httpx2.InvalidURL as e:
-            raise ProviderError(f"OLLAMA_HOST is not a valid address: {host} ({e})") from e
+            # The address is not repeated, because it can contain a password.
+            raise ProviderError(
+                "OLLAMA_HOST is not a valid address. Use host:port, or a URL such as "
+                "https://gpu-box:11434."
+            ) from e
+        except ImportError as e:  # A SOCKS proxy without the package it needs
+            raise ProviderError(f"Cannot use the configured proxy: {e}") from e
 
     def close(self) -> None:
         """Close the HTTP connection."""

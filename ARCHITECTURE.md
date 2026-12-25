@@ -60,8 +60,8 @@ server's persona, policy, resilience and audit layers apply to it as to any othe
 The agent removes `confirmed` from the tool schemas the model sees and from the calls it makes. When
 the server answers with a preview, the agent asks the user, and only a yes sends the same call again
 with `confirmed=True`. Text from the model or the cluster is stripped of control characters before it
-is printed, so a pod log cannot redraw the approval prompt. In a terminal, keys typed before the
-prompt appears are discarded, so they cannot answer it.
+is printed, so a pod log cannot redraw the approval prompt. Only a terminal can approve: keys typed
+before the prompt appears are discarded, and piped input is always declined.
 
 Still planned: LiteLLM, a per-session LLM router, provider plugins and agent-session tracing.
 

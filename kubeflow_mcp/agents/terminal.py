@@ -34,6 +34,15 @@ _PREVIEW_ENVELOPE = frozenset({"success", "status", "_meta"})
 _CONFIRM_SENTENCE = re.compile(r"\s*Set confirmed=True[^.]*\.?$")
 
 
+# Kubernetes fields that point to a Secret, and the parts that only name it.
+_SECRET_REFERENCES = {
+    "secret": ("secretName",),
+    "secretRef": ("name",),
+    "secretKeyRef": ("name", "key"),
+}
+_PULL_SECRETS = frozenset({"image_pull_secrets", "imagePullSecrets"})
+
+
 class _BlockDumper(yaml.SafeDumper):
     """Writes multi-line text, such as a training script, as a readable block."""
 
@@ -55,9 +64,28 @@ def printable(text: str) -> str:
     return "".join(ch for ch in text if ch.isprintable() or ch in "\n\t")
 
 
+def _masked(data: dict[str, Any]) -> dict[str, Any]:
+    """Mask credentials, but keep the names of the Secrets a change would use."""
+    result = mask_sensitive_data(data)
+    for key, value in data.items():
+        if key in _PULL_SECRETS:
+            result[key] = value
+        elif key in _SECRET_REFERENCES and isinstance(value, dict):
+            names = {part: value[part] for part in _SECRET_REFERENCES[key] if part in value}
+            result[key] = names or "***"
+        elif isinstance(value, dict) and isinstance(result[key], dict):
+            result[key] = _masked(value)
+        elif isinstance(value, list) and isinstance(result[key], list):
+            result[key] = [
+                _masked(item) if isinstance(item, dict) else shown
+                for item, shown in zip(value, result[key], strict=True)
+            ]
+    return result
+
+
 def show_tool_call(name: str, arguments: dict[str, Any]) -> None:
     """Print the call that is about to run, with secrets masked."""
-    shown = json.dumps(mask_sensitive_data(arguments), default=str)
+    shown = json.dumps(_masked(arguments), default=str)
     click.secho(printable(f"  {name} {shown}"), dim=True)
 
 
@@ -97,13 +125,12 @@ def _discard_typed_ahead() -> None:
         while msvcrt.kbhit():  # type: ignore[attr-defined]
             msvcrt.getwch()  # type: ignore[attr-defined]
         return
-    if sys.stdin.isatty():
-        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    termios.tcflush(sys.stdin, termios.TCIFLUSH)
 
 
 def ask_approval(name: str, preview: dict[str, Any]) -> bool:
     """Show a preview and ask the user. Anything other than yes declines."""
-    details = mask_sensitive_data(
+    details = _masked(
         {key: value for key, value in preview.items() if key not in _PREVIEW_ENVELOPE}
     )
     message = _CONFIRM_SENTENCE.sub("", str(details.pop("message", "")))
@@ -113,6 +140,10 @@ def ask_approval(name: str, preview: dict[str, Any]) -> bool:
     click.echo(
         printable(yaml.dump(details, Dumper=_BlockDumper, sort_keys=False, allow_unicode=True))
     )
+    if not sys.stdin.isatty():
+        # A piped answer was written before anyone could read this preview.
+        click.secho("Not run: a change can only be approved in a terminal.", fg="yellow")
+        return False
     _discard_typed_ahead()
     try:
         answer = input("Run it? [y/N] ")

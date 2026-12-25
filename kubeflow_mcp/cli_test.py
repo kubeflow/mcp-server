@@ -754,7 +754,8 @@ def test_agent_needs_a_writable_log(tmp_path: Path) -> None:
 
 
 def test_agent_explains_a_bad_ollama_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OLLAMA_HOST", "gpu-box:abc")
+    monkeypatch.setenv("OLLAMA_HOST", "https://user:hunter2@gpu-box:abc")
     result = CliRunner().invoke(cli, ["agent", "--server-log", str(tmp_path / "log")])
     assert result.exit_code == 1
-    assert "OLLAMA_HOST is not a valid address: gpu-box:abc" in result.output
+    assert "OLLAMA_HOST is not a valid address." in result.output
+    assert "hunter2" not in result.output

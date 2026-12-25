@@ -72,6 +72,20 @@ def _with_confirmed(call: ToolCall, confirmed: bool) -> dict[str, Any]:
     return {**outer, "arguments": target} if is_nested else target
 
 
+def _with_full_text(preview: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    """Undo the shortening of long values, so the user approves all of a training script."""
+    config = preview.get("config")
+    if not isinstance(config, dict):
+        return preview
+    full = dict(config)
+    for key, value in config.items():
+        sent = arguments.get(key)
+        if isinstance(value, str) and isinstance(sent, str) and value.endswith("..."):
+            if sent.startswith(value.removesuffix("...")):
+                full[key] = sent
+    return {**preview, "config": full}
+
+
 def _empty_reply_hint(tools: list[ToolSpec]) -> str:
     """Tell the model why its reply came out empty.
 
@@ -197,6 +211,6 @@ class Agent:
         result = self._session.call(call.name, arguments)
         if not _is_preview(result, target):
             return result
-        if not self._approve(target, result):
+        if not self._approve(target, _with_full_text(result, shown)):
             return {"status": "declined", "message": "The user declined. Do not retry it."}
         return self._session.call(call.name, _with_confirmed(call, confirmed=True))

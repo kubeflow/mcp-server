@@ -14,6 +14,7 @@
 
 """Tests for the terminal chat and the server subprocess."""
 
+import io
 import os
 import select
 import signal
@@ -43,6 +44,8 @@ def answers(monkeypatch: pytest.MonkeyPatch) -> Answers:
 
     def set_answers(*lines: str | type[BaseException]) -> None:
         monkeypatch.setattr("builtins.input", MagicMock(side_effect=lines))
+        monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+        monkeypatch.setattr(terminal, "_discard_typed_ahead", lambda: None)
 
     return set_answers
 
@@ -121,6 +124,32 @@ def test_the_preview_shows_scripts_as_readable_text(
     assert "nodes: 2" in shown
     assert "    import os\n    print('hi')\n" in shown
     assert "confirmed" not in shown
+
+
+def test_a_piped_answer_cannot_approve(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+    assert terminal.ask_approval("delete_training_job", {"config": {}}) is False
+    assert "only be approved in a terminal" in capsys.readouterr().out
+
+
+def test_secret_names_stay_visible_and_their_values_do_not(
+    answers: Answers, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answers("n")
+    secret = {"secretName": "hf-volume", "password": "hunter2"}
+    env = {"valueFrom": {"secretKeyRef": {"name": "s3-login", "key": "id", "token": "hunter2"}}}
+    config = {
+        "volumes": [{"name": "v", "secret": secret}],
+        "image_pull_secrets": ["registry-login"],
+        "env": [env],
+        "secret": "hunter2",
+    }
+    terminal.ask_approval("run_custom_training", {"config": config})
+    shown = capsys.readouterr().out
+    assert all(name in shown for name in ("hf-volume", "registry-login", "s3-login"))
+    assert "hunter2" not in shown
 
 
 def test_secrets_are_masked_in_the_approval(

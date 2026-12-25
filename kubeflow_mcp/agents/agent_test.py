@@ -22,7 +22,14 @@ from unittest.mock import Mock, patch
 import pytest
 from fastmcp import FastMCP
 
-from kubeflow_mcp.agents.agent import EMPTY_REPLY, MAX_STEPS, Agent, _model_view, _with_confirmed
+from kubeflow_mcp.agents.agent import (
+    EMPTY_REPLY,
+    MAX_STEPS,
+    Agent,
+    _model_view,
+    _with_confirmed,
+    _with_full_text,
+)
 from kubeflow_mcp.agents.provider import (
     ContextOverflowError,
     Message,
@@ -173,6 +180,30 @@ def test_execute_tool_without_arguments_sends_an_empty_object() -> None:
 def test_confirmed_is_never_listed_as_required() -> None:
     schema = {"properties": {"name": {}, "confirmed": {}}, "required": ["name", "confirmed"]}
     assert _model_view(schema) == {"properties": {"name": {}}, "required": ["name"]}
+
+
+def test_the_whole_script_is_shown_for_approval() -> None:
+    script = "print('ok')\n" * 30 + "print('the end')\n"
+    seen: list[dict[str, Any]] = []
+
+    def decline(name: str, preview: dict[str, Any]) -> bool:
+        seen.append(preview["config"])
+        return False
+
+    call = ToolCall("run_custom_training", {"script": script, "runtime": "torch-distributed"})
+    server = create_server(clients=["trainer"], persona="ml-engineer")
+    workspace = "kubeflow_mcp.trainer.api.training._ensure_workspace"
+    with patch(workspace, return_value=(None, None)), connect(server) as real:
+        agent = Agent(real, ScriptedModel(Reply("", [call]), Reply("ok")), decline)
+        agent.run("train")
+    assert seen and seen[0]["script"] == script, agent.messages[-2].content
+
+
+def test_only_a_shortened_value_is_replaced() -> None:
+    preview = {"status": "preview", "config": {"script": "abc...", "image": "x...", "nodes": 2}}
+    arguments = {"script": "abcdef", "image": "something else", "nodes": 3}
+    config = {"script": "abcdef", "image": "x...", "nodes": 2}
+    assert _with_full_text(preview, arguments)["config"] == config
 
 
 def test_approval_does_not_carry_over_to_the_next_call(
