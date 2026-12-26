@@ -385,6 +385,33 @@ class TestRedactTextEdgeCases:
         assert _redact_text("password=") == "password="
         assert _redact_text("secret: ") == "secret: "
 
+    def test_many_unclosed_standalone_pem_begins_do_not_stall(self):
+        import time
+
+        payload = "-----BEGIN PRIVATE KEY-----\n" * 10_000
+        start = time.monotonic()
+        result = _redact_text(payload)
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.0
+        assert result == payload
+
+    def test_many_unclosed_assigned_pem_begins_do_not_stall(self):
+        import time
+
+        payload = "private_key=-----BEGIN PRIVATE KEY-----\n" * 10_000
+        start = time.monotonic()
+        result = _redact_text(payload)
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.0
+        assert "private_key=***" in result
+
+    def test_oversized_complete_pem_block_still_redacted(self):
+        body = "A" * 25_000
+        pem = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----"
+        result = _redact_text(f"prefix {pem} suffix")
+        assert body not in result
+        assert result == "prefix *** suffix"
+
 
 class TestGetLogger:
     def test_get_logger_prefixes_name(self):
