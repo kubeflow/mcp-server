@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import inspect
 import threading
 from unittest.mock import MagicMock, patch
@@ -966,6 +967,28 @@ def test_make_train_func_args_appear_as_params():
     source = inspect.getsource(func)
     assert "lr=None" in source
     assert "epochs=None" in source
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "print('modèle prêt')",
+        "print('loss → 0.1')",
+        "print('✅ done')",
+    ],
+)
+def test_make_train_func_writes_utf8(monkeypatch, script):
+    real_open = builtins.open
+
+    def cp1252_default_open(file, mode="r", *args, **kwargs):
+        if "b" not in mode and "w" in mode and kwargs.get("encoding") is None:
+            kwargs["encoding"] = "cp1252"
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", cp1252_default_open)
+    func = _make_train_func(script)
+    source = inspect.getsource(func)
+    assert script in source
 
 
 # ─── Pure helpers (AST / builders) ────────────────────────────────────────────
