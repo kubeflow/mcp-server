@@ -223,6 +223,7 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                     "error_code": ErrorCode.CIRCUIT_OPEN,
                 }
 
+            recorded = False
             try:
                 result = tool_func(**kwargs)
                 duration_ms = int((time.monotonic() - start) * 1000)
@@ -235,6 +236,7 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                         else True
                     )
                 )
+                recorded = True
                 span.set_attribute("tool.success", is_success)
                 span.set_attribute("tool.duration_ms", duration_ms)
 
@@ -278,6 +280,10 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                     },
                     exc_info=True,
                 )
+                raise
+            except BaseException:
+                if breaker is not None and not recorded:
+                    breaker.release(generation)
                 raise
 
     return wrapper

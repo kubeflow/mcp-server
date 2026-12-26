@@ -65,8 +65,9 @@ class CircuitBreaker:
     def acquire(self) -> int | None:
         """Reserve a call and return its probe generation, or None if it is refused.
 
-        The generation moves on each time a half-open window opens. Passing it back
-        when recording lets a late report from an older window be ignored.
+        The generation advances on each state transition involving a probe window
+        or circuit opening. Passing it back when recording lets late reports from
+        an older state or window be ignored.
         """
         with self._lock:
             if self.state == CircuitState.CLOSED:
@@ -106,9 +107,11 @@ class CircuitBreaker:
                 if self._half_open_successes >= self.half_open_max_calls:
                     self.state = CircuitState.CLOSED
                     self.failure_count = 0
+                    self.half_open_calls = 0
                     self._half_open_successes = 0
+                    self._generation += 1
                     logger.info("Circuit breaker: HALF_OPEN -> CLOSED")
-            else:
+            elif self.state == CircuitState.CLOSED:
                 self.failure_count = 0
 
     def record_failure(self, generation: int | None = None) -> None:
@@ -116,15 +119,24 @@ class CircuitBreaker:
         with self._lock:
             if self._is_stale(generation):
                 return
+            if self.state == CircuitState.OPEN:
+                if generation is not None:
+                    return
+                self.failure_count += 1
+                self.last_failure_time = time.monotonic()
+                return
+
             self.failure_count += 1
             self.last_failure_time = time.monotonic()
 
             if self.state == CircuitState.HALF_OPEN:
                 self.state = CircuitState.OPEN
                 self._half_open_successes = 0
+                self._generation += 1
                 logger.warning("Circuit breaker: HALF_OPEN -> OPEN")
             elif self.failure_count >= self.failure_threshold:
                 self.state = CircuitState.OPEN
+                self._generation += 1
                 logger.warning(f"Circuit breaker: CLOSED -> OPEN (failures={self.failure_count})")
 
     def release(self, generation: int | None = None) -> None:
@@ -204,11 +216,14 @@ def with_circuit_breaker(
 
             try:
                 result = func(*args, **kwargs)
-                cb.record_success(generation)
-                return result
             except Exception:
                 cb.record_failure(generation)
                 raise
+            except BaseException:
+                cb.release(generation)
+                raise
+            cb.record_success(generation)
+            return result
 
         return wrapper
 

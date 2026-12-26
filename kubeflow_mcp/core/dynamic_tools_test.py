@@ -373,6 +373,30 @@ def test_tool_exception_still_counts_as_breaker_failure():
     assert breaker.state == CircuitState.OPEN
 
 
+def test_execute_tool_base_exception_releases_half_open_slot():
+    def interrupted(**_kwargs):
+        raise KeyboardInterrupt
+
+    dynamic_tools.TOOL_REGISTRY["interrupted_tool"] = {
+        **dynamic_tools.TOOL_REGISTRY["failing_tool"],
+        "func": interrupted,
+    }
+    int_breaker = get_breaker("interrupted_tool")
+    int_breaker.half_open_max_calls = 1
+    int_breaker.state = CircuitState.HALF_OPEN
+    int_breaker.half_open_calls = 0
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            dynamic_tools.execute_tool("interrupted_tool", {"name": "x"})
+    finally:
+        dynamic_tools.TOOL_REGISTRY.pop("interrupted_tool", None)
+
+    assert int_breaker.state == CircuitState.HALF_OPEN
+    assert int_breaker.half_open_calls == 0
+    assert int_breaker.acquire() is not None
+
+
 def test_execute_tool_threads_generation_to_record_success(monkeypatch):
     breaker = get_breaker("probe_tool")
     recorded: list[int | None] = []
