@@ -267,6 +267,9 @@ def get_pipelines_client(namespace: str) -> Any:
 
 MCP_MANAGED_LABEL = "kubeflow-mcp/managed-by"
 MCP_MANAGED_VALUE = "mcp"
+# Unique per create call, so a tool can tell the resource it just created from
+# another one with the same name.
+MCP_CREATION_LABEL = "kubeflow-mcp/creation-id"
 _TRAINJOB_GROUP = "trainer.kubeflow.org"
 _TRAINJOB_VERSION = "v1alpha1"
 _TRAINJOB_PLURAL = "trainjobs"
@@ -364,6 +367,23 @@ def get_trainer_ownership(name: str, namespace: str) -> str | None:
         return None
 
 
+def get_trainjob_creation_id(name: str, namespace: str) -> str | None:
+    """Return the creation ID label of a TrainJob, or ``None`` if it has none.
+
+    Lookup failures propagate, a missing TrainJob (404) included.
+    """
+    obj = get_custom_objects_api().get_namespaced_custom_object(
+        group=_TRAINJOB_GROUP,
+        version=_TRAINJOB_VERSION,
+        namespace=namespace,
+        plural=_TRAINJOB_PLURAL,
+        name=name,
+        _request_timeout=K8S_TIMEOUT,
+    )
+    labels = obj.get("metadata", {}).get("labels") or {}
+    return labels.get(MCP_CREATION_LABEL)
+
+
 # =============================================================================
 # Optimizer (Katib) namespace resolution
 # =============================================================================
@@ -391,7 +411,7 @@ _SPARK_CONNECT_PLURAL = "sparkconnects"
 
 
 SparkOwnership = Literal["managed", "unmanaged", "not_found", "forbidden", "unknown"]
-SPARK_CREATION_LABEL = "kubeflow-mcp/creation-id"
+SPARK_CREATION_LABEL = MCP_CREATION_LABEL
 
 
 def get_spark_session_created_by(

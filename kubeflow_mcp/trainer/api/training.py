@@ -23,17 +23,19 @@ import re
 import tempfile
 import textwrap
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from kubeflow.trainer.constants.constants import (
     DATASET_PATH,
     DEFAULT_PIP_INDEX_URLS,
     DEFAULT_TRAINING_RUNTIME,
+    TRAINJOB_KIND,
 )
 from kubernetes import client as k8s_client
 
@@ -48,14 +50,18 @@ from kubeflow_mcp.common.types import (
     PreviewResponse,
     ToolError,
     ToolResponse,
+    has_k8s_status,
     is_k8s_forbidden,
     is_k8s_not_found,
 )
 from kubeflow_mcp.common.utils import (
+    MCP_CREATION_LABEL,
     MCP_MANAGED_LABEL,
     MCP_MANAGED_VALUE,
     get_trainer_client,
     get_trainer_client_for_namespace,
+    get_trainer_effective_namespace,
+    get_trainjob_creation_id,
 )
 from kubeflow_mcp.core.security import (
     check_namespace_allowed,
@@ -352,14 +358,142 @@ def _get_client(namespace: str | None = None) -> Any:
     return get_trainer_client_for_namespace(namespace)
 
 
-def _inject_ownership_label(options: list) -> list:
-    """Merge the MCP ownership label into existing Labels or append a new one."""
+def _inject_mcp_labels(options: list[Any], creation_id: str) -> None:
+    """Merge the MCP ownership and creation labels into the options.
+
+    The SDK keeps only the last ``Labels`` option, so an existing one is extended.
+    """
+    mcp_labels = {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE, MCP_CREATION_LABEL: creation_id}
     for opt in options:
         if isinstance(opt, Labels):
-            opt.labels[MCP_MANAGED_LABEL] = MCP_MANAGED_VALUE
-            return options
-    options.append(Labels(labels={MCP_MANAGED_LABEL: MCP_MANAGED_VALUE}))
-    return options
+            opt.labels = {**opt.labels, **mcp_labels}
+            return
+    options.append(Labels(labels=mcp_labels))
+
+
+# Seconds to wait before each look for a job whose create was not confirmed. The second
+# look covers a brief API server outage and a create that was still being admitted.
+_SUBMIT_LOOKUP_DELAYS = (0, 2)
+
+
+class _UnconfirmedSubmitError(RuntimeError):
+    """A submission failed in a way that may still have created the TrainJob."""
+
+    def __init__(self, message: str, hint: str) -> None:
+        super().__init__(message)
+        self.hint = hint
+
+
+def _may_have_created_job(exc: Exception, job_name: str) -> bool:
+    """Return True when a failed ``train()`` call leaves it open whether the job exists.
+
+    The SDK ends its message with the TrainJob name only when the create request itself
+    failed. An error from an earlier step, such as reading the runtime, means nothing was
+    sent. A 4xx is the API server refusing the request, but a dropped connection or a 5xx
+    can also follow a create that went through.
+    """
+    message = str(exc)
+    create_failed = f" {TRAINJOB_KIND}: " in message and message.endswith(f"/{job_name}")
+    return create_failed and not has_k8s_status(exc, *range(400, 500))
+
+
+def _find_submitted_job(
+    job_name: str, namespace: str | None, creation_id: str
+) -> Literal["created", "name_taken", "not_found", "unknown"]:
+    """Look for the TrainJob of a submission the API server did not confirm."""
+    outcome: Literal["not_found", "unknown"] = "unknown"
+    for delay in _SUBMIT_LOOKUP_DELAYS:
+        time.sleep(delay)
+        try:
+            found = get_trainjob_creation_id(job_name, get_trainer_effective_namespace(namespace))
+        except Exception as e:
+            logger.warning("Could not read back TrainJob '%s'", job_name, exc_info=True)
+            outcome = "not_found" if is_k8s_not_found(e) else "unknown"
+            continue
+        return "created" if found == creation_id else "name_taken"
+    return outcome
+
+
+def _unconfirmed_submit_hint(outcome: str, job_name: str, namespace: str | None) -> str:
+    """Tell the caller how to go on without starting the same job twice."""
+    if outcome == "name_taken":
+        return (
+            f"A TrainJob named '{job_name}' already exists and this call did not create it. If "
+            "it is from an earlier attempt to submit this job, use it and do not submit again. "
+            "Choose another name only if it is a different job."
+        )
+    # Names are unique per namespace, so a retry without it could start a second job.
+    target = f"name='{job_name}'" + (f", namespace='{namespace}'" if namespace else "")
+    retry = (
+        f"If you submit again, pass {target}, so a second job cannot start: a 409 "
+        "Conflict then means a job with that name exists, so check it instead of retrying."
+    )
+    if outcome == "not_found":
+        return (
+            f"The API server did not confirm the submission and '{job_name}' is not in the "
+            f"cluster, so it was most likely not created. {retry}"
+        )
+    return (
+        "The API server did not confirm the submission and the job could not be looked up, so "
+        f"it may be running. Check get_training_job({target}) before "
+        f"submitting again. {retry}"
+    )
+
+
+def _submit_train_job(
+    client: Any,
+    options: list[Any],
+    *,
+    name: str | None,
+    namespace: str | None,
+    **train_args: Any,
+) -> tuple[str, str | None]:
+    """Submit a TrainJob and return its name, plus a warning if it had to be looked up.
+
+    The reply to a create can be lost after the job was stored. Reporting that as a plain
+    failure makes the caller submit again, and a second job starts because the SDK picks a
+    random name for an unnamed one. So the name is chosen here, the job is looked up by a
+    label unique to this call, and when that is not conclusive the error says which name
+    to retry with. The create itself is never repeated.
+
+    Raises:
+        _UnconfirmedSubmitError: The job was not confirmed and the lookup did not find it.
+    """
+    job_name = name or f"t{uuid.uuid4().hex[:11]}"
+    creation_id = uuid.uuid4().hex
+    options.append(Name(name=job_name))
+    _inject_mcp_labels(options, creation_id)
+    try:
+        return client.train(options=options, **train_args), None
+    except Exception as e:
+        if not _may_have_created_job(e, job_name):
+            raise
+        logger.warning("Submission of TrainJob '%s' was not confirmed", job_name, exc_info=True)
+        outcome = _find_submitted_job(job_name, namespace, creation_id)
+        if outcome == "created":
+            where = f"namespace '{namespace}'" if namespace else "the cluster"
+            return job_name, (
+                "The API server's reply to this submission was lost, but the job was found in "
+                f"{where}. Do not submit it again."
+            )
+        hint = _unconfirmed_submit_hint(outcome, job_name, namespace)
+        raise _UnconfirmedSubmitError(str(e), hint) from (e.__cause__ or e)
+
+
+def _submitted_response(job_name: str, message: str, warning: str | None) -> dict[str, Any]:
+    """Build the response for a submitted TrainJob."""
+    data: dict[str, Any] = {
+        "job_name": job_name,
+        "status": "Created",
+        "message": message,
+        "next_steps": [
+            f"get_training_logs(name='{job_name}') — monitor progress",
+            f"get_training_job(name='{job_name}') — check status",
+        ],
+    }
+    if warning:
+        data["warning"] = warning
+    return ToolResponse(data=data).model_dump()
 
 
 def _should_apply_hf_dataset_workaround(dataset: str) -> bool:
@@ -474,7 +608,7 @@ def _sdk_error(e: Exception, hint: str | None = None) -> dict[str, Any]:
         error=str(e),
         error_code=ErrorCode.SDK_ERROR,
         details=details,
-        hint=hint,
+        hint=e.hint if isinstance(e, _UnconfirmedSubmitError) else hint,
     ).model_dump()
 
 
@@ -1345,8 +1479,6 @@ def fine_tune(
             annotations=annotations,
             has_initializers=True,
         )
-        if name:
-            options.append(Name(name=name))
 
         # Note: Top-level HF dataset torchtune CLI args are adjusted directly
         # on BuiltinTrainer CR in _inject_trainer_hf_home, as SDK 0.5.0
@@ -1396,23 +1528,20 @@ def fine_tune(
         )
 
         trainer = BuiltinTrainer(config=torch_cfg)
-        _inject_ownership_label(options)
         with _inject_trainer_hf_home(HF_HOME_PATH):
-            job_name = client.train(
-                runtime=runtime, initializer=initializer, trainer=trainer, options=options
+            job_name, warning = _submit_train_job(
+                client,
+                options,
+                name=name,
+                namespace=namespace,
+                runtime=runtime,
+                initializer=initializer,
+                trainer=trainer,
             )
 
-        return ToolResponse(
-            data={
-                "job_name": job_name,
-                "status": "Created",
-                "message": f"Training job '{job_name}' submitted successfully",
-                "next_steps": [
-                    f"get_training_logs(name='{job_name}') — monitor progress",
-                    f"get_training_job(name='{job_name}') — check status",
-                ],
-            }
-        ).model_dump()
+        return _submitted_response(
+            job_name, f"Training job '{job_name}' submitted successfully", warning
+        )
 
     except Exception as e:
         return _sdk_error(
@@ -1617,28 +1746,17 @@ def run_custom_training(
             annotations=annotations,
         )
 
-        if name:
-            options.append(Name(name=name))
-
-        _inject_ownership_label(options)
         client = _get_client(namespace)
-        job_name = client.train(
+        job_name, warning = _submit_train_job(
+            client,
+            options,
+            name=name,
+            namespace=namespace,
             runtime=runtime,
             trainer=trainer,
-            options=options,
         )
 
-        return ToolResponse(
-            data={
-                "job_name": job_name,
-                "status": "Created",
-                "message": f"Custom training job '{job_name}' submitted",
-                "next_steps": [
-                    f"get_training_logs(name='{job_name}') — monitor progress",
-                    f"get_training_job(name='{job_name}') — check status",
-                ],
-            }
-        ).model_dump()
+        return _submitted_response(job_name, f"Custom training job '{job_name}' submitted", warning)
 
     except Exception as e:
         if is_k8s_not_found(e):
@@ -1803,32 +1921,24 @@ def run_container_training(
             annotations=annotations,
         )
 
-        if name:
-            options.append(Name(name=name))
         if command:
             options.append(TrainerCommand(command=command))
         if args:
             options.append(TrainerArgs(args=args))
 
-        _inject_ownership_label(options)
         client = _get_client(namespace)
-        job_name = client.train(
+        job_name, warning = _submit_train_job(
+            client,
+            options,
+            name=name,
+            namespace=namespace,
             runtime=runtime,
             trainer=trainer,
-            options=options,
         )
 
-        return ToolResponse(
-            data={
-                "job_name": job_name,
-                "status": "Created",
-                "message": f"Container training job '{job_name}' submitted",
-                "next_steps": [
-                    f"get_training_logs(name='{job_name}') — monitor progress",
-                    f"get_training_job(name='{job_name}') — check status",
-                ],
-            }
-        ).model_dump()
+        return _submitted_response(
+            job_name, f"Container training job '{job_name}' submitted", warning
+        )
 
     except Exception as e:
         return _sdk_error(e, hint="Read trainer://guides/troubleshooting")
