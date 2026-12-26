@@ -241,7 +241,7 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
 
     script_dir = _get_script_dir()
     script_path = os.path.join(script_dir, f"_mcp_train_{uuid.uuid4().hex[:8]}.py")
-    with open(script_path, "w") as f:
+    with open(script_path, "w", encoding="utf-8") as f:
         f.write(wrapped)
 
     code = compile(wrapped, script_path, "exec")
