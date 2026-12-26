@@ -352,6 +352,26 @@ def test_audit_wrap_execute_tool_circuit_breaker_isolation(monkeypatch):
     assert "execute_tool" in breakers
 
 
+def test_audit_wrap_base_exception_releases_half_open_slot(monkeypatch):
+    from kubeflow_mcp.core import server
+    from kubeflow_mcp.core.resilience import CircuitBreaker, CircuitState
+
+    breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=0.0, half_open_max_calls=1)
+    breaker.record_failure()
+    monkeypatch.setattr(server, "get_breaker", lambda _name: breaker)
+
+    def interrupted_tool():
+        raise KeyboardInterrupt
+
+    wrapped = server._audit_wrap(interrupted_tool)
+    with pytest.raises(KeyboardInterrupt):
+        wrapped()
+
+    assert breaker.state == CircuitState.HALF_OPEN
+    assert breaker.half_open_calls == 0
+    assert breaker.acquire() is not None
+
+
 def test_audit_wrap_preserves_dynamic_tool_meta(monkeypatch):
     from kubeflow_mcp.common.constants import TOOL_NEXT_HINTS, TOOL_TO_PHASE
     from kubeflow_mcp.core.dynamic_tools import execute_tool, init_dynamic_tools

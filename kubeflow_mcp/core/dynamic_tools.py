@@ -265,6 +265,9 @@ def execute_tool(tool_name: str, arguments: dict[str, Any] | None = None) -> dic
     except Exception as e:
         breaker.record_failure(generation)
         return {"error": str(e), "error_code": ErrorCode.SDK_ERROR, "tool": tool_name}
+    except BaseException:
+        breaker.release(generation)
+        raise
 
     record_tool_result(breaker, result, generation)
     if isinstance(result, dict):

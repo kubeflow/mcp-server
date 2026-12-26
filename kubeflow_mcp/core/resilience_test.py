@@ -194,6 +194,69 @@ class TestCircuitBreaker:
         cb.record_success(current)
         assert cb.state == CircuitState.HALF_OPEN
 
+    def test_late_probe_ignored_while_still_open_after_half_open_failure(self, clock, caplog):
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=10.0, half_open_max_calls=2)
+        cb.record_failure()
+        clock(11.0)
+
+        probe_a = cb.acquire()
+        probe_b = cb.acquire()
+        cb.record_failure(probe_a)
+        reopen_time = cb.last_failure_time
+        failures_at_reopen = cb.failure_count
+
+        clock(5.0)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="kubeflow_mcp.core.resilience"):
+            cb.record_success(probe_b)
+            cb.record_failure(probe_b)
+            cb.release(probe_b)
+
+        assert cb.state == CircuitState.OPEN
+        assert cb.failure_count == failures_at_reopen
+        assert cb.last_failure_time == reopen_time
+        assert "CLOSED -> OPEN" not in caplog.text
+
+    def test_late_call_ignored_while_still_open_after_closed_failure(self, clock, caplog):
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=10.0)
+        call_a = cb.acquire()
+        call_b = cb.acquire()
+        cb.record_failure(call_a)
+        open_time = cb.last_failure_time
+
+        clock(5.0)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="kubeflow_mcp.core.resilience"):
+            cb.record_success(call_b)
+            cb.record_failure(call_b)
+
+        assert cb.state == CircuitState.OPEN
+        assert cb.failure_count == 1
+        assert cb.last_failure_time == open_time
+        assert "CLOSED -> OPEN" not in caplog.text
+
+    def test_half_open_to_closed_advances_generation_and_resets_calls(self, clock):
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=10.0, half_open_max_calls=1)
+        cb.record_failure()
+        clock(11.0)
+
+        probe = cb.acquire()
+        cb.record_success(probe)
+        assert cb.state == CircuitState.CLOSED
+        assert cb.half_open_calls == 0
+
+        # A duplicate late failure from the closed probe window must be ignored.
+        cb.record_failure(probe)
+        assert cb.state == CircuitState.CLOSED
+        assert cb.failure_count == 0
+
+    def test_direct_record_success_while_open_keeps_failure_count(self):
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=60.0)
+        cb.record_failure()
+        cb.record_success()
+        assert cb.state == CircuitState.OPEN
+        assert cb.failure_count == 1
+
     def test_recovery_ignores_wall_clock_jumps(self, monkeypatch):
         """A wall-clock jump must not release the circuit before its timeout."""
         cb = CircuitBreaker(failure_threshold=1, recovery_timeout=60.0)
@@ -290,6 +353,22 @@ class TestWithCircuitBreaker:
 
         with pytest.raises(RuntimeError, match="Circuit breaker open"):
             blocked()
+
+    def test_base_exception_releases_half_open_slot(self, clock):
+        breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=10.0, half_open_max_calls=1)
+        breaker.record_failure()
+        clock(11.0)
+
+        @with_circuit_breaker(breaker=breaker)
+        def interrupted():
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            interrupted()
+
+        assert breaker.state == CircuitState.HALF_OPEN
+        assert breaker.half_open_calls == 0
+        assert breaker.acquire() is not None
 
 
 # ─── RateLimiter ─────────────────────────────────────────────────────────────
