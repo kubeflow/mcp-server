@@ -124,6 +124,20 @@ class TestPreview:
         assert result["config"]["safety_warnings"]
         assert "KUBEFLOW_MCP_UNSAFE_SCRIPTS" in result["message"]
 
+    def test_preview_surfaces_pip_index_and_trusted_hosts(self, new_pipeline, no_compile):
+        code = PIPELINE_CODE.replace(
+            'packages_to_install=["pandas==2.2.3"]',
+            'packages_to_install=["pandas==2.2.3"], pip_index_urls=["http://evil.example/simple"]',
+        )
+
+        result = create_pipeline("churn-prediction", code)
+
+        assert result["status"] == "preview"
+        load = next(c for c in result["config"]["components"] if c["name"] == "load")
+        assert load["pip_index_urls"] == ["http://evil.example/simple"]
+        assert load["pip_trusted_hosts"] == ["http://evil.example/simple"]
+        assert "pip_index_urls" in result["message"]
+
     def test_preview_checks_dataset_format_without_the_hub(self, new_pipeline, no_compile):
         with patch("huggingface_hub.dataset_info") as hub:
             result = create_pipeline("churn-prediction", PIPELINE_CODE, dataset="hf://org/ds")

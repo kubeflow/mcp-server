@@ -39,6 +39,7 @@ something.
 
 import ast
 import os
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -344,11 +345,20 @@ class _PipelineCodeChecker:
             raise _CodeError(func, f"name '{func.name}' is defined twice")
         self.check_signature(func)
         if kind == "component":
-            self.components[func.name] = {
+            component: dict[str, Any] = {
                 "name": func.name,
                 "base_image": options.get("base_image") or KFP_DEFAULT_BASE_IMAGE,
                 "packages_to_install": options.get("packages_to_install") or [],
             }
+            for key in ("pip_index_urls", "pip_trusted_hosts", "install_kfp_package", "use_venv"):
+                if key in options and options[key] is not None:
+                    component[key] = options[key]
+            # KFP passes every pip_index_urls entry as --trusted-host unless
+            # pip_trusted_hosts is explicitly set (including [] to suppress it).
+            index_urls = component.get("pip_index_urls")
+            if isinstance(index_urls, list) and index_urls and "pip_trusted_hosts" not in component:
+                component["pip_trusted_hosts"] = list(index_urls)
+            self.components[func.name] = component
             return
         self.pipelines.append((func, options))
         scope = {a.arg for a in [*func.args.args, *func.args.kwonlyargs]}
@@ -796,6 +806,57 @@ def _accelerator_count(resources: dict[str, Any]) -> int:
         return -1
 
 
+def _extract_pip_options(container: dict[str, Any]) -> dict[str, list[str]]:
+    """Extract pip index URLs and trusted hosts from a compiled bootstrap shell command."""
+    command = container.get("command")
+    if (
+        not isinstance(command, list)
+        or len(command) < 3
+        or command[0] not in ("sh", "/bin/sh", "bash", "/bin/bash")
+        or command[1] not in ("-c", "-ec")
+        or not isinstance(command[2], str)
+    ):
+        return {}
+    index_urls: list[str] = []
+    trusted_hosts: list[str] = []
+    for line in command[2].splitlines():
+        if "pip" not in line or "install" not in line:
+            continue
+        try:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        in_pip_install = False
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("&&", "||", ";", "|"):
+                in_pip_install = False
+            elif tok in ("pip", "pip3") and i + 1 < len(tokens) and tokens[i + 1] == "install":
+                in_pip_install = True
+                i += 1
+            elif in_pip_install:
+                if tok in ("--index-url", "--extra-index-url") and i + 1 < len(tokens):
+                    index_urls.append(tokens[i + 1])
+                    i += 1
+                elif tok.startswith(("--index-url=", "--extra-index-url=")):
+                    index_urls.append(tok.split("=", 1)[1])
+                elif tok == "--trusted-host" and i + 1 < len(tokens):
+                    trusted_hosts.append(tokens[i + 1])
+                    i += 1
+                elif tok.startswith("--trusted-host="):
+                    trusted_hosts.append(tok.split("=", 1)[1])
+            i += 1
+    result: dict[str, list[str]] = {}
+    if index_urls:
+        result["pip_index_urls"] = list(dict.fromkeys(index_urls))
+    if trusted_hosts:
+        result["pip_trusted_hosts"] = list(dict.fromkeys(trusted_hosts))
+    return result
+
+
 def inspect_pipeline_spec(documents: list[Any]) -> tuple[dict[str, Any] | None, ToolError | None]:
     """Check the compiled pipeline spec and summarize what it will run."""
     spec = documents[0] if documents else None
@@ -841,9 +902,14 @@ def inspect_pipeline_spec(documents: list[Any]) -> tuple[dict[str, Any] | None, 
                 f"(allowed 0 to {MAX_GPU_PER_NODE})",
                 error_code=ErrorCode.VALIDATION_ERROR,
             )
-        steps.append(
-            {"executor": name, "kind": "container", "image": image, "accelerators": accelerators}
-        )
+        step: dict[str, Any] = {
+            "executor": name,
+            "kind": "container",
+            "image": image,
+            "accelerators": accelerators,
+        }
+        step.update(_extract_pip_options(container))
+        steps.append(step)
 
     parameters = ((spec.get("root") or {}).get("inputDefinitions") or {}).get("parameters") or {}
     return {

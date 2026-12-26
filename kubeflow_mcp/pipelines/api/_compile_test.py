@@ -156,6 +156,61 @@ class TestAccepted:
         assert summary.components[0]["packages_to_install"] == ["torch==2.5.1"]
         assert summary.pipeline_name == "aliased"
 
+    def test_component_pip_options_are_surfaced(self):
+        code = textwrap.dedent(
+            """
+            from kfp import dsl
+
+            @dsl.component(
+                base_image="python:3.11",
+                pip_index_urls=["http://idx.example/simple"],
+            )
+            def auto_trusted(x: int):
+                pass
+
+            @dsl.component(
+                base_image="python:3.11",
+                packages_to_install=["foo"],
+                pip_index_urls=["https://idx.example/simple"],
+                pip_trusted_hosts=[],
+            )
+            def suppressed_trusted(x: int):
+                pass
+
+            @dsl.component(
+                base_image="python:3.11",
+                packages_to_install=["bar"],
+                pip_index_urls=["https://idx.example/simple"],
+                pip_trusted_hosts=["custom.host"],
+                install_kfp_package=False,
+                use_venv=True,
+            )
+            def explicit_options(x: int):
+                pass
+
+            @dsl.pipeline
+            def p():
+                auto_trusted(x=1)
+                suppressed_trusted(x=1)
+                explicit_options(x=1)
+            """
+        )
+        summary, err = check_pipeline_code(code)
+        assert err is None, err and err.details
+        by_name = {c["name"]: c for c in summary.components}
+        assert by_name["auto_trusted"]["pip_index_urls"] == ["http://idx.example/simple"]
+        assert by_name["auto_trusted"]["pip_trusted_hosts"] == ["http://idx.example/simple"]
+        assert "install_kfp_package" not in by_name["auto_trusted"]
+        assert "use_venv" not in by_name["auto_trusted"]
+
+        assert by_name["suppressed_trusted"]["pip_index_urls"] == ["https://idx.example/simple"]
+        assert by_name["suppressed_trusted"]["pip_trusted_hosts"] == []
+
+        assert by_name["explicit_options"]["pip_index_urls"] == ["https://idx.example/simple"]
+        assert by_name["explicit_options"]["pip_trusted_hosts"] == ["custom.host"]
+        assert by_name["explicit_options"]["install_kfp_package"] is False
+        assert by_name["explicit_options"]["use_venv"] is True
+
     def test_component_bodies_are_not_restricted_but_are_scanned(self):
         code = (
             HEADER.replace(
@@ -739,3 +794,56 @@ class TestInspectSpec:
         }
         _, err = inspect_pipeline_spec(_spec(executors=executors))
         assert "too many steps" in err.error
+
+    def test_surfaces_pip_options_from_bootstrap_command_only(self):
+        summary, err = inspect_pipeline_spec(
+            _spec(
+                executors={
+                    "exec-custom": {
+                        "container": {
+                            "image": "python:3.11",
+                            "command": [
+                                "sh",
+                                "-c",
+                                "PIP_DISABLE_PIP_VERSION_CHECK=1 python3 -m pip install "
+                                "--index-url https://idx.example/simple "
+                                "--extra-index-url=https://extra.example/simple "
+                                "--trusted-host https://idx.example/simple "
+                                "--trusted-host=custom.host 'foo' && "
+                                "python3 -m pip install --index-url https://idx.example/simple 'kfp'",
+                                "sh",
+                                "-ec",
+                                "exec python3",
+                                "# decoy: pip install --index-url https://ignored.example/simple",
+                            ],
+                        }
+                    },
+                    "exec-clean": {
+                        "container": {
+                            "image": "python:3.11",
+                            "command": [
+                                "sh",
+                                "-c",
+                                "echo hello",
+                                "sh",
+                                "-ec",
+                                "exec python3",
+                                "# pip install --index-url https://ignored.example/simple",
+                            ],
+                        }
+                    },
+                }
+            )
+        )
+        assert err is None
+        by_name = {s["executor"]: s for s in summary["steps"]}
+        assert by_name["exec-custom"]["pip_index_urls"] == [
+            "https://idx.example/simple",
+            "https://extra.example/simple",
+        ]
+        assert by_name["exec-custom"]["pip_trusted_hosts"] == [
+            "https://idx.example/simple",
+            "custom.host",
+        ]
+        assert "pip_index_urls" not in by_name["exec-clean"]
+        assert "pip_trusted_hosts" not in by_name["exec-clean"]
