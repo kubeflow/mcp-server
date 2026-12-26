@@ -407,7 +407,7 @@ def _find_submitted_job(
         try:
             found = get_trainjob_creation_id(job_name, get_trainer_effective_namespace(namespace))
         except Exception as e:
-            logger.warning("Could not read back TrainJob '%s': %s", job_name, e)
+            logger.warning("Could not read back TrainJob '%s'", job_name, exc_info=True)
             outcome = "not_found" if is_k8s_not_found(e) else "unknown"
             continue
         return "created" if found == creation_id else "name_taken"
@@ -422,8 +422,10 @@ def _unconfirmed_submit_hint(outcome: str, job_name: str, namespace: str | None)
             "it is from an earlier attempt to submit this job, use it and do not submit again. "
             "Choose another name only if it is a different job."
         )
+    # Names are unique per namespace, so a retry without it could start a second job.
+    target = f"name='{job_name}'" + (f", namespace='{namespace}'" if namespace else "")
     retry = (
-        f"If you submit again, pass name='{job_name}', so a second job cannot start: a 409 "
+        f"If you submit again, pass {target}, so a second job cannot start: a 409 "
         "Conflict then means a job with that name exists, so check it instead of retrying."
     )
     if outcome == "not_found":
@@ -431,10 +433,9 @@ def _unconfirmed_submit_hint(outcome: str, job_name: str, namespace: str | None)
             f"The API server did not confirm the submission and '{job_name}' is not in the "
             f"cluster, so it was most likely not created. {retry}"
         )
-    where = f", namespace='{namespace}'" if namespace else ""
     return (
         "The API server did not confirm the submission and the job could not be looked up, so "
-        f"it may be running. Check get_training_job(name='{job_name}'{where}) before "
+        f"it may be running. Check get_training_job({target}) before "
         f"submitting again. {retry}"
     )
 
@@ -470,9 +471,10 @@ def _submit_train_job(
         logger.warning("Submission of TrainJob '%s' was not confirmed", job_name, exc_info=True)
         outcome = _find_submitted_job(job_name, namespace, creation_id)
         if outcome == "created":
+            where = f"namespace '{namespace}'" if namespace else "the cluster"
             return job_name, (
                 "The API server's reply to this submission was lost, but the job was found in "
-                "the cluster. Do not submit it again."
+                f"{where}. Do not submit it again."
             )
         hint = _unconfirmed_submit_hint(outcome, job_name, namespace)
         raise _UnconfirmedSubmitError(str(e), hint) from (e.__cause__ or e)

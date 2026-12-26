@@ -169,7 +169,10 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> FakeCluster:
 @pytest.mark.parametrize("error", UNCONFIRMED)
 @pytest.mark.parametrize(("tool", "config"), TOOLS)
 def test_job_created_despite_a_lost_reply_is_reported_as_submitted(
-    cluster: FakeCluster, tool: Callable[..., dict[str, Any]], config: dict[str, Any], error
+    cluster: FakeCluster,
+    tool: Callable[..., dict[str, Any]],
+    config: dict[str, Any],
+    error: Exception,
 ) -> None:
     cluster.after_store = _raiser(error)
 
@@ -185,7 +188,10 @@ def test_job_created_despite_a_lost_reply_is_reported_as_submitted(
 @pytest.mark.parametrize("error", UNCONFIRMED)
 @pytest.mark.parametrize(("tool", "config"), TOOLS)
 def test_job_that_was_not_created_keeps_the_error_and_names_the_retry(
-    cluster: FakeCluster, tool: Callable[..., dict[str, Any]], config: dict[str, Any], error
+    cluster: FakeCluster,
+    tool: Callable[..., dict[str, Any]],
+    config: dict[str, Any],
+    error: Exception,
 ) -> None:
     cluster.before_store = _raiser(error)
 
@@ -224,13 +230,31 @@ def test_retry_with_the_suggested_name_cannot_start_a_second_job(
     name = cluster.creates[0]
     assert "may be running" in first["hint"]
     assert f"get_training_job(name='{name}', namespace='team-a')" in first["hint"]
-    assert f"pass name='{name}'" in first["hint"]
+    assert f"pass name='{name}', namespace='team-a'," in first["hint"]
 
     retry = run_container_training(
         image="org/image:1", name=name, namespace="team-a", confirmed=True
     )
     verify_tool_error(retry)
     assert list(cluster.jobs) == [("team-a", name)]
+
+
+def test_guidance_keeps_an_explicit_namespace(cluster: FakeCluster) -> None:
+    """The same name in the default namespace would not clash with the first job."""
+    lost = ProtocolError("Connection aborted.")
+
+    cluster.before_store = _raiser(lost)
+    result = verify_tool_error(
+        run_container_training(image="org/image:1", namespace="team-a", confirmed=True)
+    )
+    assert "most likely not created" in result["hint"]
+    assert f"pass name='{cluster.creates[0]}', namespace='team-a'," in result["hint"]
+
+    cluster.before_store, cluster.after_store = lambda: None, _raiser(lost)
+    data = verify_tool_success(
+        run_container_training(image="org/image:1", namespace="team-a", confirmed=True)
+    )
+    assert "found in namespace 'team-a'" in data["warning"]
 
 
 def test_job_that_shows_up_late_is_found(cluster: FakeCluster) -> None:
