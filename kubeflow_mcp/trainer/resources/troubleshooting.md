@@ -34,6 +34,7 @@ read fails, the SDK status is preserved. A wait response with `reached=false` is
 | ProcessGroupNCCL...no GPUs | torchtune on CPU cluster | Use `run_custom_training()` with gloo backend instead |
 | BackOff (crash loop) | Container keeps crashing | Check `get_training_logs()` for the root error |
 | Script syntax error | Invalid Python in `run_custom_training` | Script is wrapped into function body — no top-level indentation errors, no `if __name__` guards |
+| "Failed to create TrainJob" and the hint says the submission was not confirmed | The API server's reply was lost, so the job may exist | Follow the hint: check `get_training_job(name)`, and retry only with the `name` it gives, so a second job cannot start |
 | "was not created by MCP" | Deleting externally created job as non-admin | Use `platform-admin` persona, or re-create the job via MCP tools |
 | Controller not found | Wrong namespace for controller tools | Set `KUBEFLOW_MCP_CONTROLLER_NAMESPACE` env var or pass `namespace=` |
 
