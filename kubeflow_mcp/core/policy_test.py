@@ -350,6 +350,21 @@ def write_policy_yaml(tmp_policy_file):
             id="persona-inherit-empty",
         ),
         pytest.param(
+            "policy:\n  readonly: true\n",
+            r"unknown key 'readonly' in 'policy'\. Valid keys: allow, deny, namespaces, read_only",
+            id="policy-misspelled-key-restricted-nothing",
+        ),
+        pytest.param(
+            "read_only: true\n",
+            r"unknown key 'read_only' at the top level\. Valid keys: policy, personas",
+            id="policy-key-at-the-top-level-restricted-nothing",
+        ),
+        pytest.param(
+            "personas:\n  auditor:\n    inherits: readonly\n",
+            r"unknown key 'inherits' in 'personas\.auditor'\. Valid keys: inherit, tools",
+            id="persona-misspelled-key",
+        ),
+        pytest.param(
             "- deny\n",
             r"the top level must be a mapping, got list",
             id="top-level-list",

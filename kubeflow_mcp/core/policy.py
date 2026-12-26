@@ -250,6 +250,16 @@ def _mapping_or_empty(value: Any, key: str, path: Path) -> dict[str, Any]:
     return value
 
 
+def _check_keys(section: dict[str, Any], valid: tuple[str, ...], where: str, path: Path) -> None:
+    """Reject keys that nothing reads: ``readonly: true`` would restrict nothing."""
+    for key in section:
+        if key not in valid:
+            raise PolicyFileError(
+                f"Invalid policy file {path}: unknown key {key!r} {where}. "
+                f"Valid keys: {', '.join(valid)}"
+            )
+
+
 def _check_string_list(value: Any, key: str, path: Path) -> None:
     """Require a list of strings.
 
@@ -296,6 +306,7 @@ def _validate_risks(patterns: list[str], key: str, path: Path) -> None:
 
 def _validate_policy_section(policy: dict[str, Any], path: Path) -> None:
     """Check the ``policy:`` mapping in place."""
+    _check_keys(policy, ("allow", "deny", "namespaces", "read_only"), "in 'policy'", path)
     for key in ("allow", "deny"):
         if key in policy:
             if policy[key] is None:
@@ -321,6 +332,7 @@ def _validate_personas_section(personas: dict[str, Any], path: Path) -> None:
         key = f"personas.{name}"
         body = _mapping_or_empty(body, key, path)
         personas[name] = body
+        _check_keys(body, ("inherit", "tools"), f"in '{key}'", path)
 
         if "inherit" in body and not isinstance(body["inherit"], str):
             raise _shape_error(path, f"{key}.inherit", "a persona name", body["inherit"])
@@ -345,6 +357,7 @@ def _validate_policy_shape(data: Any, path: Path) -> dict[str, Any]:
             f"Invalid policy file {path}: the top level must be a mapping, "
             f"got {type(data).__name__} {reprlib.repr(data)}"
         )
+    _check_keys(data, ("policy", "personas"), "at the top level", path)
 
     if "policy" in data:
         data["policy"] = _mapping_or_empty(data["policy"], "policy", path)
