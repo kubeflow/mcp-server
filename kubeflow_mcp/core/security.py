@@ -316,6 +316,87 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
 
     def __init__(self) -> None:
         self.warnings: list[str] = []
+        # Stack of (alias_map, is_class_scope) pairs:
+        # name -> canonical module, or None when shadowed.
+        self._alias_scopes: list[tuple[dict[str, str | None], bool]] = [({}, False)]
+
+    def _resolve_modules(self, name: str) -> tuple[str, ...]:
+        resolved: str | None = None
+        current_scope, _ = self._alias_scopes[-1]
+        if name in current_scope:
+            bound = current_scope[name]
+            resolved = name if bound is None else bound
+        else:
+            for scope, is_class_scope in reversed(self._alias_scopes[:-1]):
+                if is_class_scope:
+                    continue
+                if name in scope:
+                    bound = scope[name]
+                    resolved = name if bound is None else bound
+                    break
+        if resolved is None:
+            resolved = name
+        if resolved != name and name in _DANGEROUS_ATTR_CALLS:
+            return (resolved, name)
+        return (resolved,)
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        args = node.args
+        all_args = (*args.posonlyargs, *args.args, *args.kwonlyargs)
+
+        # Decorators, defaults, annotations, and return type evaluate in the enclosing scope.
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for type_param in getattr(node, "type_params", ()):
+            self.visit(type_param)
+        for default in args.defaults:
+            self.visit(default)
+        for kw_default in args.kw_defaults:
+            if kw_default is not None:
+                self.visit(kw_default)
+        for arg in all_args:
+            if arg.annotation is not None:
+                self.visit(arg.annotation)
+        if args.vararg and args.vararg.annotation is not None:
+            self.visit(args.vararg.annotation)
+        if args.kwarg and args.kwarg.annotation is not None:
+            self.visit(args.kwarg.annotation)
+        if node.returns is not None:
+            self.visit(node.returns)
+
+        param_names = [a.arg for a in all_args]
+        if args.vararg:
+            param_names.append(args.vararg.arg)
+        if args.kwarg:
+            param_names.append(args.kwarg.arg)
+        self._alias_scopes.append(({name: None for name in param_names}, False))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._alias_scopes.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
+        self._visit_function(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for type_param in getattr(node, "type_params", ()):
+            self.visit(type_param)
+        for base in node.bases:
+            self.visit(base)
+        for keyword in node.keywords:
+            self.visit(keyword)
+        self._alias_scopes.append(({}, True))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._alias_scopes.pop()
 
     def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
         if isinstance(node.func, ast.Name):
@@ -331,25 +412,46 @@ class _ScriptSafetyVisitor(ast.NodeVisitor):
                             )
         elif isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name):
-                module = node.func.value.id
                 attr = node.func.attr
-                blocked = _DANGEROUS_ATTR_CALLS.get(module, frozenset())
-                if attr in blocked:
-                    self.warnings.append(f"Dangerous call: {module}.{attr}() at line {node.lineno}")
+                for module in self._resolve_modules(node.func.value.id):
+                    blocked = _DANGEROUS_ATTR_CALLS.get(module, frozenset())
+                    if attr in blocked:
+                        self.warnings.append(
+                            f"Dangerous call: {module}.{attr}() at line {node.lineno}"
+                        )
+                        break
         self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:  # noqa: N802
+        current_scope = self._alias_scopes[-1][0]
         for alias in node.names:
             top = alias.name.split(".")[0]
+            local_name = alias.asname or top
+            if alias.asname and alias.name in _DANGEROUS_ATTR_CALLS:
+                current_scope[local_name] = alias.name
+            else:
+                current_scope[local_name] = None
             if top in _DANGEROUS_IMPORTS:
                 self.warnings.append(f"Dangerous import: {alias.name} at line {node.lineno}")
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:  # noqa: N802
-        if node.module:
+        current_scope = self._alias_scopes[-1][0]
+        for alias in node.names:
+            if alias.name != "*":
+                current_scope[alias.asname or alias.name] = None
+        if node.level == 0 and node.module:
             top = node.module.split(".")[0]
             if top in _DANGEROUS_IMPORTS:
                 self.warnings.append(f"Dangerous import: from {node.module} at line {node.lineno}")
+            blocked_attrs = _DANGEROUS_ATTR_CALLS.get(node.module, frozenset())
+            if blocked_attrs:
+                for alias in node.names:
+                    if alias.name == "*" or alias.name in blocked_attrs:
+                        self.warnings.append(
+                            f"Dangerous import: from {node.module} import {alias.name} "
+                            f"at line {node.lineno}"
+                        )
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:  # noqa: N802

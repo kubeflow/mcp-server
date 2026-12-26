@@ -426,6 +426,132 @@ def test_validate_training_bounds(test_case):
             config={"code": "setattr(obj, '__builtins__', None)"},
             expected_output="setattr",
         ),
+        TestCase(
+            name="detects aliased subprocess.run call",
+            expected_status=FAILED,
+            config={"code": "import subprocess as sp\nsp.run(['id'])"},
+            expected_output="subprocess.run",
+        ),
+        TestCase(
+            name="detects aliased os.system call",
+            expected_status=FAILED,
+            config={"code": "import os as o\no.system('id')"},
+            expected_output="os.system",
+        ),
+        TestCase(
+            name="detects aliased shutil.rmtree call",
+            expected_status=FAILED,
+            config={"code": "import shutil as sh\nsh.rmtree('/')"},
+            expected_output="shutil.rmtree",
+        ),
+        TestCase(
+            name="allows safe call on aliased os module",
+            expected_status=SUCCESS,
+            config={"code": "import os as o\no.getenv('HOME')"},
+        ),
+        TestCase(
+            name="detects from os import system",
+            expected_status=FAILED,
+            config={"code": "from os import system\nsystem('id')"},
+            expected_output="from os import system",
+        ),
+        TestCase(
+            name="detects from subprocess import Popen with alias",
+            expected_status=FAILED,
+            config={"code": "from subprocess import Popen as P\nP(['id'])"},
+            expected_output="from subprocess import Popen",
+        ),
+        TestCase(
+            name="detects from shutil import rmtree",
+            expected_status=FAILED,
+            config={"code": "from shutil import rmtree\nrmtree('/')"},
+            expected_output="from shutil import rmtree",
+        ),
+        TestCase(
+            name="allows safe from os import path",
+            expected_status=SUCCESS,
+            config={"code": "from os import path\npath.join('a', 'b')"},
+        ),
+        TestCase(
+            name="ignores relative from-import matching stdlib name",
+            expected_status=SUCCESS,
+            config={"code": "from .os import system\nsystem()"},
+        ),
+        TestCase(
+            name="function parameter shadows outer module alias",
+            expected_status=SUCCESS,
+            config={
+                "code": "import subprocess as runner\ndef train(runner):\n    return runner.run()"
+            },
+        ),
+        TestCase(
+            name="function-local alias does not leak to outer scope",
+            expected_status=SUCCESS,
+            config={"code": "def helper():\n    import subprocess as sp\nsp.run()"},
+        ),
+        TestCase(
+            name="later plain import overrides earlier alias on same name",
+            expected_status=FAILED,
+            config={"code": "import subprocess as os\nimport os\nos.system('id')"},
+            expected_output="os.system",
+        ),
+        TestCase(
+            name="detects wildcard from os import *",
+            expected_status=FAILED,
+            config={"code": "from os import *\nsystem('id')"},
+            expected_output="from os import *",
+        ),
+        TestCase(
+            name="detects wildcard from subprocess import *",
+            expected_status=FAILED,
+            config={"code": "from subprocess import *\nPopen(['id'])"},
+            expected_output="from subprocess import *",
+        ),
+        TestCase(
+            name="from-import shadows earlier module alias on same local name",
+            expected_status=SUCCESS,
+            config={
+                "code": (
+                    "import subprocess as runner\n"
+                    "from asyncio import runners as runner\n"
+                    "runner.run()"
+                )
+            },
+        ),
+        TestCase(
+            name="class-body import does not overwrite enclosing alias",
+            expected_status=FAILED,
+            config={
+                "code": ("import os\nclass Settings:\n    import subprocess as os\nos.system('id')")
+            },
+            expected_output="os.system",
+        ),
+        TestCase(
+            name="class-body alias is not inherited by method scope",
+            expected_status=SUCCESS,
+            config={
+                "code": (
+                    "class Settings:\n"
+                    "    import subprocess as runner\n"
+                    "    def start(self, obj):\n"
+                    "        return runner.run()"
+                )
+            },
+        ),
+        TestCase(
+            name="function default expression evaluates in enclosing scope",
+            expected_status=FAILED,
+            config={
+                "code": ("import os as runner\ndef train(runner=runner.system('id')):\n    pass")
+            },
+            expected_output="os.system",
+        ),
+        TestCase(
+            name="conditional alias rebinding preserves canonical module check",
+            expected_status=FAILED,
+            config={"code": ("import os\nif False:\n    import subprocess as os\nos.system('id')")},
+            expected_output="os.system",
+        ),
     ],
 )
 def test_is_safe_python_code(test_case):
