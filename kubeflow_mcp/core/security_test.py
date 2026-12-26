@@ -495,6 +495,63 @@ def test_validate_training_bounds(test_case):
             config={"code": "import subprocess as os\nimport os\nos.system('id')"},
             expected_output="os.system",
         ),
+        TestCase(
+            name="detects wildcard from os import *",
+            expected_status=FAILED,
+            config={"code": "from os import *\nsystem('id')"},
+            expected_output="from os import *",
+        ),
+        TestCase(
+            name="detects wildcard from subprocess import *",
+            expected_status=FAILED,
+            config={"code": "from subprocess import *\nPopen(['id'])"},
+            expected_output="from subprocess import *",
+        ),
+        TestCase(
+            name="from-import shadows earlier module alias on same local name",
+            expected_status=SUCCESS,
+            config={
+                "code": (
+                    "import subprocess as runner\n"
+                    "from asyncio import runners as runner\n"
+                    "runner.run()"
+                )
+            },
+        ),
+        TestCase(
+            name="class-body import does not overwrite enclosing alias",
+            expected_status=FAILED,
+            config={
+                "code": ("import os\nclass Settings:\n    import subprocess as os\nos.system('id')")
+            },
+            expected_output="os.system",
+        ),
+        TestCase(
+            name="class-body alias is not inherited by method scope",
+            expected_status=SUCCESS,
+            config={
+                "code": (
+                    "class Settings:\n"
+                    "    import subprocess as runner\n"
+                    "    def start(self, obj):\n"
+                    "        return runner.run()"
+                )
+            },
+        ),
+        TestCase(
+            name="function default expression evaluates in enclosing scope",
+            expected_status=FAILED,
+            config={
+                "code": ("import os as runner\ndef train(runner=runner.system('id')):\n    pass")
+            },
+            expected_output="os.system",
+        ),
+        TestCase(
+            name="conditional alias rebinding preserves canonical module check",
+            expected_status=FAILED,
+            config={"code": ("import os\nif False:\n    import subprocess as os\nos.system('id')")},
+            expected_output="os.system",
+        ),
     ],
 )
 def test_is_safe_python_code(test_case):
