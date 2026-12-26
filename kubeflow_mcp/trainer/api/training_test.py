@@ -961,6 +961,41 @@ def test_make_train_func_syntax_error():
         _make_train_func("def broken(:\n    pass")
 
 
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            # The docstring only quotes the import.
+            '"""\nfrom __future__ import annotations\n"""\n'
+            "from __future__ import (\n    annotations,\n); import os\n"
+            "def load(path: Later): ...\n"
+            "print(load.__annotations__, os.curdir)",
+            "{'path': 'Later'} .\n",
+        ),
+        ("from __future__ import annotations", ""),
+    ],
+)
+def test_make_train_func_keeps_future_imports(script, expected, capsys):
+    """The pod runs inspect.getsource(func), so the imports have to be at the top of it."""
+    source = inspect.getsource(_make_train_func(script))
+
+    # dont_inherit: this file has a __future__ import of its own.
+    exec(compile(f"{source}\ntrain()", "<job>", "exec", dont_inherit=True), {})  # noqa: S102
+
+    assert capsys.readouterr().out == expected
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_star_import_is_refused_before_the_preview(confirmed):
+    script = "try:\n    from math import *\nexcept ImportError:\n    pass"
+    with patch(PATCH_CLIENT) as mock_client:
+        result = run_custom_training(script=script, confirmed=confirmed)
+
+    assert result["error_code"] == VALIDATION_ERROR
+    assert "line 2: 'from math import *'" in result["error"]
+    mock_client.assert_not_called()
+
+
 def test_make_train_func_args_appear_as_params():
     func = _make_train_func("print(lr)", func_args={"lr": 0.001, "epochs": 5})
     source = inspect.getsource(func)
