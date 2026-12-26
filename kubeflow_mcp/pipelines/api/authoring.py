@@ -108,6 +108,8 @@ def _preview(
         f"Will compile the pipeline code and {action} in namespace '{ns}'. Review the "
         "components, their images and the parameters, then set confirmed=True."
     )
+    if any(c.get("pip_index_urls") or c.get("pip_trusted_hosts") for c in summary.components):
+        message += " Components override pip_index_urls or pip_trusted_hosts (see components)."
     if summary.safety_warnings:
         message += (
             " The code safety scan flagged patterns (see safety_warnings); submission is "
