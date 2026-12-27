@@ -166,6 +166,26 @@ class TestFineTuneConfirmed:
     @patch(PATCH_GPU_CHECK, return_value=None)
     @patch(PATCH_NS_CHECK, return_value=None)
     @patch(PATCH_CLIENT)
+    def test_service_account_reaches_initializers(self, mock_client_fn, _ns, _gpu):
+        mock_client_fn.return_value.train.return_value = "train-job"
+        result = fine_tune(
+            model="s3://models/llama",
+            dataset="s3://data/alpaca",
+            runtime="torchtune-llama",
+            service_account_name="s3-reader",
+            confirmed=True,
+        )
+        assert result["success"] is True
+        specs = _pod_specs(mock_client_fn.return_value.train.call_args.kwargs["options"])
+        assert {name: spec.service_account_name for name, spec in specs.items()} == {
+            "node": "s3-reader",
+            "dataset-initializer": "s3-reader",
+            "model-initializer": "s3-reader",
+        }
+
+    @patch(PATCH_GPU_CHECK, return_value=None)
+    @patch(PATCH_NS_CHECK, return_value=None)
+    @patch(PATCH_CLIENT)
     def test_dataset_parameter_handling(self, mock_client_fn, _ns, _gpu):
         mock_client = MagicMock()
         mock_client.train.return_value = "train-job"
@@ -1204,6 +1224,54 @@ class TestBuildRuntimePatch:
         for name in ("dataset-initializer", "model-initializer"):
             assert specs[name].volumes == _VOLUMES
             assert [(c.name, c.volume_mounts) for c in specs[name].containers] == [(name, _MOUNTS)]
+
+    def test_initializers_get_identity_pull_secrets_and_tolerations(self):
+        """Initializers read S3 and pull images themselves, before the node pod starts."""
+        tolerations = [{"key": "gpu", "operator": "Exists"}]
+        pull_secrets = [{"name": "registry-creds"}]
+        affinity = {"podAntiAffinity": {}}
+        options = _build_runtime_patch(
+            node_selector={"gpu": "a100"},
+            affinity=affinity,
+            tolerations=tolerations,
+            service_account_name="s3-reader",
+            image_pull_secrets=pull_secrets,
+            has_initializers=True,
+        )
+
+        specs = _pod_specs(options)
+        assert list(specs) == ["node", "dataset-initializer", "model-initializer"]
+        for spec in specs.values():
+            assert spec.service_account_name == "s3-reader"
+            assert spec.image_pull_secrets == pull_secrets
+            assert spec.tolerations == tolerations
+        # GPU placement must not pin the CPU-only initializers to GPU nodes.
+        assert specs["node"].node_selector == {"gpu": "a100"}
+        assert specs["node"].affinity == affinity
+        for name in ("dataset-initializer", "model-initializer"):
+            assert specs[name].node_selector is None
+            assert specs[name].affinity is None
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            {"service_account_name": "s3-reader"},
+            {"image_pull_secrets": [{"name": "registry-creds"}]},
+            {"tolerations": [{"key": "gpu", "operator": "Exists"}]},
+        ],
+        ids=lambda field: next(iter(field)),
+    )
+    def test_each_field_alone_reaches_initializers(self, field):
+        specs = _pod_specs(_build_runtime_patch(**field, has_initializers=True))
+
+        ((name, value),) = field.items()
+        for job in ("dataset-initializer", "model-initializer"):
+            assert getattr(specs[job], name) == value
+
+    def test_node_placement_alone_does_not_patch_initializers(self):
+        options = _build_runtime_patch(node_selector={"gpu": "a100"}, has_initializers=True)
+
+        assert list(_pod_specs(options)) == ["node"]
 
     def test_initializers_not_patched_without_has_initializers(self):
         options = _build_runtime_patch(volumes=_VOLUMES, volume_mounts=_MOUNTS)
