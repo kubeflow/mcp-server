@@ -605,6 +605,12 @@ def estimate_resources(
         {"data": {"params_billions": 2.0, "gpu_memory_required": "8GB", ...}}
     """
     try:
+        for field, value in (("num_workers", num_workers), ("batch_size", batch_size)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                return ToolError(
+                    error=f"{field} must be an integer, got {value!r}",
+                    error_code=ErrorCode.VALIDATION_ERROR,
+                ).model_dump()
         if num_workers < 1 or num_workers > 100:
             return ToolError(
                 error=f"num_workers must be between 1 and 100, got {num_workers}",

@@ -1233,3 +1233,16 @@ def test_pre_flight_propagates_failed_checks(step: int, code: str) -> None:
             later.assert_not_called()
     assert result == error
     assert "_meta" not in _inject_meta(result, "pre_flight")
+
+
+@pytest.mark.parametrize("field", ["num_workers", "batch_size"])
+@pytest.mark.parametrize("value", [True, 1.5, "2", None])
+def test_estimate_requires_integer_counts(field: str, value: Any) -> None:
+    with patch(
+        "kubeflow_mcp.trainer.api.planning._get_model_info_from_hf",
+        return_value={"params": 8_000_000_000},
+    ) as lookup:
+        result = estimate_resources("org/model", **{field: value})
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert field in result["error"]
+    lookup.assert_not_called()
