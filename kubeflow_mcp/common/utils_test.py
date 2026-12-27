@@ -275,6 +275,9 @@ class TestOneClusterPerServer:
         monkeypatch.setenv("KUBECONFIG", str(path))
         # The Spark SDK and list_kube_config_contexts() default to this constant.
         monkeypatch.setattr(kube_config, "KUBE_CONFIG_DEFAULT_LOCATION", str(path))
+        monkeypatch.setattr(
+            "kubeflow_mcp.common.utils._SA_NAMESPACE_PATH", str(tmp_path / "not-in-a-pod")
+        )
         return path
 
     def test_switching_context_does_not_move_later_clients(self, kubeconfig: Path) -> None:
@@ -287,6 +290,17 @@ class TestOneClusterPerServer:
         assert _host(default_client.backend.custom_api) == "https://dev.example"
         assert _host(scoped_client.backend.custom_api) == "https://dev.example"
         assert scoped_client.backend.namespace == "team-a"
+
+    def test_replacing_the_kubeconfig_under_the_same_context_name(self, kubeconfig: Path) -> None:
+        """k3s, for one, names every context ``default``."""
+        get_custom_objects_api()
+
+        text = kubeconfig.read_text(encoding="utf-8")
+        kubeconfig.write_text(text.replace("dev.example", "other.example"), encoding="utf-8")
+
+        client = get_trainer_client_for_namespace("team-a")
+        assert _host(client.backend.custom_api) == "https://dev.example"
+        assert _host(client.backend.core_api) == "https://dev.example"
 
     def test_delete_checks_ownership_and_deletes_on_one_cluster(self, kubeconfig: Path) -> None:
         """The ownership check and the delete go through different clients."""
@@ -326,6 +340,32 @@ class TestOneClusterPerServer:
         client = get_spark_client_for_namespace("team-a")
 
         assert _host(client.backend.custom_api) == "https://dev.example"
+
+    def test_pipelines_endpoint_and_namespace_stay_with_the_cluster(
+        self, kubeconfig: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The KFP SDK would look the endpoint up from current-context."""
+        pytest.importorskip("kfp")
+        from kfp.kubeflow_client.backends.kubernetes import KubernetesBackend
+        from kfp.kubeflow_client.backends.kubernetes.utils import discover_host
+
+        for var in (
+            PIPELINES_URL_ENV,
+            PIPELINES_TOKEN_ENV,
+            PIPELINES_NAMESPACE_ENV,
+            "KF_PIPELINES_ENDPOINT",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        dev_endpoint = discover_host("kubeflow").rstrip("/")
+        assert dev_endpoint.startswith("https://dev.example/")
+        get_custom_objects_api()
+
+        _write_kubeconfig(kubeconfig, "prod")
+        with patch.object(KubernetesBackend, "verify_backend"):
+            client = get_pipelines_client(get_pipelines_effective_namespace(None))
+
+        assert client._backend.api_config.host == dev_endpoint
+        assert client._backend.namespace == "dev-ns"
 
     def test_kubeconfig_inside_a_pod_is_used_by_the_sdk_too(self, kubeconfig: Path) -> None:
         """The SDK prefers the ServiceAccount in a pod, _get_api_client() the kubeconfig."""
@@ -495,6 +535,14 @@ class TestGetTrainerEffectiveNamespace:
 
 
 class TestGetTrainerClientForNamespace:
+    @pytest.fixture(autouse=True)
+    def _kubeconfig(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+        _write_kubeconfig(tmp_path / "config", "dev")
+        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "config"))
+        reset_clients()
+        yield
+        reset_clients()
+
     @patch(PATCH_TRAINER_CLIENT)
     def test_none_returns_singleton(self, mock_trainer):
         sentinel = MagicMock(name="singleton")
@@ -532,7 +580,7 @@ class TestGetTrainerClientForNamespace:
 
 class TestPipelinesClient:
     @pytest.fixture
-    def fake_sdk(self, monkeypatch):
+    def fake_sdk(self, monkeypatch, tmp_path):
         """A stand-in ``kubeflow.pipelines`` so the factory runs without kfp."""
         sdk = ModuleType("kubeflow.pipelines")
         sdk.KubernetesBackendConfig = lambda **kwargs: SimpleNamespace(**kwargs)
@@ -540,6 +588,8 @@ class TestPipelinesClient:
         monkeypatch.setitem(sys.modules, "kubeflow.pipelines", sdk)
         for var in (PIPELINES_URL_ENV, PIPELINES_TOKEN_ENV, PIPELINES_NAMESPACE_ENV):
             monkeypatch.delenv(var, raising=False)
+        monkeypatch.delenv("KF_PIPELINES_ENDPOINT", raising=False)
+        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "missing"))
         reset_clients()
         yield sdk
         reset_clients()
@@ -558,6 +608,22 @@ class TestPipelinesClient:
 
         assert config.base_url == "https://kfp.example.com"
         assert config.user_token == "secret"
+
+    @pytest.mark.parametrize("found_first", ["KF_PIPELINES_ENDPOINT", "in-cluster service"])
+    def test_sdk_lookup_is_kept_when_it_does_not_reach_the_kubeconfig(
+        self, fake_sdk: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, found_first: str
+    ) -> None:
+        kubeconfig = tmp_path / "config"
+        _write_kubeconfig(kubeconfig, "dev")
+        monkeypatch.setenv("KUBECONFIG", str(kubeconfig))
+        if found_first == "KF_PIPELINES_ENDPOINT":
+            monkeypatch.setenv(found_first, "https://kfp.example.com")
+        else:
+            sa_namespace = tmp_path / "namespace"
+            sa_namespace.write_text("pod-ns", encoding="utf-8")
+            monkeypatch.setattr("kubeflow_mcp.common.utils._SA_NAMESPACE_PATH", str(sa_namespace))
+
+        assert get_pipelines_client("team-a").base_url is None
 
     def test_cached_per_namespace_and_cleared_by_reset(self, fake_sdk):
         assert get_pipelines_client("a") is get_pipelines_client("a")

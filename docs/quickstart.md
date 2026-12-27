@@ -281,8 +281,12 @@ sends a loopback `Host` header.
 
 The server does not manage kubeconfig files. Use `kubectl config use-context` to switch clusters
 before starting the server locally. The server picks the context on its first cluster call and keeps
-it, so switching contexts while it runs has no effect until you restart it. A kubeconfig found inside
-a pod is used instead of the ServiceAccount.
+it until you restart it. One exception: outside the cluster, connecting to a Spark session runs
+`kubectl port-forward`, which always uses the current context. Switch back to the server's context
+before calling `create_spark_session`.
+
+A kubeconfig found inside a pod is used instead of the ServiceAccount, except to find the Kubeflow
+Pipelines API. Pipelines uses the pod's own cluster unless you set `KUBEFLOW_MCP_PIPELINES_URL`.
 
 ### Minimum RBAC
 

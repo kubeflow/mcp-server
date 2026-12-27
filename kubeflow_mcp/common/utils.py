@@ -90,14 +90,16 @@ def _get_kube_target() -> _KubeTarget:
 
 
 def _trainer_backend_config(namespace: str | None = None) -> "KubernetesBackendConfig":
-    """Trainer SDK config for the server's cluster, scoped to *namespace* or its default."""
+    """Trainer SDK config for the server's cluster, scoped to *namespace* or its default.
+
+    The loaded configuration is shared, not the file and context name. The SDK would read
+    the file again for each client, and it may have been replaced under the same name.
+    """
     from kubeflow.common.types import KubernetesBackendConfig
 
-    target = _get_kube_target()
     return KubernetesBackendConfig(
-        namespace=namespace or target.namespace,
-        config_file=target.config_file,
-        context=target.context,
+        namespace=namespace or _get_kube_target().namespace,
+        client_configuration=_get_api_client().configuration,
     )
 
 
@@ -277,6 +279,23 @@ def get_pipelines_effective_namespace(namespace: str | None = None) -> str:
     return get_default_kubeconfig_namespace()
 
 
+def _pipelines_base_url() -> str | None:
+    """KFP endpoint on the server's cluster, or ``None`` to let the SDK find it.
+
+    The SDK tries ``KF_PIPELINES_ENDPOINT``, then the in-cluster service, then the
+    kubeconfig's current context. Only that last step can leave the server's cluster,
+    so it is the only one replaced here, with the same path the SDK would use.
+    """
+    if url := os.environ.get(PIPELINES_URL_ENV):
+        return url
+    if os.environ.get("KF_PIPELINES_ENDPOINT") or os.path.isfile(_SA_NAMESPACE_PATH):
+        return None
+    if not _get_kube_target().context:
+        return None
+    host = _get_api_client().configuration.host.rstrip("/")
+    return f"{host}/api/v1/namespaces/kubeflow/services/ml-pipeline:http/proxy"
+
+
 def get_pipelines_client(namespace: str) -> Any:
     """Return a ``PipelinesClient`` bound to *namespace*.
 
@@ -290,7 +309,7 @@ def get_pipelines_client(namespace: str) -> Any:
         from kubeflow.pipelines import KubernetesBackendConfig, PipelinesClient
 
         config = KubernetesBackendConfig(
-            base_url=os.environ.get(PIPELINES_URL_ENV) or None,
+            base_url=_pipelines_base_url(),
             user_token=os.environ.get(PIPELINES_TOKEN_ENV) or None,
             namespace=namespace,
         )
