@@ -522,6 +522,18 @@ class TestRealCompile:
         assert text.startswith("# PIPELINE DEFINITION\n# Name: churn-prediction\n")
         assert compiled.documents[0]["pipelineInfo"]["name"] == "churn-prediction"
 
+    def test_compile_error_has_no_base_image_warning(self, tmp_path) -> None:
+        code = (
+            "from kfp import dsl\n\n@dsl.component\ndef train(epochs: int) -> str:\n"
+            '    return "ok"\n\n@dsl.pipeline(name="demo")\ndef demo():\n    train(epoch=3)\n'
+        )
+        compiled, err = compile_pipeline_code(code, str(tmp_path))
+
+        assert compiled is None
+        assert err.error.startswith("The pipeline failed to compile: line 9: TypeError")
+        assert "FutureWarning" not in err.error
+        assert str(tmp_path) not in err.error
+
     def test_platform_document_is_kept(self, tmp_path):
         code = _pipeline(
             "t = step(x=n)\nkubernetes.use_secret_as_env(t, secret_name='s', secret_key_to_env={'k': 'K'})"

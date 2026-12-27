@@ -28,6 +28,7 @@ import importlib.util
 import os
 import sys
 import traceback
+import warnings
 
 EXIT_OK = 0
 EXIT_PIPELINE_ERROR = 2
@@ -87,6 +88,9 @@ def main(argv: list[str]) -> int:
         return EXIT_PIPELINE_ERROR
     source = os.path.normcase(os.path.abspath(argv[1]))
     output = argv[2]
+    # Warnings (kfp's base_image FutureWarning) would land in stderr, which the caller
+    # returns as the error, burying the real one.
+    warnings.simplefilter("ignore")
 
     try:
         from kfp import compiler
