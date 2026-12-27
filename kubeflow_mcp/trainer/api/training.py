@@ -797,12 +797,20 @@ def _build_runtime_patch(
             ),
         ]
 
-        if has_initializers and (volumes or volume_mounts):
+        # Initializers pull their own images and read the model and dataset with their own
+        # identity. node_selector and affinity describe the GPU node, so they stay on it.
+        init_fields: dict[str, Any] = {
+            "tolerations": tolerations,
+            "volumes": volumes,
+            "service_account_name": service_account_name,
+            "image_pull_secrets": image_pull_secrets,
+        }
+        if has_initializers and (volume_mounts or any(init_fields.values())):
             for init_name in ("dataset-initializer", "model-initializer"):
                 init_containers = None
                 if volume_mounts:
                     init_containers = [ContainerPatch(name=init_name, volume_mounts=volume_mounts)]
-                init_pod_spec = PodSpecPatch(volumes=volumes, containers=init_containers)
+                init_pod_spec = PodSpecPatch(containers=init_containers, **init_fields)
                 replicated_jobs.append(
                     ReplicatedJobPatch(
                         name=init_name,
@@ -1198,14 +1206,17 @@ def fine_tune(
         s3_region: S3 region.
         s3_role_arn: IAM role ARN for S3 access.
         node_selector: K8s node selector (e.g., ``{"gpu-type": "a100"}``).
-        tolerations: K8s tolerations for tainted nodes.
+        tolerations: K8s tolerations for tainted nodes. Also applied to the initializers,
+            replacing any the runtime sets on them.
         volumes: Kubernetes camelCase dictionaries, each with ``name`` and one source
             (e.g., ``persistentVolumeClaim`` with ``claimName``, or ``emptyDir``).
         volume_mounts: Kubernetes camelCase dictionaries, each with ``name`` and an
             absolute ``mountPath``.
         affinity: K8s pod affinity/anti-affinity rules.
-        service_account_name: K8s service account for the training pod.
-        image_pull_secrets: K8s image pull secrets.
+        service_account_name: K8s service account for the training and initializer pods,
+            replacing any the runtime sets. It needs access to ``s3://`` sources when
+            no S3 keys are given.
+        image_pull_secrets: K8s image pull secrets. Also applied to initializers.
         labels: Extra labels to apply to the TrainJob.
         annotations: Extra annotations to apply to the TrainJob.
         confirmed: Set ``True`` to submit job. ``False`` returns preview only.

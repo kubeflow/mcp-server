@@ -113,7 +113,7 @@ SCC (Security Context Constraints) cannot be changed via MCP tools. Instead of e
 ]
 ```
 
-For `fine_tune()`, these volumes apply to ALL replicated jobs (node, dataset-initializer, model-initializer).
+For `fine_tune()`, these volumes apply to ALL replicated jobs (node, dataset-initializer, model-initializer). So do `tolerations`, `service_account_name` and `image_pull_secrets`; `node_selector` and `affinity` apply to the node job only.
 
 **2. Non-root UID issues** — avoid commands that assume root. In scripts:
 - Write outputs to `/tmp` instead of `/root` or `/home`
