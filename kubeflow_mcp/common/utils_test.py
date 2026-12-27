@@ -333,6 +333,19 @@ class TestOneClusterPerServer:
         assert get_default_kubeconfig_namespace() == "dev-ns"
         assert get_trainer_effective_namespace(None) == "dev-ns"
 
+    def test_namespace_lookup_also_keeps_the_cluster(self, kubeconfig: Path) -> None:
+        """The first call may only need the namespace, and connect to nothing."""
+        assert get_default_kubeconfig_namespace() == "dev-ns"
+
+        text = kubeconfig.read_text(encoding="utf-8")
+        text = text.replace("dev.example", "other.example").replace("dev-ns", "other-ns")
+        kubeconfig.write_text(text, encoding="utf-8")
+
+        client = get_trainer_client_for_namespace(None)
+        assert client.backend.namespace == "dev-ns"
+        assert _host(client.backend.custom_api) == "https://dev.example"
+        assert _host(get_custom_objects_api()) == "https://dev.example"
+
     def test_spark_client_follows_the_same_context(self, kubeconfig: Path) -> None:
         pytest.importorskip("kubeflow.spark")
         get_custom_objects_api()

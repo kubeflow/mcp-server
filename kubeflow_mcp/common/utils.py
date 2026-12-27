@@ -47,9 +47,9 @@ K8S_WRITE_TIMEOUT = 30
 class _KubeTarget(NamedTuple):
     """The kubeconfig context to connect with; all ``None`` for the in-cluster config."""
 
-    config_file: str | None = None
     context: str | None = None
     namespace: str | None = None
+    configuration: "k8s_client.Configuration | None" = None
 
 
 _kube_target: _KubeTarget | None = None
@@ -63,8 +63,10 @@ def _get_kube_target() -> _KubeTarget:
     per namespace, and each loads the kubeconfig itself. If they read
     ``current-context`` on their own, switching it while the server runs would
     leave one tool call checking ownership on one cluster and deleting on another.
+    The connection settings are loaded here too, so that they and the namespace come
+    from the same version of the file.
     """
-    from kubernetes import config
+    from kubernetes import client, config
 
     global _kube_target
     with _kube_target_lock:
@@ -78,7 +80,9 @@ def _get_kube_target() -> _KubeTarget:
             _, active = config.list_kube_config_contexts(config_file=paths)
             # "default" is the kubectl convention for a context without a namespace.
             namespace = active["context"].get("namespace") or "default"
-            _kube_target = _KubeTarget(paths, active["name"], str(namespace))
+            config.load_kube_config(config_file=paths, context=active["name"])
+            configuration = client.Configuration.get_default_copy()
+            _kube_target = _KubeTarget(active["name"], str(namespace), configuration)
             logger.info("Using kubeconfig context %s", active["name"])
         elif os.path.isfile(_SA_NAMESPACE_PATH):
             _kube_target = _KubeTarget()
@@ -114,12 +118,10 @@ def _get_api_client() -> "k8s_client.ApiClient":
 
     # Not config.load_config(): it print()s its in-cluster fallback notice to
     # stdout, the MCP wire under the stdio transport.
-    target = _get_kube_target()
-    if target.config_file:
-        config.load_kube_config(config_file=target.config_file, context=target.context)
-    else:
+    configuration = _get_kube_target().configuration
+    if configuration is None:
         config.load_incluster_config()
-    configuration = client.Configuration.get_default_copy()
+        configuration = client.Configuration.get_default_copy()
     configuration.retries = 1
     configuration.socket_options = None  # rely on OS defaults
     configuration.connect_timeout = K8S_TIMEOUT
