@@ -37,6 +37,9 @@ from kubeflow_mcp.trainer.constants import (
 
 logger = logging.getLogger(__name__)
 
+# Condition Kubernetes sets when it is about to terminate a pod (preemption, eviction, ...).
+_DISRUPTION_TARGET = "DisruptionTarget"
+
 
 def _container_details(container: V1ContainerStatus) -> dict[str, Any]:
     details = {
@@ -78,7 +81,8 @@ def _pod_details(pod: V1Pod) -> dict[str, Any]:
             "message": _redact_text(condition.message or "")[:MAX_DIAGNOSTIC_MESSAGE_CHARS],
         }
         for condition in (status.conditions or [])
-        if condition.status != "True"
+        # Most conditions are healthy when True; DisruptionTarget is the opposite.
+        if condition.status != "True" or condition.type == _DISRUPTION_TARGET
     ]
     return {
         "name": pod.metadata.name,
@@ -91,8 +95,27 @@ def _pod_details(pod: V1Pod) -> dict[str, Any]:
     }
 
 
-def _pod_blocking_reasons(pod: dict[str, Any]) -> list[str]:
-    reasons = [
+def _disruption_reason(pod: V1Pod) -> str | None:
+    """Why Kubernetes itself stopped the pod, e.g. ``Evicted``; None when it did not.
+
+    An evicted pod has both a status reason and a DisruptionTarget condition, so
+    only the status reason, which is more specific, is reported.
+    """
+    status = pod.status
+    if status.phase == "Succeeded":
+        return None
+    if status.reason:
+        message = _redact_text(status.message or "")[:MAX_DIAGNOSTIC_MESSAGE_CHARS]
+        return f"{status.reason} ({message})" if message else status.reason
+    for condition in status.conditions or []:
+        if condition.type == _DISRUPTION_TARGET and condition.status == "True":
+            return condition.reason or condition.type
+    return None
+
+
+def _pod_blocking_reasons(pod: dict[str, Any], disruption: str | None = None) -> list[str]:
+    reasons = [f"{pod['name']}: {disruption}"] if disruption else []
+    reasons += [
         f"{pod['name']}: {condition['reason'] or condition['type']}"
         for condition in pod["conditions"]
         if condition["type"] == "PodScheduled"
@@ -174,7 +197,7 @@ def get_training_pod_diagnostics(name: str, namespace: str | None) -> dict[str, 
                 continue
             seen_steps.add(step)
             detail = _pod_details(pod)
-            diagnostics.append((detail, _pod_blocking_reasons(detail)))
+            diagnostics.append((detail, _pod_blocking_reasons(detail, _disruption_reason(pod))))
         # Keep blockers visible before applying the response cap; prefer active attempts on ties.
         diagnostics.sort(
             key=lambda item: (not item[1], item[0]["phase"] in ("Succeeded", "Failed"))
