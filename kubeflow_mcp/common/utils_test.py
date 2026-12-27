@@ -53,6 +53,7 @@ from kubeflow_mcp.common.utils import (
     get_training_job_status,
     reset_clients,
 )
+from kubeflow_mcp.spark.api.sessions import delete_spark_session
 from kubeflow_mcp.trainer.api.lifecycle import delete_training_job
 
 PATCH_CUSTOM_API = "kubeflow_mcp.common.utils.get_custom_objects_api"
@@ -340,6 +341,37 @@ class TestOneClusterPerServer:
         client = get_spark_client_for_namespace("team-a")
 
         assert _host(client.backend.custom_api) == "https://dev.example"
+
+    def test_spark_delete_stays_on_one_cluster_if_the_kubeconfig_is_replaced(
+        self, kubeconfig: Path
+    ) -> None:
+        """The Spark SDK reads the file again, so the context name alone isn't enough."""
+        pytest.importorskip("kubeflow.spark")
+        calls: list[tuple[str, str]] = []
+
+        def get(api: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append(("get", _host(api)))
+            return {"metadata": {"labels": {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE}}}
+
+        def delete(api: Any, *args: Any, **kwargs: Any) -> MagicMock:
+            calls.append(("delete", _host(api)))
+            return MagicMock()
+
+        get_custom_objects_api()
+        text = kubeconfig.read_text(encoding="utf-8")
+        kubeconfig.write_text(text.replace("dev.example", "other.example"), encoding="utf-8")
+        with (
+            patch.object(CustomObjectsApi, "get_namespaced_custom_object", get),
+            patch.object(CustomObjectsApi, "delete_namespaced_custom_object", delete),
+        ):
+            result = delete_spark_session("nightly", namespace="team-a", confirmed=True)
+
+        assert result["success"] is True
+        assert calls == [("get", "https://dev.example"), ("delete", "https://dev.example")]
+        # Fails if a new SDK version keeps an API client that the server doesn't replace.
+        backend = get_spark_client_for_namespace("team-a").backend
+        apis = {k: _host(v) for k, v in vars(backend).items() if hasattr(v, "api_client")}
+        assert apis == {"custom_api": "https://dev.example", "core_api": "https://dev.example"}
 
     def test_pipelines_endpoint_and_namespace_stay_with_the_cluster(
         self, kubeconfig: Path, monkeypatch: pytest.MonkeyPatch

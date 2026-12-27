@@ -539,21 +539,32 @@ def _import_spark_client() -> Any:
     return SparkClient
 
 
-def _spark_backend_config(namespace: str | None = None) -> "KubernetesBackendConfig":
-    """Spark SDK config for the server's cluster.
+def _new_spark_client(namespace: str | None = None) -> Any:
+    """Build a SparkClient on the server's cluster.
 
-    Only the context is passed: the Spark backend ignores it when ``config_file`` is set.
+    The Spark SDK can't take a loaded configuration, so it reads the kubeconfig again,
+    and the file may have been replaced under the same context name. Its API clients
+    are therefore swapped for ones that use the configuration the server loaded.
     """
     from kubeflow.common.types import KubernetesBackendConfig
+    from kubernetes import client as k8s_client
 
-    return KubernetesBackendConfig(namespace=namespace, context=_get_kube_target().context)
+    # No config_file: the Spark backend ignores the context when it is set.
+    spark_client = _import_spark_client()(
+        backend_config=KubernetesBackendConfig(
+            namespace=namespace, context=_get_kube_target().context
+        )
+    )
+    api_client = k8s_client.ApiClient(_get_api_client().configuration)
+    spark_client.backend.custom_api = k8s_client.CustomObjectsApi(api_client)
+    spark_client.backend.core_api = k8s_client.CoreV1Api(api_client)
+    return spark_client
 
 
 @lru_cache(maxsize=1)
 def get_spark_client() -> Any:
     """Get or create the SparkClient singleton (default kubeconfig namespace)."""
-    spark_client_cls = _import_spark_client()
-    return spark_client_cls(backend_config=_spark_backend_config())
+    return _new_spark_client()
 
 
 _spark_ns_client_cache: dict[str, Any] = {}
@@ -592,8 +603,7 @@ def get_spark_client_for_namespace(namespace: str | None = None) -> Any:
     with _spark_ns_client_lock:
         if namespace in _spark_ns_client_cache:
             return _spark_ns_client_cache[namespace]
-        spark_client_cls = _import_spark_client()
-        client = spark_client_cls(backend_config=_spark_backend_config(namespace))
+        client = _new_spark_client(namespace)
         if len(_spark_ns_client_cache) >= _NS_CLIENT_CACHE_MAX:
             oldest = next(iter(_spark_ns_client_cache))
             del _spark_ns_client_cache[oldest]
