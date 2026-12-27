@@ -269,6 +269,67 @@ def test_only_the_latest_attempt_of_each_step_contributes_diagnostics(
     assert "old-attempt" not in str(result)
 
 
+def _diagnose(pod: k8s.V1Pod) -> dict:
+    api = MagicMock()
+    api.list_namespaced_pod.return_value.items = [pod]
+    with patch("kubeflow_mcp.trainer.api.pod_diagnostics.get_core_v1_api", return_value=api):
+        return get_training_pod_diagnostics("trainer", "workloads")
+
+
+def _disruption(status: str = "True", reason: str = "PreemptionByScheduler") -> k8s.V1PodCondition:
+    return k8s.V1PodCondition(
+        type="DisruptionTarget", status=status, reason=reason, message="preempting for another pod"
+    )
+
+
+@pytest.mark.parametrize("reason", ["Evicted", "DeadlineExceeded"])
+def test_pod_status_reason_is_reported(reason: str) -> None:
+    result = _diagnose(_pod(phase="Failed", reason=reason, message="HF_TOKEN=private-token low"))
+    assert result["blocking_reasons"] == [f"trainer-node-0: {reason} (HF_TOKEN=*** low)"]
+
+
+@pytest.mark.parametrize("phase", ["Running", "Failed"])
+def test_disruption_target_condition_is_reported(phase: str) -> None:
+    result = _diagnose(_pod(phase=phase, conditions=[_disruption()]))
+    assert result["blocking_reasons"] == ["trainer-node-0: PreemptionByScheduler"]
+    assert result["pods"][0]["conditions"][0]["message"] == "preempting for another pod"
+
+
+def test_eviction_is_reported_once_and_before_the_lost_container() -> None:
+    """The kubelet sets both fields, and the container's own reason looks like an OOM kill."""
+    lost = k8s.V1ContainerStatus(
+        name="node",
+        image="trainer",
+        image_id="id",
+        ready=False,
+        restart_count=0,
+        state=k8s.V1ContainerState(
+            terminated=k8s.V1ContainerStateTerminated(
+                exit_code=137, reason="ContainerStatusUnknown"
+            )
+        ),
+    )
+    result = _diagnose(
+        _pod(
+            phase="Failed",
+            reason="Evicted",
+            message="low on memory",
+            conditions=[_disruption(reason="TerminationByKubelet")],
+            container_statuses=[lost],
+        )
+    )
+    assert result["blocking_reasons"] == [
+        "trainer-node-0: Evicted (low on memory)",
+        "trainer-node-0/node: ContainerStatusUnknown (exit 137)",
+    ]
+
+
+@pytest.mark.parametrize(("phase", "status"), [("Succeeded", "True"), ("Running", "False")])
+def test_disruption_that_did_not_stop_the_pod_is_not_a_blocker(phase: str, status: str) -> None:
+    result = _diagnose(_pod(phase=phase, conditions=[_disruption(status=status)]))
+    assert result["blocking_reasons"] == []
+
+
 def test_omitted_count_excludes_pods_whose_reasons_were_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -221,7 +221,8 @@ Use `get_training_job(name, namespace)` to inspect associated initializer and tr
 Diagnostics use the newest pod attempt per step; earlier failed retries do not block a healthy replacement.
 Normal `ContainerCreating` and `PodInitializing` states remain visible without being reported as blockers.
 `pods` includes readiness, restarts, container waiting/termination reasons and failed scheduling
-conditions; `blocking_reasons` highlights issues such as insufficient GPUs or CrashLoopBackOff.
+conditions; `blocking_reasons` highlights issues such as insufficient GPUs or CrashLoopBackOff,
+and says when Kubernetes stopped a pod itself (`Evicted`, `PreemptionByScheduler`, `DeadlineExceeded`).
 Pods with blockers take priority within the 16,000-character diagnostic budget;
 additional omitted blockers are summarized and `pods_truncated` indicates omitted details.
 If pod access fails, `pod_diagnostics_error` reports that diagnostics are unavailable.
