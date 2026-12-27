@@ -280,7 +280,9 @@ sends a loopback `Host` header.
 | In-cluster pod | ServiceAccount token at `/var/run/secrets/kubernetes.io/serviceaccount/` |
 
 The server does not manage kubeconfig files. Use `kubectl config use-context` to switch clusters
-before starting the server locally.
+before starting the server locally. The server picks the context on its first cluster call and keeps
+it, so switching contexts while it runs has no effect until you restart it. A kubeconfig found inside
+a pod is used instead of the ServiceAccount.
 
 ### Minimum RBAC
 

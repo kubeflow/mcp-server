@@ -18,10 +18,16 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Iterator
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
+from kubernetes.client import CustomObjectsApi
+from kubernetes.config import kube_config
 
 from kubeflow_mcp.common.utils import (
     MCP_MANAGED_LABEL,
@@ -39,6 +45,7 @@ from kubeflow_mcp.common.utils import (
     get_optimizer_effective_namespace,
     get_pipelines_client,
     get_pipelines_effective_namespace,
+    get_spark_client_for_namespace,
     get_spark_session_ownership,
     get_trainer_client_for_namespace,
     get_trainer_effective_namespace,
@@ -46,6 +53,7 @@ from kubeflow_mcp.common.utils import (
     get_training_job_status,
     reset_clients,
 )
+from kubeflow_mcp.trainer.api.lifecycle import delete_training_job
 
 PATCH_CUSTOM_API = "kubeflow_mcp.common.utils.get_custom_objects_api"
 PATCH_GET_API_CLIENT = "kubeflow_mcp.common.utils._get_api_client"
@@ -229,6 +237,129 @@ class TestResetClients:
         reset_clients()
 
 
+def _write_kubeconfig(path: Path, current: str) -> None:
+    """Write a kubeconfig with ``dev`` and ``prod`` contexts, each its own cluster."""
+    names = ("dev", "prod")
+    config = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": current,
+        "clusters": [{"name": n, "cluster": {"server": f"https://{n}.example"}} for n in names],
+        "users": [{"name": "me", "user": {"token": "t"}}],
+        "contexts": [
+            {"name": n, "context": {"cluster": n, "user": "me", "namespace": f"{n}-ns"}}
+            for n in names
+        ],
+    }
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+
+def _host(custom_api: Any) -> str:
+    return custom_api.api_client.configuration.host
+
+
+class TestOneClusterPerServer:
+    """Every client talks to the context chosen first, whatever current-context says later."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_clients(self) -> Iterator[None]:
+        reset_clients()
+        with patch("kubeflow.trainer.backends.kubernetes.backend.KubernetesBackend.verify_backend"):
+            yield
+        reset_clients()
+
+    @pytest.fixture
+    def kubeconfig(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        path = tmp_path / "config"
+        _write_kubeconfig(path, "dev")
+        monkeypatch.setenv("KUBECONFIG", str(path))
+        # The Spark SDK and list_kube_config_contexts() default to this constant.
+        monkeypatch.setattr(kube_config, "KUBE_CONFIG_DEFAULT_LOCATION", str(path))
+        return path
+
+    def test_switching_context_does_not_move_later_clients(self, kubeconfig: Path) -> None:
+        assert _host(get_custom_objects_api()) == "https://dev.example"
+
+        _write_kubeconfig(kubeconfig, "prod")
+
+        default_client = get_trainer_client_for_namespace(None)
+        scoped_client = get_trainer_client_for_namespace("team-a")
+        assert _host(default_client.backend.custom_api) == "https://dev.example"
+        assert _host(scoped_client.backend.custom_api) == "https://dev.example"
+        assert scoped_client.backend.namespace == "team-a"
+
+    def test_delete_checks_ownership_and_deletes_on_one_cluster(self, kubeconfig: Path) -> None:
+        """The ownership check and the delete go through different clients."""
+        calls: list[tuple[str, str]] = []
+
+        def get(api: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append(("get", _host(api)))
+            return {"metadata": {"labels": {MCP_MANAGED_LABEL: MCP_MANAGED_VALUE}}}
+
+        def delete(api: Any, *args: Any, **kwargs: Any) -> None:
+            calls.append(("delete", _host(api)))
+
+        get_custom_objects_api()
+        _write_kubeconfig(kubeconfig, "prod")
+        with (
+            patch.object(CustomObjectsApi, "get_namespaced_custom_object", get),
+            patch.object(CustomObjectsApi, "delete_namespaced_custom_object", delete),
+        ):
+            result = delete_training_job("nightly", namespace="team-a", confirmed=True)
+
+        assert result["success"] is True
+        assert calls == [("get", "https://dev.example"), ("delete", "https://dev.example")]
+
+    def test_default_namespace_stays_with_the_cluster(self, kubeconfig: Path) -> None:
+        assert get_default_kubeconfig_namespace() == "dev-ns"
+
+        _write_kubeconfig(kubeconfig, "prod")
+
+        assert get_default_kubeconfig_namespace() == "dev-ns"
+        assert get_trainer_effective_namespace(None) == "dev-ns"
+
+    def test_spark_client_follows_the_same_context(self, kubeconfig: Path) -> None:
+        pytest.importorskip("kubeflow.spark")
+        get_custom_objects_api()
+        _write_kubeconfig(kubeconfig, "prod")
+
+        client = get_spark_client_for_namespace("team-a")
+
+        assert _host(client.backend.custom_api) == "https://dev.example"
+
+    def test_kubeconfig_inside_a_pod_is_used_by_the_sdk_too(self, kubeconfig: Path) -> None:
+        """The SDK prefers the ServiceAccount in a pod, _get_api_client() the kubeconfig."""
+        with patch("kubeflow.common.utils.is_running_in_k8s", return_value=True):
+            client = get_trainer_client_for_namespace(None)
+
+        assert _host(client.backend.custom_api) == _host(get_custom_objects_api())
+        assert client.backend.namespace == "dev-ns"
+
+    def test_reset_clients_picks_up_the_new_context(self, kubeconfig: Path) -> None:
+        get_custom_objects_api()
+        _write_kubeconfig(kubeconfig, "prod")
+
+        reset_clients()
+
+        assert _host(get_custom_objects_api()) == "https://prod.example"
+        assert get_default_kubeconfig_namespace() == "prod-ns"
+
+    def test_kubeconfig_created_after_a_failed_call_is_found(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "later"
+        monkeypatch.setenv("KUBECONFIG", str(path))
+        monkeypatch.setattr(
+            "kubeflow_mcp.common.utils._SA_NAMESPACE_PATH", str(tmp_path / "missing")
+        )
+        with pytest.raises(RuntimeError, match="no kubeconfig found"):
+            get_default_kubeconfig_namespace()
+
+        _write_kubeconfig(path, "dev")
+
+        assert get_default_kubeconfig_namespace() == "dev-ns"
+
+
 class TestGetApiClientConfigLoading:
     def _load(self, monkeypatch, kubeconfig):
         if kubeconfig is None:
@@ -247,36 +378,36 @@ class TestGetApiClientConfigLoading:
 
     def test_single_kubeconfig_path(self, monkeypatch, tmp_path):
         kubeconfig = tmp_path / "config"
-        kubeconfig.touch()
+        _write_kubeconfig(kubeconfig, "dev")
         mock_kube, mock_incluster = self._load(monkeypatch, str(kubeconfig))
-        mock_kube.assert_called_once_with(config_file=str(kubeconfig))
+        mock_kube.assert_called_once_with(config_file=str(kubeconfig), context="dev")
         mock_incluster.assert_not_called()
 
     def test_kubeconfig_path_list(self, monkeypatch, tmp_path):
         """A KUBECONFIG list loads when any entry exists; the client merges the list."""
         existing = tmp_path / "b.yaml"
-        existing.touch()
+        _write_kubeconfig(existing, "dev")
         paths = os.pathsep.join([str(tmp_path / "missing.yaml"), str(existing)])
         mock_kube, mock_incluster = self._load(monkeypatch, paths)
-        mock_kube.assert_called_once_with(config_file=paths)
+        mock_kube.assert_called_once_with(config_file=paths, context="dev")
         mock_incluster.assert_not_called()
 
     def test_empty_kubeconfig_uses_default_location(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("USERPROFILE", str(tmp_path))  # expanduser on Windows
         (tmp_path / ".kube").mkdir()
-        (tmp_path / ".kube" / "config").touch()
+        _write_kubeconfig(tmp_path / ".kube" / "config", "dev")
         mock_kube, mock_incluster = self._load(monkeypatch, "")
-        mock_kube.assert_called_once_with(config_file="~/.kube/config")
+        mock_kube.assert_called_once_with(config_file="~/.kube/config", context="dev")
         mock_incluster.assert_not_called()
 
     def test_kubeconfig_read_at_call_time(self, monkeypatch, tmp_path):
         """KUBECONFIG set after import is honoured (KUBE_CONFIG_DEFAULT_LOCATION is not)."""
         kubeconfig = tmp_path / "late.yaml"
-        kubeconfig.touch()
+        _write_kubeconfig(kubeconfig, "dev")
         with patch("kubernetes.config.KUBE_CONFIG_DEFAULT_LOCATION", "/nonexistent/kubeconfig"):
             mock_kube, _ = self._load(monkeypatch, str(kubeconfig))
-        mock_kube.assert_called_once_with(config_file=str(kubeconfig))
+        mock_kube.assert_called_once_with(config_file=str(kubeconfig), context="dev")
 
     def test_in_cluster_fallback_does_not_write_to_stdout(self, monkeypatch, capsys):
         """The fallback notice must stay off stdout, which is the stdio transport's wire."""

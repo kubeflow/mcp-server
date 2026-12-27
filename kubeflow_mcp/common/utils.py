@@ -23,12 +23,13 @@ import logging
 import os
 import threading
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 # Import at module level to avoid import deadlocks when tools are called rapidly
 from kubeflow.trainer import TrainerClient
 
 if TYPE_CHECKING:
+    from kubeflow.common.types import KubernetesBackendConfig
     from kubernetes import client as k8s_client
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,63 @@ K8S_TIMEOUT = 5
 K8S_WRITE_TIMEOUT = 30
 
 
+class _KubeTarget(NamedTuple):
+    """The kubeconfig context to connect with; all ``None`` for the in-cluster config."""
+
+    config_file: str | None = None
+    context: str | None = None
+    namespace: str | None = None
+
+
+_kube_target: _KubeTarget | None = None
+_kube_target_lock = threading.Lock()
+
+
+def _get_kube_target() -> _KubeTarget:
+    """Choose the cluster on first use and keep it until ``reset_clients()``.
+
+    Every client must be built from this. The SDK clients are created lazily, one
+    per namespace, and each loads the kubeconfig itself. If they read
+    ``current-context`` on their own, switching it while the server runs would
+    leave one tool call checking ownership on one cluster and deleting on another.
+    """
+    from kubernetes import config
+
+    global _kube_target
+    with _kube_target_lock:
+        if _kube_target is not None:
+            return _kube_target
+        # KUBECONFIG is read here rather than via config.KUBE_CONFIG_DEFAULT_LOCATION,
+        # which is fixed at import time and treats a path list or an empty value as
+        # missing.
+        paths = os.getenv("KUBECONFIG") or "~/.kube/config"
+        if any(os.path.exists(os.path.expanduser(p)) for p in paths.split(os.pathsep) if p):
+            _, active = config.list_kube_config_contexts(config_file=paths)
+            # "default" is the kubectl convention for a context without a namespace.
+            namespace = active["context"].get("namespace") or "default"
+            _kube_target = _KubeTarget(paths, active["name"], str(namespace))
+            logger.info("Using kubeconfig context %s", active["name"])
+        elif os.path.isfile(_SA_NAMESPACE_PATH):
+            _kube_target = _KubeTarget()
+            logger.info("No kubeconfig at %s, using in-cluster config", paths)
+        else:
+            # Nothing to connect to yet. Not kept, so a kubeconfig created later is found.
+            return _KubeTarget()
+        return _kube_target
+
+
+def _trainer_backend_config(namespace: str | None = None) -> "KubernetesBackendConfig":
+    """Trainer SDK config for the server's cluster, scoped to *namespace* or its default."""
+    from kubeflow.common.types import KubernetesBackendConfig
+
+    target = _get_kube_target()
+    return KubernetesBackendConfig(
+        namespace=namespace or target.namespace,
+        config_file=target.config_file,
+        context=target.context,
+    )
+
+
 @lru_cache(maxsize=1)
 def _get_api_client() -> "k8s_client.ApiClient":
     """Create and cache a single ApiClient with strict timeouts.
@@ -53,14 +111,11 @@ def _get_api_client() -> "k8s_client.ApiClient":
     from kubernetes import client, config
 
     # Not config.load_config(): it print()s its in-cluster fallback notice to
-    # stdout, the MCP wire under the stdio transport. KUBECONFIG is read here
-    # rather than via config.KUBE_CONFIG_DEFAULT_LOCATION, which is fixed at
-    # import time and treats a path list or an empty value as missing.
-    paths = os.getenv("KUBECONFIG") or "~/.kube/config"
-    if any(os.path.exists(os.path.expanduser(p)) for p in paths.split(os.pathsep) if p):
-        config.load_kube_config(config_file=paths)
+    # stdout, the MCP wire under the stdio transport.
+    target = _get_kube_target()
+    if target.config_file:
+        config.load_kube_config(config_file=target.config_file, context=target.context)
     else:
-        logger.info("No kubeconfig at %s, using in-cluster config", paths)
         config.load_incluster_config()
     configuration = client.Configuration.get_default_copy()
     configuration.retries = 1
@@ -125,11 +180,8 @@ def get_trainer_custom_objects_api() -> "k8s_client.CustomObjectsApi":
 
 @lru_cache(maxsize=1)
 def get_trainer_client() -> TrainerClient:
-    """Get or create TrainerClient singleton.
-
-    Uses default KubernetesBackendConfig with current kubeconfig context.
-    """
-    return TrainerClient()
+    """Get or create TrainerClient singleton for the default namespace."""
+    return TrainerClient(backend_config=_trainer_backend_config())
 
 
 _ns_client_cache: dict[str, Any] = {}
@@ -149,9 +201,7 @@ def get_trainer_client_for_namespace(namespace: str | None = None) -> Any:
     with _ns_client_lock:
         if namespace in _ns_client_cache:
             return _ns_client_cache[namespace]
-        from kubeflow.common.types import KubernetesBackendConfig
-
-        client = TrainerClient(backend_config=KubernetesBackendConfig(namespace=namespace))
+        client = TrainerClient(backend_config=_trainer_backend_config(namespace))
         if len(_ns_client_cache) >= _NS_CLIENT_CACHE_MAX:
             oldest = next(iter(_ns_client_cache))
             del _ns_client_cache[oldest]
@@ -173,37 +223,24 @@ _SA_NAMESPACE_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 
 def get_default_kubeconfig_namespace() -> str:
-    """Return the active context namespace from kubeconfig without loading TrainerClient.
+    """Return the default namespace of the server's cluster without loading TrainerClient.
 
     Resolution order:
-    1. Active kubeconfig context namespace (honouring ``KUBECONFIG`` path lists).
+    1. Namespace of the kubeconfig context the server uses (honouring ``KUBECONFIG``
+       path lists), or ``"default"`` when that context has none.
     2. In-cluster ServiceAccount namespace file (``/var/run/secrets/.../namespace``).
-    3. ``"default"`` when a valid kubeconfig exists but has no namespace field.
 
     Genuine config-resolution failures (missing/corrupt kubeconfig *and* not in-cluster)
     are raised so ``resolve_namespace()`` can fail closed.
     """
-    from kubernetes import config
-
-    # Honour KUBECONFIG path lists, matching _get_api_client().
-    paths = os.getenv("KUBECONFIG") or "~/.kube/config"
-    kubeconfig_found = any(
-        os.path.exists(os.path.expanduser(p)) for p in paths.split(os.pathsep) if p
-    )
-
-    if kubeconfig_found:
-        try:
-            _, active_context = config.list_kube_config_contexts(config_file=paths)
-            if active_context and "context" in active_context:
-                ns = active_context["context"].get("namespace")
-                if ns:
-                    return str(ns)
-            # Kubeconfig exists but has no namespace field → "default" is the kubectl
-            # convention and safe when an allowlist is configured.
-            return "default"
-        except Exception:
-            # Corrupt / unreadable kubeconfig: fall through to in-cluster check.
-            pass
+    kubeconfig_invalid = False
+    try:
+        target = _get_kube_target()
+        if target.namespace:
+            return target.namespace
+    except Exception:
+        # Corrupt / unreadable kubeconfig: fall through to in-cluster check.
+        kubeconfig_invalid = True
 
     # In-cluster: read the projected ServiceAccount namespace file.
     if os.path.isfile(_SA_NAMESPACE_PATH):
@@ -215,7 +252,7 @@ def get_default_kubeconfig_namespace() -> str:
         except OSError:
             pass
 
-    if kubeconfig_found:
+    if kubeconfig_invalid:
         raise RuntimeError(
             "Cannot determine default namespace: kubeconfig is invalid and not running in-cluster"
         )
@@ -483,11 +520,21 @@ def _import_spark_client() -> Any:
     return SparkClient
 
 
+def _spark_backend_config(namespace: str | None = None) -> "KubernetesBackendConfig":
+    """Spark SDK config for the server's cluster.
+
+    Only the context is passed: the Spark backend ignores it when ``config_file`` is set.
+    """
+    from kubeflow.common.types import KubernetesBackendConfig
+
+    return KubernetesBackendConfig(namespace=namespace, context=_get_kube_target().context)
+
+
 @lru_cache(maxsize=1)
 def get_spark_client() -> Any:
     """Get or create the SparkClient singleton (default kubeconfig namespace)."""
     spark_client_cls = _import_spark_client()
-    return spark_client_cls()
+    return spark_client_cls(backend_config=_spark_backend_config())
 
 
 _spark_ns_client_cache: dict[str, Any] = {}
@@ -527,9 +574,7 @@ def get_spark_client_for_namespace(namespace: str | None = None) -> Any:
         if namespace in _spark_ns_client_cache:
             return _spark_ns_client_cache[namespace]
         spark_client_cls = _import_spark_client()
-        from kubeflow.common.types import KubernetesBackendConfig
-
-        client = spark_client_cls(backend_config=KubernetesBackendConfig(namespace=namespace))
+        client = spark_client_cls(backend_config=_spark_backend_config(namespace))
         if len(_spark_ns_client_cache) >= _NS_CLIENT_CACHE_MAX:
             oldest = next(iter(_spark_ns_client_cache))
             del _spark_ns_client_cache[oldest]
@@ -539,6 +584,9 @@ def get_spark_client_for_namespace(namespace: str | None = None) -> Any:
 
 def reset_clients() -> None:
     """Reset all cached clients (for testing or kubeconfig rotation)."""
+    global _kube_target
+    with _kube_target_lock:
+        _kube_target = None
     get_trainer_client.cache_clear()
     get_spark_client.cache_clear()
     _get_api_client.cache_clear()

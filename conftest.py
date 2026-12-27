@@ -47,6 +47,16 @@ def _reset_circuit_breakers():
     reset_breakers()
 
 
+@pytest.fixture(autouse=True)
+def _reset_kube_target():
+    """Forget the kubeconfig context chosen by a previous test."""
+    from kubeflow_mcp.common import utils
+
+    utils._kube_target = None
+    yield
+    utils._kube_target = None
+
+
 @pytest.fixture
 def mock_env_vars():
     """Fixture to set and clean up environment variables."""
