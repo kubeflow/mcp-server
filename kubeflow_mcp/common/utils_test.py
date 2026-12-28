@@ -19,7 +19,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -380,9 +382,35 @@ class TestOneClusterPerServer:
         kubeconfig.write_text(good, encoding="utf-8")
         assert _host(get_custom_objects_api()) == "https://dev.example"
 
-    @pytest.mark.parametrize("replaced", [False, True])
+    def test_overlapping_first_calls_load_once(
+        self, kubeconfig: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A second load could fail and forget the context that the first one connected to."""
+        load_and_set = kube_config.KubeConfigLoader.load_and_set
+        loads: list[str] = []
+        second_load = threading.Event()
+
+        def overlapping_load(self: Any, configuration: Any) -> None:
+            loads.append(threading.current_thread().name)
+            if len(loads) > 1:
+                second_load.set()
+                raise ConfigException("login failed")
+            second_load.wait(timeout=0.5)
+            load_and_set(self, configuration)
+
+        monkeypatch.setattr(kube_config.KubeConfigLoader, "load_and_set", overlapping_load)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(get_custom_objects_api) for _ in range(2)]
+            hosts = [_host(call.result()) for call in calls]
+
+        assert hosts == ["https://dev.example"] * 2
+        assert len(loads) == 1
+        _write_kubeconfig(kubeconfig, "prod")
+        assert get_default_kubeconfig_namespace() == "dev-ns"
+
+    @pytest.mark.parametrize("replaced", ["", "by another", "by an empty file"])
     def test_refreshed_token_is_saved_unless_the_kubeconfig_was_replaced(
-        self, kubeconfig: Path, tmp_path: Path, replaced: bool
+        self, kubeconfig: Path, tmp_path: Path, replaced: str
     ) -> None:
         """The Kubernetes client saves a new token by writing back the whole file it read."""
         helper = tmp_path / "helper.py"
@@ -394,15 +422,17 @@ class TestOneClusterPerServer:
         kubeconfig.write_text(yaml.safe_dump(config), encoding="utf-8")
 
         get_default_kubeconfig_namespace()
-        if replaced:
+        if replaced == "by another":
             _write_kubeconfig(kubeconfig, "prod")
+        elif replaced:
+            kubeconfig.write_text("", encoding="utf-8")
         before = kubeconfig.read_text(encoding="utf-8")
         configuration = get_custom_objects_api().api_client.configuration
 
         assert configuration.api_key["authorization"] == "Bearer new-token"
         after = kubeconfig.read_text(encoding="utf-8")
-        assert (after == before) is replaced
-        assert ("new-token" in after) is not replaced
+        assert (after == before) is bool(replaced)
+        assert ("new-token" in after) is not bool(replaced)
 
     def test_spark_client_follows_the_same_context(self, kubeconfig: Path) -> None:
         pytest.importorskip("kubeflow.spark")

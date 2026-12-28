@@ -54,7 +54,8 @@ class _KubeTarget(NamedTuple):
 
 
 _kube_target: _KubeTarget | None = None
-_kube_target_lock = threading.Lock()
+# Reentrant, because loading the API client looks up the target.
+_kube_target_lock = threading.RLock()
 
 
 def _read_kubeconfig(paths: str) -> "KubeConfigLoader":
@@ -69,8 +70,14 @@ def _read_kubeconfig(paths: str) -> "KubeConfigLoader":
 
     def save_refreshed_token() -> None:
         # This writes back the whole file, so leave it alone if it was replaced.
-        if kube_config.KubeConfigMerger(paths).config_files == merger.config_saved:
+        try:
+            unchanged = kube_config.KubeConfigMerger(paths).config_files == merger.config_saved
+        except Exception:
+            unchanged = False
+        if unchanged:
             merger.save_changes()
+        else:
+            logger.info("Not saving the refreshed token, the kubeconfig was replaced")
 
     # config_base_path=None keeps certificate paths relative to the file they are in.
     return kube_config.KubeConfigLoader(
@@ -125,8 +132,15 @@ def _trainer_backend_config(namespace: str | None = None) -> "KubernetesBackendC
     )
 
 
-@lru_cache(maxsize=1)
 def _get_api_client() -> "k8s_client.ApiClient":
+    """Get the shared ApiClient, loading it on the first call."""
+    # With the lock, a failed load can't forget a target that another call connected to.
+    with _kube_target_lock:
+        return _load_api_client()
+
+
+@lru_cache(maxsize=1)
+def _load_api_client() -> "k8s_client.ApiClient":
     """Create and cache a single ApiClient with strict timeouts.
 
     Cached so all higher-level API objects share one connection pool.
@@ -148,9 +162,7 @@ def _get_api_client() -> "k8s_client.ApiClient":
             target.loader.load_and_set(configuration)
         except Exception:
             # Nothing is connected yet, so read the file again next time. It may get fixed.
-            with _kube_target_lock:
-                if _kube_target is target:
-                    _kube_target = None
+            _kube_target = None
             raise
     configuration.retries = 1
     configuration.socket_options = None  # rely on OS defaults
@@ -648,9 +660,9 @@ def reset_clients() -> None:
     global _kube_target
     with _kube_target_lock:
         _kube_target = None
+        _load_api_client.cache_clear()
     get_trainer_client.cache_clear()
     get_spark_client.cache_clear()
-    _get_api_client.cache_clear()
     with _ns_client_lock:
         _ns_client_cache.clear()
     with _spark_ns_client_lock:
