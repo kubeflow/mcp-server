@@ -37,6 +37,42 @@ _log_buffer: deque[dict[str, Any]] = deque(maxlen=1000)
 _REDACT_KEY = re.compile(r"(?<!\w)(\w+)\s*[=:]\s*")
 # Taking the scheme word too covers ``Authorization: Bearer <jwt>``.
 _REDACT_VALUE = re.compile(r"(?:(?:bearer|basic|digest|token)\s+)?\S+", re.IGNORECASE)
+# ``"password": "x"`` in JSON or a Python dict: a quote sits between the key and the
+# colon, so ``_REDACT_KEY`` never sees it. JSON inside a JSON string has escaped quotes,
+# so any number of backslashes is allowed. Groups 3 and 4 are the value's opening quote.
+# The key can be any text without quotes or backslashes; ``is_sensitive_key`` decides.
+_QUOTED_KEY = re.compile(r"""(["'])([^"'\\]+)\\*\1\s*:\s*(\\*)(["'])""")
+
+
+def _quoted_value_end(text: str, start: int, opening: str) -> int:
+    """Return where a quoted value ends, or the end of the text if it was cut off.
+
+    Only a quote with exactly the backslashes of the opening one ends the value. More
+    of them can mean a quote inside the secret or a secret that ends in a backslash.
+    The text alone cannot always tell, so masking goes on to the next clear quote:
+    better to hide some of the following text than to show part of the secret.
+    """
+    end = text.find(opening, start)
+    while end != -1 and text[end - 1] == "\\":
+        end = text.find(opening, end + 1)
+    return end if end != -1 else len(text)
+
+
+def _redact_quoted_pairs(text: str) -> str:
+    """Mask quoted values of quoted credential keys, keeping the quotes around them."""
+    pieces: list[str] = []
+    pos = 0
+    for key in _QUOTED_KEY.finditer(text):
+        if key.start() < pos or not is_sensitive_key(key.group(2)):
+            continue
+        end = _quoted_value_end(text, key.end(), key.group(3) + key.group(4))
+        if end == key.end():
+            continue
+        pieces.append(text[pos : key.end()])
+        pieces.append("***")
+        pos = end
+    pieces.append(text[pos:])
+    return "".join(pieces)
 
 
 def _redact_text(text: str) -> str:
@@ -46,6 +82,7 @@ def _redact_text(text: str) -> str:
     the same check ``mask_sensitive_data`` uses. A value that follows a harmless
     key is still scanned, which is how ``user: password=hunter2`` gets caught.
     """
+    text = _redact_quoted_pairs(text)
     pieces: list[str] = []
     pos = 0
     for key in _REDACT_KEY.finditer(text):
