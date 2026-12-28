@@ -30,7 +30,13 @@ kubeflow-mcp serve          # starts with stdio transport by default
 
 ### Option B — Docker (recommended for shared / in-cluster deployments)
 
-Pre-built multi-arch images are published to GHCR on every release:
+Pre-built multi-arch images are published to GHCR on every release. The published image includes the
+`trainer` and `optimizer` clients' SDK dependencies. It does not include the optional Pipelines
+(`kfp`) or Spark (`pyspark`) dependencies; setting `KUBEFLOW_MCP_CLIENTS` does not install them. To
+use those clients, install the matching extra (`kubeflow-mcp[pipelines]` or `kubeflow-mcp[spark]`)
+in a Python environment, or build a custom image with the required extra.
+
+Start the published image:
 
 ```bash
 docker run --rm -p 8000:8000 \
