@@ -258,6 +258,7 @@ def test_malformed_namespace_is_rejected_before_any_api_request(tool, kwargs):
     with (
         patch(_POLICY, return_value=None),
         patch("kubernetes.config.load_kube_config"),
+        patch("kubernetes.config.kube_config.KubeConfigLoader.load_and_set"),
         patch("kubernetes.config.load_incluster_config"),
         patch("kubernetes.client.ApiClient.call_api") as call_api,
     ):

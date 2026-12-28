@@ -620,12 +620,15 @@ class TestClientFactory:
     one check_namespace_allowed validates (no namespace-allowlist bypass)."""
 
     def test_none_namespace_resolves_effective(self):
+        from kubernetes.client import ApiClient, Configuration
+
         from kubeflow_mcp.common import utils
 
         fake_cls = MagicMock()
         utils._spark_ns_client_cache.clear()
         with (
             patch.object(utils, "_import_spark_client", return_value=fake_cls),
+            patch.object(utils, "_get_api_client", return_value=ApiClient(Configuration())),
             patch.object(utils, "get_trainer_effective_namespace", return_value="team-a"),
         ):
             utils.get_spark_client_for_namespace(None)

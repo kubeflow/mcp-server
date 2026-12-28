@@ -133,6 +133,7 @@ def k8s():
 
     with (
         patch("kubernetes.config.load_kube_config"),
+        patch("kubernetes.config.kube_config.KubeConfigLoader.load_and_set"),
         patch("kubernetes.config.load_incluster_config"),
         patch("kubernetes.client.ApiClient.call_api", fake_call_api),
         # No GPUs exist behind the fake API; fine_tune refuses to preview without them.
