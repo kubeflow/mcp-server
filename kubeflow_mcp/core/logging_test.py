@@ -260,6 +260,9 @@ class TestRedactText:
             ('{"password": "cut off \\', '{"password": "***'),
             ('{"password": "cut off \\\\', '{"password": "***'),
             ('{"db.password": "abc"}', '{"db.password": "***"}'),
+            ('{"db/password": "abc"}', '{"db/password": "***"}'),
+            ("{'db password': 'abc'}", "{'db password': '***'}"),
+            (r'"{\"db/password\": \"abc\"}"', r'"{\"db/password\": \"***\"}"'),
         ],
         ids=[
             "json",
@@ -274,6 +277,9 @@ class TestRedactText:
             "truncated-odd-backslashes",
             "truncated-even-backslashes",
             "dotted-key",
+            "slash-key",
+            "key-with-space",
+            "escaped-slash-key",
         ],
     )
     def test_quoted_key_value_is_masked_inside_the_quotes(self, text: str, expected: str) -> None:
@@ -315,6 +321,8 @@ class TestRedactText:
             '{"tokenizer": "bert-base-uncased"}',
             '{"key_name": "prod"}',
             '{"token": null, "password": ""}',
+            '["name", "token", "user"]',
+            '{"user name": "bob", "a/b": "c"}',
             '{"imagePullSecrets": [{"name": "regcred"}]}',
         ],
     )

@@ -40,7 +40,8 @@ _REDACT_VALUE = re.compile(r"(?:(?:bearer|basic|digest|token)\s+)?\S+", re.IGNOR
 # ``"password": "x"`` in JSON or a Python dict: a quote sits between the key and the
 # colon, so ``_REDACT_KEY`` never sees it. JSON inside a JSON string has escaped quotes,
 # so any number of backslashes is allowed. Groups 3 and 4 are the value's opening quote.
-_QUOTED_KEY = re.compile(r"""(["'])([\w.-]+)\\*\1\s*:\s*(\\*)(["'])""")
+# The key can be any text without quotes or backslashes; ``is_sensitive_key`` decides.
+_QUOTED_KEY = re.compile(r"""(["'])([^"'\\]+)\\*\1\s*:\s*(\\*)(["'])""")
 
 
 def _quoted_value_end(text: str, start: int, opening: str) -> int:
