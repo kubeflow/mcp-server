@@ -705,6 +705,19 @@ def _qlora_hint(estimate: dict[str, Any]) -> str | None:
     return None
 
 
+def _gpu_next_steps(cluster_data: dict[str, Any]) -> list[str]:
+    """Warn when the cluster has no GPUs, or has GPUs but none free right now."""
+    gpu_total = cluster_data.get("gpu_total", 0)
+    if gpu_total == 0:
+        return ["No GPUs detected — LLM fine-tuning requires GPUs"]
+    if cluster_data.get("gpu_available") == 0:  # None means unknown, not busy
+        return [
+            f"No GPUs are free right now (all {gpu_total} are requested by other pods) — "
+            "a GPU job may stay Pending until some are released"
+        ]
+    return []
+
+
 def pre_flight(
     model: str = "",
     num_workers: int = 1,
@@ -771,8 +784,7 @@ def pre_flight(
     result["cluster"] = cluster_data
 
     gpu_total = cluster_data.get("gpu_total", 0)
-    if gpu_total == 0:
-        next_steps.append("No GPUs detected — LLM fine-tuning requires GPUs")
+    next_steps.extend(_gpu_next_steps(cluster_data))
 
     if model:
         estimate = estimate_resources(
