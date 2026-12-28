@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import inspect
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -1799,6 +1800,78 @@ def test_fine_tune_preview_preserves_unknown_availability_on_cluster_failure(fai
     assert result["status"] == "preview"
     assert any("Free GPUs are unknown" in w for w in result["config"]["resource_warnings"])
     inspect.assert_called_once_with()
+
+
+def _sdk_runtime_error(status: int) -> RuntimeError:
+    """The SDK wraps the Kubernetes error when neither scope has the runtime."""
+    error = RuntimeError("Failed to get Runtime: torchtune")
+    error.__cause__ = ApiException(status=status)
+    return error
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize(
+    "installed,expected",
+    [
+        (
+            ["torchtune-qwen2.5-1.5b", "torch-distributed", "torchtune-llama3.2-1b"],
+            "runtimes: torchtune-llama3.2-1b, torchtune-qwen2.5-1.5b.",
+        ),
+        (["torch-distributed"], "No torchtune runtimes are installed"),
+        (RuntimeError("Unavailable"), "could not be listed"),
+    ],
+)
+def test_fine_tune_missing_default_runtime_lists_installed_ones(
+    installed: list[str] | Exception, expected: str, confirmed: bool
+) -> None:
+    api = MagicMock()
+    api.get_namespaced_custom_object.side_effect = ApiException(status=404)
+    api.get_cluster_custom_object.side_effect = ApiException(status=404)
+    sdk = MagicMock()
+    sdk.get_runtime.side_effect = _sdk_runtime_error(404)
+    if isinstance(installed, Exception):
+        sdk.list_runtimes.side_effect = installed
+    else:
+        sdk.list_runtimes.return_value = [SimpleNamespace(name=name) for name in installed]
+    with (
+        patch(PATCH_NS_CHECK, return_value=None),
+        patch(PATCH_CLIENT, return_value=sdk) as get_client,
+        patch("kubeflow_mcp.common.utils.get_custom_objects_api", return_value=api),
+        patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources", return_value={}),
+    ):
+        result = fine_tune(
+            "hf://org/model", "hf://org/dataset", namespace="workloads", confirmed=confirmed
+        )
+    assert result["error_code"] == "RESOURCE_NOT_FOUND"
+    assert "Runtime 'torchtune' is not installed" in result["error"]
+    assert expected in result["error"]
+    assert "torch-distributed" not in result["error"]
+    get_client.assert_called_with("workloads")
+    sdk.train.assert_not_called()
+
+
+def test_fine_tune_preview_does_not_report_unreadable_runtime_as_missing() -> None:
+    api = MagicMock()
+    api.get_namespaced_custom_object.side_effect = ApiException(status=404)
+    api.get_cluster_custom_object.side_effect = ApiException(status=403)
+    with (
+        patch(PATCH_NS_CHECK, return_value=None),
+        patch("kubeflow_mcp.common.utils.get_custom_objects_api", return_value=api),
+        patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources", return_value={}),
+    ):
+        result = fine_tune("hf://org/model", "hf://org/dataset", namespace="workloads")
+    assert result["status"] == "preview"
+    assert "could not be read" in result["config"]["resource_warnings"][0]
+
+
+def test_fine_tune_confirmed_keeps_permission_error_for_unreadable_runtime() -> None:
+    sdk = MagicMock()
+    sdk.get_runtime.side_effect = _sdk_runtime_error(403)
+    with patch(PATCH_NS_CHECK, return_value=None), patch(PATCH_CLIENT, return_value=sdk):
+        result = fine_tune("hf://org/model", "hf://org/dataset", confirmed=True)
+    assert result["error_code"] == "PERMISSION_DENIED"
+    sdk.list_runtimes.assert_not_called()
+    sdk.train.assert_not_called()
 
 
 def test_fine_tune_healthy_resource_preview_has_no_warnings() -> None:
