@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import sys
+import time
 import uuid
 
 import pytest
@@ -240,6 +241,56 @@ class TestRedactText:
     )
     def test_safe_key_not_redacted(self, text):
         assert _redact_text(text) == text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('{"password": "hunter2"}', '{"password": "***"}'),
+            ('{"password":"hunter2","user":"bob"}', '{"password":"***","user":"bob"}'),
+            ("{'token': 'two words', 'n': 1}", "{'token': '***', 'n': 1}"),
+            ("""{'token': "it's"}""", """{'token': "***"}"""),
+            ('{"client-secret": "abc"}', '{"client-secret": "***"}'),
+            (r'{"password": "a\"b", "n": 1}', '{"password": "***", "n": 1}'),
+            (r'"{\"password\": \"hunter2\"}"', r'"{\"password\": \"***\"}"'),
+            (
+                r'{"args": "{\"password\": \"hunter2\"}"}',
+                r'{"args": "{\"password\": \"***\"}"}',
+            ),
+            ('{"password": "cut off he', '{"password": "***'),
+        ],
+        ids=[
+            "json",
+            "compact-json",
+            "python-dict",
+            "mixed-quotes",
+            "kebab-key",
+            "escaped-quote-in-value",
+            "json-inside-json",
+            "json-under-harmless-key",
+            "truncated",
+        ],
+    )
+    def test_quoted_key_value_is_masked_inside_the_quotes(self, text, expected):
+        assert _redact_text(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{"tokenizer": "bert-base-uncased"}',
+            '{"key_name": "prod"}',
+            '{"token": null, "password": ""}',
+            '{"imagePullSecrets": [{"name": "regcred"}]}',
+        ],
+    )
+    def test_quoted_pair_without_credential_untouched(self, text):
+        assert _redact_text(text) == text
+
+    def test_backslash_run_in_quoted_value_is_fast(self):
+        # A pattern that can match a backslash two ways never finishes on this input.
+        text = '"password": "' + "\\" * 20_001
+        start = time.monotonic()
+        _redact_text(text)
+        assert time.monotonic() - start < 2
 
 
 class TestLogPathsRedactConsistently:
