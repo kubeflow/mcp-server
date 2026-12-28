@@ -291,22 +291,38 @@ CLIENT_MODULES = {
     "pipelines": "kubeflow_mcp.pipelines",
 }
 
-_GLOBAL_HEADER = f"""\
-Kubeflow MCP Server - AI Model Training on Kubernetes
 
-PREREQUISITES:
-- Kubeflow Trainer {KUBEFLOW_TRAINER_VERSION_SPEC} installed (TrainJob CRD must exist)
-- Kubeflow SDK {KUBEFLOW_SDK_VERSION_SPEC} (bundled with MCP server)
-- Kubernetes {KUBERNETES_VERSION_LABEL}
-- Any platform: vanilla K8s, Kind, Minikube, OpenShift, EKS, GKE
+def _build_header(trainer_loaded: bool) -> str:
+    """Build the instruction header.
 
-CRITICAL WORKFLOW - Follow these steps IN ORDER:
-1. PLANNING -> 2. DISCOVERY -> 3. TRAINING -> 4. MONITORING
+    The TrainJob prerequisite, the training workflow and the get_training_events()
+    tip only make sense with the trainer client. Without it they would send the agent
+    after a CRD it does not need and a tool that is not registered.
+    """
+    title = "Kubeflow MCP Server"
+    prerequisites = [
+        f"- Kubeflow SDK {KUBEFLOW_SDK_VERSION_SPEC} (bundled with MCP server)",
+        f"- Kubernetes {KUBERNETES_VERSION_LABEL}",
+        "- Any platform: vanilla K8s, Kind, Minikube, OpenShift, EKS, GKE",
+    ]
+    workflow: list[str] = []
+    important = ["- ALWAYS preview before submitting (confirmed=False first)"]
+    if trainer_loaded:
+        title += " - AI Model Training on Kubernetes"
+        prerequisites.insert(
+            0,
+            f"- Kubeflow Trainer {KUBEFLOW_TRAINER_VERSION_SPEC} installed "
+            "(TrainJob CRD must exist)",
+        )
+        workflow = [
+            "CRITICAL WORKFLOW - Follow these steps IN ORDER:",
+            "1. PLANNING -> 2. DISCOVERY -> 3. TRAINING -> 4. MONITORING",
+            "",
+        ]
+        important.append("- Use get_training_events() to debug stuck/failed jobs")
+    lines = [title, "", "PREREQUISITES:", *prerequisites, "", *workflow, "IMPORTANT:", *important]
+    return "\n".join(lines) + "\n"
 
-IMPORTANT:
-- ALWAYS preview before submitting (confirmed=False first)
-- Use get_training_events() to debug stuck/failed jobs
-"""
 
 # In progressive and semantic mode only the meta-tools are registered, so the tool
 # calls named in the instructions have to go through them.
@@ -431,7 +447,7 @@ def _build_server_instructions(
         for uri, (_, desc) in getattr(module, "CLIENT_RESOURCES", {}).items():
             resource_lines.append(f"- {uri} -> {desc}")
 
-    result = _GLOBAL_HEADER
+    result = _build_header("trainer" in loaded_modules)
     tool_access = _DYNAMIC_MODE_TOOL_ACCESS.get(mode)
     if tool_access:
         result += "\n" + tool_access
