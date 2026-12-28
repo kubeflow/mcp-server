@@ -22,6 +22,7 @@ See also: kubeflow_mcp/trainer/api/architecture_test.py for full metadata consis
 
 import contextlib
 import hashlib
+import importlib
 from typing import Any
 from unittest import mock
 
@@ -34,7 +35,7 @@ from kubeflow_mcp.common.constants import TOOL_NEXT_HINTS, TOOL_TO_PHASE
 from kubeflow_mcp.common.types import PreviewResponse, ToolResponse
 from kubeflow_mcp.core.policy import get_effective_persona, set_effective_persona
 from kubeflow_mcp.core.resilience import reset_breakers
-from kubeflow_mcp.core.server import _inject_meta, create_server
+from kubeflow_mcp.core.server import CLIENT_MODULES, _inject_meta, create_server
 from kubeflow_mcp.trainer import CLIENT_TOOL_ANNOTATIONS, CLIENT_TOOL_DESCRIPTIONS
 
 
@@ -259,6 +260,87 @@ class TestInjectMetaPreviewResponses:
         body = result.structured_content
         assert body["data"]["action"] == "preview"
         assert body["_meta"] == {"phase": TOOL_TO_PHASE["patch_runtime"]}
+
+
+async def _next_hints(tool_names: list[str], **server_kwargs: Any) -> dict[str, str | None]:
+    """Return ``_meta.next`` for each tool, called through a server with stubbed tools."""
+    clients = server_kwargs.get("clients", ["trainer"])
+    progressive = server_kwargs.get("mode") == "progressive"
+
+    def stub(name: str) -> Any:
+        def tool() -> dict[str, Any]:
+            return {"success": True, "data": {}}
+
+        tool.__name__ = name
+        return tool
+
+    previous = get_effective_persona()
+    hints: dict[str, str | None] = {}
+    try:
+        with contextlib.ExitStack() as stack:
+            for client_name in clients:
+                module = importlib.import_module(CLIENT_MODULES[client_name])
+                stubs = [stub(func.__name__) for func in module.TOOLS]
+                stack.enter_context(mock.patch.object(module, "TOOLS", stubs))
+            server = create_server(**server_kwargs)
+        async with Client(server) as client:
+            for name in tool_names:
+                result = (
+                    await client.call_tool("execute_tool", {"tool_name": name})
+                    if progressive
+                    else await client.call_tool(name, {})
+                )
+                hints[name] = result.structured_content["_meta"].get("next")
+    finally:
+        set_effective_persona(previous)
+    return hints
+
+
+class TestNextHintNamesAvailableTools:
+    """``_meta.next`` must not suggest a tool that this server does not offer."""
+
+    @pytest.mark.parametrize("mode", ["full", "progressive"])
+    async def test_persona(self, mode):
+        hints = await _next_hints(
+            ["get_runtime", "get_training_events", "list_runtimes"], persona="readonly", mode=mode
+        )
+        assert hints == {
+            "get_runtime": None,
+            "get_training_events": None,
+            "list_runtimes": TOOL_NEXT_HINTS["list_runtimes"],
+        }
+
+    async def test_client_not_loaded(self):
+        hint = await _next_hints(["wait_for_training"], persona="ml-engineer")
+        assert hint == {"wait_for_training": "Check get_training_logs(name) for final output."}
+        hint = await _next_hints(["get_best_trial"], persona="ml-engineer", clients=["optimizer"])
+        assert hint == {"get_best_trial": None}
+
+    async def test_hint_kept_when_both_clients_are_loaded(self):
+        tools = ["wait_for_training", "get_best_trial"]
+        hints = await _next_hints(tools, persona="ml-engineer", clients=["trainer", "optimizer"])
+        assert hints == {name: TOOL_NEXT_HINTS[name] for name in tools}
+
+    @pytest.mark.parametrize("policy", [{"read_only": True}, {"deny": ["fine_tune"]}])
+    async def test_policy_file(self, tmp_policy_file, policy):
+        tmp_policy_file({"policy": policy})
+        hints = await _next_hints(["get_runtime", "list_runtimes"], persona="platform-admin")
+        assert hints == {
+            "get_runtime": None,
+            "list_runtimes": TOOL_NEXT_HINTS["list_runtimes"],
+        }
+
+    async def test_available_alternative_is_kept(self):
+        """The default persona keeps the read-only half of a hint."""
+        hints = await _next_hints(
+            ["katib_pre_flight", "get_spark_session", "list_experiments"],
+            clients=["optimizer", "spark", "pipelines"],
+        )
+        assert hints == {
+            "katib_pre_flight": "Call list_hpo_experiments() for existing experiments.",
+            "get_spark_session": "Use get_spark_session_logs(name) for driver output.",
+            "list_experiments": "Call get_experiment(name) for details.",
+        }
 
 
 async def test_server_info_reports_package_version():

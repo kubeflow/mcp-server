@@ -191,6 +191,8 @@ KUBERNETES_VERSION_LABEL = f"{MIN_K8S_VERSION[0]}.{MIN_K8S_VERSION[1]}+"
 # Tool Next-Step Hints
 # Injected into tool responses as _meta.next for clients that don't
 # consume server instructions or resources (e.g. Ollama, custom agents).
+# A sentence that names an unavailable tool is dropped, so put alternatives that
+# differ in persona or client into sentences of their own.
 # =============================================================================
 
 TOOL_NEXT_HINTS: dict[str, str] = {
@@ -226,7 +228,8 @@ TOOL_NEXT_HINTS: dict[str, str] = {
     # Spark client
     "list_spark_sessions": "Call get_spark_session(name) for details on a specific session",
     "get_spark_session": (
-        "Use get_spark_session_logs(name) for driver output, or delete_spark_session(name) to tear down"
+        "Use get_spark_session_logs(name) for driver output. "
+        "Use delete_spark_session(name) to tear down"
     ),
     "get_spark_session_logs": "If errors found, check the session state with get_spark_session(name)",
     "create_spark_session": (
@@ -244,14 +247,19 @@ TOOL_NEXT_HINTS: dict[str, str] = {
         "Confirm with get_pipeline_run(run_id) that it stopped ('canceled' or 'failed')"
     ),
     "retry_pipeline_run": "Follow the retried run with get_pipeline_run(run_id)",
-    "list_experiments": "Call get_experiment(name), or preview create_experiment(name) for a new one",
+    "list_experiments": (
+        "Call get_experiment(name) for details. Preview create_experiment(name) for a new one"
+    ),
     "get_experiment": "Preview a run in it with create_pipeline_run(pipeline, experiment=name)",
     "create_experiment": "Preview a run in it with create_pipeline_run(pipeline, experiment=name)",
     "delete_experiment": "Confirm removal with list_experiments()",
     "create_pipeline": "Preview a run with create_pipeline_run(pipeline=name)",
     "delete_pipeline": "Confirm the result with list_pipelines()",
     # ── Optimizer (Katib) hints ──
-    "katib_pre_flight": "Proceed to list_hpo_experiments() or create_hpo_experiment()",
+    "katib_pre_flight": (
+        "Call list_hpo_experiments() for existing experiments. "
+        "Use create_hpo_experiment() to start a new one"
+    ),
     "list_hpo_experiments": "Call get_hpo_experiment(name) for details on a specific experiment",
     "get_hpo_experiment": "Use get_hpo_experiment_trials(name) or get_best_trial(name) for results",
     "get_hpo_experiment_status": "Use get_hpo_experiment(name) for full details or get_hpo_experiment_trial_logs(name)",

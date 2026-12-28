@@ -95,7 +95,8 @@ Copy trainer's persona matrix tests (`trainer/api/architecture_test.py`).
 - **Resources:** `{client}://guides/{topic}` maps to markdown in `resources/`.
 - **Instructions:** `INSTRUCTION_SECTIONS` (`"full"` tier); map phases via `PHASE_TO_SECTION`.
 - **Steering:** `data["next_steps"]` on key responses; server injects `_meta.phase` /
-  `_meta.next` from `TOOL_TO_PHASE` / `TOOL_NEXT_HINTS`. Cross-client hints encouraged.
+  `_meta.next` from `TOOL_TO_PHASE` / `TOOL_NEXT_HINTS`. Cross-client hints encouraged. The
+  server drops each sentence that names a tool it does not offer, so give such a tool its own.
 
 ---
 

@@ -127,7 +127,22 @@ def _is_preview(result: dict[str, Any], tool_name: str) -> bool:
     return isinstance(data, dict) and data.get("action") == "preview"
 
 
-def _inject_meta(result: Any, tool_name: str) -> Any:
+def _available_hint(hint: str, available: set[str] | None) -> str:
+    """Drop the sentences of a hint that name a tool outside ``available``.
+
+    ``available`` is the set of tools this server offers (``None`` means
+    unrestricted). The result is empty when no sentence is left.
+    """
+    if available is None:
+        return hint
+    return " ".join(
+        sentence
+        for sentence in re.split(r"(?<=\.) ", hint)
+        if available.issuperset(re.findall(r"\b(\w+)\(", sentence))
+    )
+
+
+def _inject_meta(result: Any, tool_name: str, available: set[str] | None = None) -> Any:
     """Inject _meta (phase + next hint) into successful tool responses.
 
     Provides workflow guidance for clients that don't consume server
@@ -135,7 +150,8 @@ def _inject_meta(result: Any, tool_name: str) -> Any:
     hint is withheld when the response reports blockers, so the guidance cannot
     tell the agent to advance past an environment that is not ready. It is also
     withheld for confirm-gate previews: the hints describe the step after the
-    action ran, and a preview has not run anything yet.
+    action ran, and a preview has not run anything yet. Suggestions for tools
+    outside ``available`` are left out.
     """
     if not isinstance(result, dict):
         return result
@@ -143,7 +159,7 @@ def _inject_meta(result: Any, tool_name: str) -> Any:
         return result
     phase = TOOL_TO_PHASE.get(tool_name)
     withheld = _is_blocked(result) or _is_preview(result, tool_name)
-    hint = None if withheld else TOOL_NEXT_HINTS.get(tool_name)
+    hint = "" if withheld else _available_hint(TOOL_NEXT_HINTS.get(tool_name, ""), available)
     if phase or hint:
         meta: dict[str, str] = {}
         if phase:
@@ -154,8 +170,13 @@ def _inject_meta(result: Any, tool_name: str) -> Any:
     return result
 
 
-def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
-    """Wrap a tool function with rate limiting, circuit breaking, audit logging, and response metadata."""
+def _audit_wrap(
+    tool_func, *, is_dynamic_execute_tool: bool = False, available: set[str] | None = None
+):
+    """Wrap a tool function with rate limiting, circuit breaking, audit logging, and response metadata.
+
+    ``available`` limits the next-step hints to the tools the server offers.
+    """
     tracer = get_tracer("kubeflow_mcp.tools")
 
     @functools.wraps(tool_func)
@@ -256,7 +277,7 @@ def _audit_wrap(tool_func, *, is_dynamic_execute_tool: bool = False):
                     if is_dynamic_execute_tool and isinstance(kwargs.get("tool_name"), str)
                     else tool_name
                 )
-                return _inject_meta(result, target_tool)
+                return _inject_meta(result, target_tool, available)
             except Exception as exc:
                 duration_ms = int((time.monotonic() - start) * 1000)
                 if breaker is not None:
@@ -550,6 +571,8 @@ def create_server(  # noqa: C901
 
     # Filter tool funcs to only those allowed by persona + policy
     allowed_funcs = [f for f in all_tool_funcs if f.__name__ in final_allowed]
+    # final_allowed can also name tools of clients that are not loaded
+    available = {f.__name__ for f in allowed_funcs}
 
     logger.debug(f"Final allowed tools after policy: {len(final_allowed)}")
 
@@ -566,6 +589,7 @@ def create_server(  # noqa: C901
             audited = _audit_wrap(
                 meta_func,
                 is_dynamic_execute_tool=meta_func.__name__ == "execute_tool",
+                available=available,
             )
             mcp.tool()(audited)
             logger.debug(f"Registered meta-tool: {meta_func.__name__}")
@@ -579,7 +603,7 @@ def create_server(  # noqa: C901
             tool_name = tool_func.__name__
             annotations = all_annotations.get(tool_name)
             description = all_descriptions.get(tool_name)
-            audited = _audit_wrap(tool_func)
+            audited = _audit_wrap(tool_func, available=available)
 
             tool_kwargs: dict[str, Any] = {}
             if description:
