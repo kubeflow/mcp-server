@@ -537,6 +537,10 @@ def create_hpo_experiment(
     # Kept as a table so adding a rule does not add another return path.
     problems: list[tuple[bool, str]] = [
         (
+            not isinstance(objective_metric, str) or not objective_metric.strip(),
+            "objective_metric must be a non-empty string",
+        ),
+        (
             objective_type not in OBJECTIVE_TYPES,
             f"objective_type must be one of {sorted(OBJECTIVE_TYPES)}, got '{objective_type}'",
         ),
