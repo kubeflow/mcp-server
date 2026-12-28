@@ -75,7 +75,8 @@ def get_server_logs(
 
     Returns:
         JSON with {logs: [{timestamp, level, message}]}. Entries about a tool call also
-        have tool, and success and duration_ms once it ran. Logged errors have exception.
+        have tool, and success and duration_ms once it ran. Entries logged with an
+        exception also have exception, with the traceback only at DEBUG log level.
     """
     try:
         if limit < 1:

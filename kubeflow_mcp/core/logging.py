@@ -159,9 +159,16 @@ class BufferingHandler(logging.Handler):
             if hasattr(record, key):
                 log_entry[key] = getattr(record, key)
         if record.exc_info:
+            # Clients only see tracebacks at DEBUG, the same rule as exception_details().
+            if logging.getLogger("kubeflow_mcp").isEnabledFor(logging.DEBUG):
+                exception = logging.Formatter().formatException(record.exc_info)
+            else:
+                exc = record.exc_info[1]
+                exception = f"{type(exc).__name__}: {exc}"
             # Redact before truncating, so a cut cannot separate a secret from its key.
-            exception = _redact_text(logging.Formatter().formatException(record.exc_info))
-            log_entry["exception"] = truncate_log_output(exception, _MAX_BUFFERED_EXCEPTION)
+            log_entry["exception"] = truncate_log_output(
+                _redact_text(exception), _MAX_BUFFERED_EXCEPTION
+            )
         _log_buffer.append(log_entry)
 
 

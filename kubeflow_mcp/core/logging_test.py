@@ -316,12 +316,24 @@ class TestBufferedDetails:
         )
         return get_log_buffer()[-1]
 
-    def test_keeps_call_outcome_and_traceback(self) -> None:
-        entry = self._emit("boom", tool="fine_tune", success=False, duration_ms=3)
+    @pytest.fixture(autouse=True, params=[logging.INFO, logging.DEBUG], ids=["info", "debug"])
+    def level(self, request: pytest.FixtureRequest, caplog: pytest.LogCaptureFixture) -> int:
+        caplog.set_level(request.param, logger="kubeflow_mcp")
+        return request.param
+
+    def test_keeps_call_outcome(self) -> None:
+        entry = self._emit(tool="fine_tune", success=False, duration_ms=3)
 
         assert (entry["tool"], entry["success"], entry["duration_ms"]) == ("fine_tune", False, 3)
-        assert entry["exception"].startswith("Traceback")
-        assert entry["exception"].endswith("RuntimeError: boom")
+
+    def test_traceback_only_at_debug(self, level: int) -> None:
+        exception = self._emit("boom")["exception"]
+
+        if level == logging.DEBUG:
+            assert exception.startswith("Traceback")
+            assert exception.endswith("RuntimeError: boom")
+        else:
+            assert exception == "RuntimeError: boom"
 
     def test_plain_message_has_no_empty_details(self) -> None:
         assert not {"tool", "success", "duration_ms", "exception"} & self._emit().keys()
