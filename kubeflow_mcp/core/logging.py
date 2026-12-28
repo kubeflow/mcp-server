@@ -38,36 +38,33 @@ _REDACT_KEY = re.compile(r"(?<!\w)(\w+)\s*[=:]\s*")
 # Taking the scheme word too covers ``Authorization: Bearer <jwt>``.
 _REDACT_VALUE = re.compile(r"(?:(?:bearer|basic|digest|token)\s+)?\S+", re.IGNORECASE)
 # ``"password": "x"`` in JSON or a Python dict: a quote sits between the key and the
-# colon, so ``_REDACT_KEY`` never sees it. Groups 4 and 5 are the value's opening quote.
-# JSON inside a JSON string has escaped quotes, one more level of backslashes each time.
-_QUOTED_KEY = re.compile(r"""(\\{0,7})(["'])([\w.-]+)\1\2\s*:\s*(\\{0,7})(["'])""")
-# Starting only at the front of a backslash run keeps a long run linear.
-_QUOTE = re.compile(r"""(?<!\\)(\\*)(["'])""")
+# colon, so ``_REDACT_KEY`` never sees it. JSON inside a JSON string has escaped quotes,
+# so any number of backslashes is allowed. Groups 3 and 4 are the value's opening quote.
+_QUOTED_KEY = re.compile(r"""(["'])([\w.-]+)\\*\1\s*:\s*(\\*)(["'])""")
 
 
-def _quoted_value_end(text: str, start: int, escapes: int, quote: str) -> int:
+def _quoted_value_end(text: str, start: int, opening: str) -> int:
     """Return where a quoted value ends, or the end of the text if it was cut off.
 
-    ``escapes`` is the number of backslashes before the opening quote. A quote inside
-    the value has more: at the top level ``"`` closes and ``\"`` does not, one level
-    down ``\"`` closes and ``\\\"`` does not. Escaped backslashes at the end of the
-    value come in groups of ``2 * (escapes + 1)``, so the remainder tells them apart.
+    Only a quote with exactly the backslashes of the opening one ends the value. More
+    of them can mean a quote inside the secret or a secret that ends in a backslash.
+    The text alone cannot always tell, so masking goes on to the next clear quote:
+    better to hide some of the following text than to show part of the secret.
     """
-    for match in _QUOTE.finditer(text, start):
-        backslashes = len(match.group(1))
-        if match.group(2) == quote and backslashes % (2 * (escapes + 1)) == escapes:
-            return match.start(2) - escapes
-    return len(text)
+    end = text.find(opening, start)
+    while end != -1 and text[end - 1] == "\\":
+        end = text.find(opening, end + 1)
+    return end if end != -1 else len(text)
 
 
 def _redact_quoted_pairs(text: str) -> str:
-    """Mask quoted values of quoted credential keys, keeping the quotes so JSON stays valid."""
+    """Mask quoted values of quoted credential keys, keeping the quotes around them."""
     pieces: list[str] = []
     pos = 0
     for key in _QUOTED_KEY.finditer(text):
-        if key.start() < pos or not is_sensitive_key(key.group(3)):
+        if key.start() < pos or not is_sensitive_key(key.group(2)):
             continue
-        end = _quoted_value_end(text, key.end(), len(key.group(4)), key.group(5))
+        end = _quoted_value_end(text, key.end(), key.group(3) + key.group(4))
         if end == key.end():
             continue
         pieces.append(text[pos : key.end()])

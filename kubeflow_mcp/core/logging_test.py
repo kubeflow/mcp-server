@@ -279,8 +279,8 @@ class TestRedactText:
     def test_quoted_key_value_is_masked_inside_the_quotes(self, text: str, expected: str) -> None:
         assert _redact_text(text) == expected
 
-    @pytest.mark.parametrize("levels", [0, 1, 2, 3])
-    @pytest.mark.parametrize("secret", ['head"tail', "tail\\", 'head\\"tail', "it's tail"])
+    @pytest.mark.parametrize("levels", [0, 1, 3, 6])
+    @pytest.mark.parametrize("secret", ['head"tail', 'head\\"tail', "it's tail"])
     def test_embedded_json_is_masked_and_stays_valid(self, levels: int, secret: str) -> None:
         def embed(password: str) -> str:
             text = json.dumps({"password": password, "user": "bob"})
@@ -289,6 +289,25 @@ class TestRedactText:
             return text
 
         assert _redact_text(embed(secret)) == embed("***")
+
+    @pytest.mark.parametrize("levels", [1, 2, 4])
+    def test_python_dict_inside_json_is_masked(self, levels: int) -> None:
+        # repr() writes the apostrophe as \' and JSON then doubles only the backslash.
+        def embed(password: str) -> str:
+            text = repr({"password": password, "user": "bob"})
+            for _ in range(levels):
+                text = json.dumps({"args": text})
+            return text
+
+        assert _redact_text(embed("head'\"tail")) == embed("***")
+
+    def test_json_inside_python_dict_is_masked(self) -> None:
+        text = repr({"args": json.dumps({"password": 'head"tail', "user": "bob"})})
+        assert _redact_text(text) == text.replace('head\\\\"tail', "***")
+
+    def test_secret_ending_in_backslash_hides_up_to_the_next_quote(self) -> None:
+        text = json.dumps({"password": "tail\\", "token": "abc", "user": "bob"})
+        assert _redact_text(text) == '{"password": "***"token": "***", "user": "bob"}'
 
     @pytest.mark.parametrize(
         "text",
