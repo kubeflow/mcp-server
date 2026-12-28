@@ -24,13 +24,22 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
-from kubeflow_mcp.core.security import is_sensitive_key, mask_sensitive_data
+from kubeflow_mcp.core.security import (
+    is_sensitive_key,
+    mask_sensitive_data,
+    truncate_log_output,
+)
 from kubeflow_mcp.core.telemetry import current_trace_ids
 
 correlation_id: ContextVar[str] = ContextVar("correlation_id", default="")
 request_context: ContextVar[dict[str, Any] | None] = ContextVar("request_context", default=None)
 
 _log_buffer: deque[dict[str, Any]] = deque(maxlen=1000)
+
+# get_server_logs is open to every persona and an HTTP server can be shared, so the buffer
+# leaves out the parameters and caller context that StructuredFormatter writes to stderr.
+_BUFFERED_EXTRAS = ("tool", "success", "duration_ms")
+_MAX_BUFFERED_EXCEPTION = 4000
 
 # A key needs a real ``=`` or ``:`` after it, otherwise prose such as
 # ``bearer auth`` reads as a key and ordinary log lines get mangled.
@@ -139,13 +148,27 @@ class BufferingHandler(logging.Handler):
     """Handler that stores logs in memory buffer with sensitive data redacted."""
 
     def emit(self, record: logging.LogRecord) -> None:
-        log_entry = {
+        log_entry: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": _redact_text(record.getMessage()),
         }
         log_entry.update(current_trace_ids())
+        for key in _BUFFERED_EXTRAS:
+            if hasattr(record, key):
+                log_entry[key] = getattr(record, key)
+        if record.exc_info:
+            # Clients only see tracebacks at DEBUG, the same rule as exception_details().
+            if logging.getLogger("kubeflow_mcp").isEnabledFor(logging.DEBUG):
+                exception = logging.Formatter().formatException(record.exc_info)
+            else:
+                exc = record.exc_info[1]
+                exception = f"{type(exc).__name__}: {exc}"
+            # Redact before truncating, so a cut cannot separate a secret from its key.
+            log_entry["exception"] = truncate_log_output(
+                _redact_text(exception), _MAX_BUFFERED_EXCEPTION
+            )
         _log_buffer.append(log_entry)
 
 
