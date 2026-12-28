@@ -382,6 +382,14 @@ OPTIMIZATION RULES:
 }
 
 
+LAZY_GUIDANCE_SECTIONS = {
+    "optimizer_discovery": "OPTIMIZER DISCOVERY (before creating experiments):"
+    + INSTRUCTION_SECTIONS["optimizer_planning"]["full"].split(
+        "OPTIMIZER DISCOVERY (before creating experiments):", 1
+    )[1]
+}
+
+
 __all__ = [
     "MODULE_INFO",
     "TOOLS",

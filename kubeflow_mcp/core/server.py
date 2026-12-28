@@ -39,7 +39,7 @@ from kubeflow_mcp.common.constants import (
     ErrorCode,
     record_tool_result,
 )
-from kubeflow_mcp.core.dynamic_tools import get_mode_tools, init_dynamic_tools
+from kubeflow_mcp.core.dynamic_tools import bind_mode_tools, init_dynamic_tools
 from kubeflow_mcp.core.health import (
     HEALTH_TOOL_ANNOTATIONS,
     HEALTH_TOOL_DESCRIPTIONS,
@@ -467,6 +467,22 @@ def _with_guidance(func, guidance):
     return wrapper
 
 
+def _filter_guidance(content: str, denied: set[str]) -> str:
+    """Drop whole bullets, including continuation lines, when they mention denied tools."""
+    items: list[list[str]] = []
+    for line in content.splitlines():
+        if not items or (line and not line[0].isspace()):
+            items.append([line])
+        else:
+            items[-1].append(line)
+    return "\n".join(
+        line
+        for item in items
+        if not (set(re.findall(r"\b\w+\b", "\n".join(item))) & denied)
+        for line in item
+    )
+
+
 def create_server(  # noqa: C901
     clients: list[str] | None = None,
     persona: str = "readonly",
@@ -593,14 +609,9 @@ def create_server(  # noqa: C901
                     content = getattr(module, "LAZY_GUIDANCE_SECTIONS", {}).get(phase, content)
                     if content:
                         denied = set(TOOL_TO_PHASE) - final_allowed
-                        lines = [
-                            line
-                            for line in content.splitlines()
-                            if not (set(re.findall(r"\b\w+\b", line)) & denied)
-                        ]
-                        guidance[phase] = "\n".join(lines)
+                        guidance[phase] = _filter_guidance(content, denied)
         init_dynamic_tools(allowed_funcs, all_descriptions)
-        meta_tools = get_mode_tools(mode)
+        meta_tools = bind_mode_tools(mode)
 
         for meta_func in meta_tools:
             if meta_func.__name__ in ("list_tools", "find_tools"):
