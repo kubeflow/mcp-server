@@ -161,7 +161,7 @@ Creates a temporary Pod to run `pip list` (~30-60s). torchtune runtimes always r
 
 ### Script Safety Check is Best-Effort
 
-Scans for dangerous patterns (`os.system()`, `subprocess.run()`, `eval()`, `shutil.rmtree()`, `__import__`). Flagged patterns produce `safety_warnings` but do NOT block submission.
+Scans for dangerous patterns (`os.system()`, `subprocess.run()`, `eval()`, `shutil.rmtree()`, `__import__`). The preview (`confirmed=False`) lists flagged patterns in `safety_warnings`. With `confirmed=True`, `run_custom_training` rejects a flagged script with `VALIDATION_ERROR` unless the operator sets `KUBEFLOW_MCP_UNSAFE_SCRIPTS=true` in the MCP server's environment.
 
 ### torchtune Requires GPUs (NCCL Backend)
 
@@ -194,7 +194,7 @@ update_training_job(name, action="resume", confirmed=True)   # Resume (preview f
 ## Parameter Rules (Non-Inferable)
 
 - `resources_per_node` overrides `gpu_per_node` when both provided
-- `packages` requires writable `/.local` — add emptyDir on read-only FS
+- `packages` requires writable `/.local`; user-defined emptyDir volumes are not mounted during that install step, so on OpenShift see Workaround #4 in trainer://guides/platform-fixes
 - `pip_index_urls` only used when `packages` is non-empty
 - `command`/`args` in `run_container_training` are separate parameters
 - URI formats: `fine_tune()` requires `hf://` prefix; `estimate_resources()` uses bare model IDs
