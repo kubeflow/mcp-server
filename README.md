@@ -79,7 +79,13 @@ claude mcp add kubeflow -- kubeflow-mcp serve
 <details>
 <summary><b>Docker & HTTP Transport</b> (remote / in-cluster)</summary>
 
-Pre-built multi-arch images are published to GHCR on every release. Replace `<your-secret-token>` with a unique secret before running:
+Pre-built multi-arch images are published to GHCR on every release. The published image includes the
+`trainer` and `optimizer` clients' SDK dependencies, but not the optional Pipelines (`kfp`) or Spark
+(`pyspark`) dependencies. Setting `KUBEFLOW_MCP_CLIENTS` to `pipelines` or `spark` does not install
+these dependencies. To use either client, install the corresponding `kubeflow-mcp` extra in a Python
+environment as shown in [Install & Run](#install--run), or build a custom image with that extra.
+
+Replace `<your-secret-token>` with a unique secret before running:
 
 ```bash
 docker run --rm -p 127.0.0.1:8000:8000 \
