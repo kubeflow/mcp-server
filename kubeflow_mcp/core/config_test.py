@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +26,7 @@ from pydantic import ValidationError
 from tests.common import TestCase
 
 from kubeflow_mcp.core.config import (
+    Config,
     ResilienceConfig,
     ServerConfig,
     _find_config_file,
@@ -189,11 +192,6 @@ def test_load_config_rejects_invalid_yaml_and_non_mapping_roots(tmp_path, conten
         load_config(config_path=config_file)
 
 
-# TODO(test): test config_path that doesn't exist falls back to default search
-# TODO(test): test auth config env overrides (KUBEFLOW_MCP_AUTH_TOKEN, KUBEFLOW_MCP_JWKS_URI)
-# TODO(test): test OTEL env, controller namespace, and multiple clients
-
-
 def test_load_config_rejects_missing_explicit_config_file(tmp_path):
     config_file = tmp_path / "missing.yaml"
 
@@ -219,3 +217,58 @@ def test_find_config_file_prefers_project_local_config(tmp_path):
         patch("kubeflow_mcp.core.config.Path.cwd", return_value=tmp_path),
     ):
         assert _find_config_file() == local_config
+
+
+def _load_with_file_and_env(
+    tmp_path: Path, file_data: dict[str, Any], env: dict[str, str]
+) -> Config:
+    """Load config with environment variables overriding values from a YAML file."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump(file_data))
+    with patch.dict("os.environ", env):
+        return load_config(config_path=config_file)
+
+
+def test_load_config_auth_env_overrides(tmp_path: Path) -> None:
+    cfg = _load_with_file_and_env(
+        tmp_path,
+        {
+            "auth": {
+                "auth_token": "file-token",
+                "jwks_uri": "https://file.example.com/jwks",
+            }
+        },
+        {
+            "KUBEFLOW_MCP_AUTH_TOKEN": "test-token",
+            "KUBEFLOW_MCP_JWKS_URI": "https://example.com/jwks",
+        },
+    )
+    assert cfg.auth.auth_token == "test-token"
+    assert cfg.auth.jwks_uri == "https://example.com/jwks"
+
+
+def test_load_config_otel_env_override(tmp_path: Path) -> None:
+    cfg = _load_with_file_and_env(
+        tmp_path,
+        {"observability": {"otel_endpoint": "http://file-otel:4318"}},
+        {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://otel:4318"},
+    )
+    assert cfg.observability.otel_endpoint == "http://otel:4318"
+
+
+def test_load_config_controller_namespace_override(tmp_path: Path) -> None:
+    cfg = _load_with_file_and_env(
+        tmp_path,
+        {"trainer": {"controller_namespace": "file-system"}},
+        {"KUBEFLOW_MCP_CONTROLLER_NAMESPACE": "kubeflow-system"},
+    )
+    assert cfg.trainer.controller_namespace == "kubeflow-system"
+
+
+def test_load_config_multiple_clients_override(tmp_path: Path) -> None:
+    cfg = _load_with_file_and_env(
+        tmp_path,
+        {"server": {"clients": ["optimizer"]}},
+        {"KUBEFLOW_MCP_CLIENTS": "trainer, optimizer, hub "},
+    )
+    assert cfg.server.clients == ["trainer", "optimizer", "hub"]
