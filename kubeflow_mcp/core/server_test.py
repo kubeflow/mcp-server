@@ -566,3 +566,176 @@ async def test_full_mode_instructions_have_no_tool_access_block():
     instructions, _ = await _instructions_and_tools("full")
 
     assert "TOOL ACCESS" not in instructions
+
+
+@pytest.mark.parametrize("mode", ["progressive", "semantic", "full"])
+async def test_lazy_instruction_guidance(mode, monkeypatch):
+    from kubeflow_mcp.core import dynamic_tools
+
+    monkeypatch.setattr(dynamic_tools._embedding_cache, "get", lambda: (None, None))
+    server = create_server(
+        clients=["trainer"], persona="platform-admin", mode=mode, instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        if mode == "full":
+            assert "TRAINING RULES:" in client.instructions
+            return
+        assert "TRAINING RULES:" not in client.instructions
+        if mode == "progressive":
+            result = await client.call_tool("list_tools", {"prefix": "training"})
+            assert "TRAINING RULES:" in result.structured_content["guidance"]
+        else:
+            result = await client.call_tool("find_tools", {"query": "training", "top_k": 20})
+            assert sum(t["category"] == "training" for t in result.structured_content["tools"]) > 1
+            guidance = result.structured_content["guidance"]
+            assert "TRAINING RULES:" in guidance["training"]
+            assert list(guidance).count("training") == 1
+
+
+@pytest.mark.parametrize("persona", ["readonly", "platform-admin"])
+async def test_lazy_guidance_excludes_filtered_tools(persona, tmp_policy_file):
+    tmp_policy_file({"policy": {"deny": ["delete_training_job"]}})
+    server = create_server(
+        clients=["trainer"], persona=persona, mode="progressive", instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        result = (await client.call_tool("list_tools", {"prefix": "monitoring"})).structured_content
+        assert "get_training_logs" in result["guidance"]
+        assert "delete_training_job" not in result["guidance"]
+
+
+async def test_lazy_runtime_discovery_guidance(monkeypatch):
+    from kubeflow_mcp.core import dynamic_tools
+
+    monkeypatch.setattr(dynamic_tools._embedding_cache, "get", lambda: (None, None))
+    server = create_server(
+        clients=["trainer"], persona="readonly", mode="semantic", instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        result = (
+            await client.call_tool("find_tools", {"query": "list_runtimes"})
+        ).structured_content
+        assert "list_runtimes" in result["guidance"]["discovery"]
+
+
+@pytest.mark.parametrize("first_tier", ["lazy", "full"])
+async def test_lazy_guidance_is_server_specific(first_tier):
+    first = create_server(
+        clients=["trainer"],
+        persona="platform-admin",
+        mode="progressive",
+        instruction_tier=first_tier,
+    )
+    async with Client(first) as client:
+        before = (await client.call_tool("list_tools", {"prefix": "training"})).structured_content
+        create_server(
+            clients=["trainer"],
+            persona="platform-admin",
+            mode="progressive",
+            instruction_tier="full" if first_tier == "lazy" else "lazy",
+        )
+        after = (await client.call_tool("list_tools", {"prefix": "training"})).structured_content
+    assert ("guidance" in before) == (first_tier == "lazy")
+    assert after == before
+
+
+async def test_lazy_semantic_guidance_multiple_categories(monkeypatch):
+    from kubeflow_mcp.core import dynamic_tools
+
+    monkeypatch.setattr(dynamic_tools._embedding_cache, "get", lambda: (None, None))
+    server = create_server(
+        clients=["trainer"], persona="platform-admin", mode="semantic", instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        result = (
+            await client.call_tool("find_tools", {"query": "training", "top_k": 20})
+        ).structured_content
+    categories = {tool["category"] for tool in result["tools"]}
+    assert {"training", "monitoring"} <= categories
+    assert {"training", "monitoring"} <= set(result["guidance"])
+
+
+@pytest.mark.parametrize("mode", ["progressive", "semantic"])
+@pytest.mark.parametrize("first_persona", ["readonly", "platform-admin"])
+async def test_lazy_different_personas_preserve_discovery(mode, first_persona, monkeypatch):
+    from kubeflow_mcp.core import dynamic_tools
+
+    monkeypatch.setattr(dynamic_tools._EmbeddingCache, "get", lambda self: (None, None))
+    first = create_server(
+        clients=["trainer"], persona=first_persona, mode=mode, instruction_tier="lazy"
+    )
+    name, args = (
+        ("list_tools", {"prefix": "monitoring"})
+        if mode == "progressive"
+        else ("find_tools", {"query": "training", "top_k": 20})
+    )
+    async with Client(first) as client:
+        before = (await client.call_tool(name, args)).structured_content
+        second_persona = "platform-admin" if first_persona == "readonly" else "readonly"
+        create_server(
+            clients=["trainer"], persona=second_persona, mode=mode, instruction_tier="lazy"
+        )
+        after = (await client.call_tool(name, args)).structured_content
+        if first_persona == "readonly":
+            refused = await client.call_tool(
+                "execute_tool",
+                {"tool_name": "wait_for_training", "arguments": {"name": "job"}},
+                raise_on_error=False,
+            )
+            assert "not found" in refused.structured_content["error"]
+    assert after == before
+    tools = {t["name"] for t in after["tools"]}
+    assert ("wait_for_training" in tools) == (first_persona == "platform-admin")
+    guidance = after["guidance"] if mode == "progressive" else after["guidance"]["monitoring"]
+    assert ("wait_for_training" in guidance) == (first_persona == "platform-admin")
+
+
+@pytest.mark.parametrize(
+    ("module", "category", "tool"),
+    [
+        ("optimizer", "optimizer_discovery", "list_hpo_experiments"),
+        ("spark", "spark_discovery", "list_spark_sessions"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["progressive", "semantic"])
+async def test_lazy_client_discovery_guidance(module, category, tool, mode, monkeypatch):
+    from kubeflow_mcp.core import dynamic_tools
+
+    monkeypatch.setattr(dynamic_tools._EmbeddingCache, "get", lambda self: (None, None))
+    server = create_server(clients=[module], persona="readonly", mode=mode, instruction_tier="lazy")
+    name, args = (
+        ("list_tools", {"prefix": category})
+        if mode == "progressive"
+        else ("find_tools", {"query": tool})
+    )
+    async with Client(server) as client:
+        result = (await client.call_tool(name, args)).structured_content
+    guidance = result["guidance"] if mode == "progressive" else result["guidance"][category]
+    assert tool in guidance
+
+
+async def test_lazy_pipeline_run_ids_preserve_allowed_source():
+    server = create_server(
+        clients=["pipelines"], persona="readonly", mode="progressive", instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        result = (
+            await client.call_tool("list_tools", {"prefix": "pipelines_monitoring"})
+        ).structured_content
+    assert "Run IDs are UUIDs" in result["guidance"]
+    assert "list_pipeline_runs" in result["guidance"]
+    assert "create_pipeline_run" not in result["guidance"]
+
+
+async def test_lazy_denied_multiline_guidance_removes_continuation(tmp_policy_file):
+    tmp_policy_file({"policy": {"deny": ["get_hpo_experiment_trials"]}})
+    server = create_server(
+        clients=["optimizer"], persona="platform-admin", mode="progressive", instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        result = (
+            await client.call_tool("list_tools", {"prefix": "optimizer_monitoring"})
+        ).structured_content
+    assert "get_hpo_experiment_trials" not in result["guidance"]
+    assert "(default 50, at most 500)" not in result["guidance"]
+    assert "get_best_trial" in result["guidance"]

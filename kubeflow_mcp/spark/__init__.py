@@ -154,6 +154,9 @@ SPARK SESSION LIFECYCLE:
 }
 
 
+LAZY_GUIDANCE_SECTIONS = {"spark_discovery": INSTRUCTION_SECTIONS["monitoring"]["full"]}
+
+
 __all__ = [
     "MODULE_INFO",
     "TOOLS",

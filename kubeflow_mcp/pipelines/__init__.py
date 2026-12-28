@@ -294,6 +294,17 @@ PIPELINE RUNS:
 }
 
 
+_LAZY_MONITORING = INSTRUCTION_SECTIONS["pipelines_monitoring"]["full"].replace(
+    "- Run IDs are UUIDs; take them from list_pipeline_runs() or create_pipeline_run()",
+    "- Run IDs are UUIDs\n- Take run IDs from list_pipeline_runs()\n"
+    "- Take run IDs from create_pipeline_run()",
+)
+LAZY_GUIDANCE_SECTIONS = {
+    "pipelines_discovery": _LAZY_MONITORING,
+    "pipelines_monitoring": _LAZY_MONITORING,
+}
+
+
 __all__ = [
     "MODULE_INFO",
     "TOOLS",

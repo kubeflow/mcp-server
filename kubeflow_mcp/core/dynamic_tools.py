@@ -29,11 +29,13 @@ client (Claude, Cursor, VS Code, MCP Inspector) benefits from reduced
 tool schema overhead.
 """
 
+import contextvars
+import functools
 import inspect
 import logging
 import threading
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, MutableMapping
 from typing import Any, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
@@ -49,8 +51,38 @@ from kubeflow_mcp.core.resilience import get_breaker
 logger = logging.getLogger(__name__)
 
 # Populated by init_dynamic_tools() after server knows which tools are loaded.
-TOOL_REGISTRY: dict[str, dict[str, Any]] = {}
-TOOL_HIERARCHY: dict[str, list[str]] = {}
+_dynamic_state: contextvars.ContextVar[Any] = contextvars.ContextVar("dynamic_state", default=None)
+
+
+class _StateMapping(MutableMapping):
+    """Select the current server's registry, retaining the legacy default for direct calls."""
+
+    def __init__(self, index: int):
+        self.index = index
+        self.default: dict = {}
+
+    def _mapping(self):
+        state = _dynamic_state.get()
+        return self.default if state is None else state[self.index]
+
+    def __getitem__(self, key):
+        return self._mapping()[key]
+
+    def __setitem__(self, key, value):
+        self._mapping()[key] = value
+
+    def __delitem__(self, key):
+        del self._mapping()[key]
+
+    def __iter__(self) -> Iterator:
+        return iter(self._mapping())
+
+    def __len__(self) -> int:
+        return len(self._mapping())
+
+
+TOOL_REGISTRY = _StateMapping(0)
+TOOL_HIERARCHY = _StateMapping(1)
 
 
 def _build_args_model(func: Callable) -> type[BaseModel]:
@@ -360,6 +392,24 @@ class _EmbeddingCache:
 _embedding_cache = _EmbeddingCache()
 
 
+def bind_mode_tools(mode: str) -> list[Callable]:
+    """Bind all handlers, including execution, to the freshly initialized registry."""
+    state = (dict(TOOL_REGISTRY), dict(TOOL_HIERARCHY), _EmbeddingCache())
+
+    def bind(func: Callable) -> Callable:
+        @functools.wraps(func)
+        def wrapped(**kwargs):
+            token = _dynamic_state.set(state)
+            try:
+                return func(**kwargs)
+            finally:
+                _dynamic_state.reset(token)
+
+        return wrapped
+
+    return [bind(func) for func in get_mode_tools(mode)]
+
+
 MAX_QUERY_LENGTH = 500
 MAX_TOP_K = 20
 
@@ -415,7 +465,8 @@ def find_tools(query: str, top_k: int = 5) -> dict[str, Any]:
             ),
         }
 
-    embeddings, model = _embedding_cache.get()
+    state = _dynamic_state.get()
+    embeddings, model = (_embedding_cache if state is None else state[2]).get()
 
     if embeddings is None:
         return _keyword_search(query, top_k)

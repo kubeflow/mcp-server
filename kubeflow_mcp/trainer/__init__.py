@@ -409,6 +409,13 @@ PLATFORM ADMINISTRATION:
 }
 
 
+# Discovery guidance is embedded in planning for the existing instruction tiers.
+LAZY_GUIDANCE_SECTIONS = {
+    "discovery": "DISCOVERY (before training):"
+    + INSTRUCTION_SECTIONS["planning"]["full"].split("DISCOVERY (before training):", 1)[1]
+}
+
+
 __all__ = [
     "MODULE_INFO",
     "TOOLS",

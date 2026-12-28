@@ -79,8 +79,8 @@ def cli() -> None:
 @click.option(
     "--instruction-tier",
     default=None,
-    type=click.Choice(["full", "compact", "minimal"]),
-    help="Instruction verbosity: full (all guidance), compact (no resource refs), minimal (tool names only). "
+    type=click.Choice(["full", "compact", "minimal", "lazy"]),
+    help="Instruction verbosity: full, compact, minimal, or lazy (guidance on discovery). "
     "Falls back to KUBEFLOW_MCP_INSTRUCTION_TIER env var, config file, then 'full'.",
 )
 @click.option(

@@ -496,6 +496,21 @@ def test_find_tools_uses_rebuilt_registry_after_reinit(monkeypatch):
     assert [t["name"] for t in second["tools"]] == ["beta_tool"]
 
 
+def test_bound_semantic_handlers_keep_separate_embedding_caches(monkeypatch):
+    fake_module = types.SimpleNamespace(SentenceTransformer=lambda _name: _FakeEmbeddingModel())
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+    monkeypatch.setitem(sys.modules, "numpy", _FAKE_NUMPY)
+    dynamic_tools.init_dynamic_tools([alpha_tool], {})
+    first = dynamic_tools.bind_mode_tools("semantic")[0]
+    before = first(query="alpha")
+    dynamic_tools.init_dynamic_tools([beta_tool], {})
+    second = dynamic_tools.bind_mode_tools("semantic")[0]
+    assert [t["name"] for t in second(query="beta")["tools"]] == ["beta_tool"]
+    assert first(query="alpha") == before
+    assert [t["name"] for t in before["tools"]] == ["alpha_tool"]
+    assert "mode" not in before
+
+
 # Semantic mode registers only find_tools and execute_tool, so find_tools results are
 # the only place an agent can learn a tool's parameters before calling it.
 
