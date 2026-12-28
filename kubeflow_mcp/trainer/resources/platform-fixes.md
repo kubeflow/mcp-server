@@ -129,7 +129,9 @@ For `fine_tune()`, these volumes apply to ALL replicated jobs (node, dataset-ini
 **4. Pip package installation permission denied in run_custom_training()** — when using `run_custom_training(packages=[...])` on OpenShift under a restricted SCC, the SDK's pre-script pip install step attempts to run `pip install --user` which writes to `/.local`. Since user-defined emptyDir volumes are not mounted on the training container during this step, the job will fail immediately with:
 `PermissionError: [Errno 13] Permission denied: '/.local'`
 
-*Workaround*: Do **NOT** use the `packages` parameter on OpenShift. Instead, write a workaround directly in your training script to install the required packages to `/workspace/lib` (which is a writable emptyDir) and append it to `sys.path`:
+*Workaround*: Do **NOT** use the `packages` parameter on OpenShift. Instead, write a workaround directly in your training script to install the required packages to `/workspace/lib` (which is a writable emptyDir) and append it to `sys.path`.
+
+**Requires operator opt-in:** the script safety check flags `subprocess.run()`, so `run_custom_training(confirmed=True)` rejects this script unless `KUBEFLOW_MCP_UNSAFE_SCRIPTS=true` is set in the MCP server's environment. This setting turns off blocking for every flagged pattern in all scripts, not only this one. If it is not set, ask the operator instead of rewriting the script to get past the check.
 
 ```python
 import subprocess, sys, os
