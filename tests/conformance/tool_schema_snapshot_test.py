@@ -51,6 +51,8 @@ _UPDATE_ENV = "UPDATE_SCHEMA_SNAPSHOT"
 
 # Text fields stripped from the snapshot so wording edits don't churn it.
 _DOC_KEYS = {"description", "title"}
+# Mapping keywords whose keys are schema/parameter identifiers rather than keywords.
+_IDENTIFIER_MAP_KEYS = {"properties", "patternProperties", "$defs", "definitions"}
 
 
 @pytest.fixture
@@ -62,9 +64,17 @@ def _restore_persona():
 
 
 def _strip_doc_text(node: Any) -> Any:
-    """Recursively drop human-readable text keys from a JSON schema."""
+    """Recursively drop human-readable text keys while preserving identifier names."""
     if isinstance(node, dict):
-        return {k: _strip_doc_text(v) for k, v in node.items() if k not in _DOC_KEYS}
+        result: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _DOC_KEYS:
+                continue
+            if k in _IDENTIFIER_MAP_KEYS and isinstance(v, dict):
+                result[k] = {name: _strip_doc_text(schema) for name, schema in v.items()}
+            else:
+                result[k] = _strip_doc_text(v)
+        return result
     if isinstance(node, list):
         return [_strip_doc_text(item) for item in node]
     return node
@@ -97,6 +107,26 @@ async def _build_snapshot(clients: list[str] | None = None) -> dict[str, Any]:
 
 def _render(snapshot: dict[str, Any]) -> str:
     return json.dumps(snapshot, indent=2, sort_keys=True) + "\n"
+
+
+def test_strip_doc_text_preserves_parameter_names() -> None:
+    """Ensure parameter names like ``description`` and ``title`` survive stripping."""
+    schema = {
+        "title": "Args",
+        "description": "Tool args",
+        "type": "object",
+        "properties": {
+            "description": {"type": "string", "description": "Param doc", "title": "Desc"},
+            "title": {"type": "string", "description": "Title doc", "title": "Title"},
+        },
+    }
+    assert _strip_doc_text(schema) == {
+        "type": "object",
+        "properties": {
+            "description": {"type": "string"},
+            "title": {"type": "string"},
+        },
+    }
 
 
 @pytest.mark.parametrize(
