@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Iterator
@@ -27,7 +28,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 from kubernetes.client import CustomObjectsApi
-from kubernetes.config import kube_config
+from kubernetes.config import ConfigException, kube_config
 
 from kubeflow_mcp.common.utils import (
     MCP_MANAGED_LABEL,
@@ -214,11 +215,11 @@ class TestGetSparkSessionOwnership:
 
 
 class TestResetClients:
-    def test_reset_clears_cached_clients(self):
+    def test_reset_clears_cached_clients(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("KUBECONFIG", "/nonexistent/kubeconfig")
         reset_clients()
         clients = [MagicMock(name="client-1"), MagicMock(name="client-2")]
         with (
-            patch("kubernetes.config.load_kube_config"),
             patch("kubernetes.config.load_incluster_config"),
             patch("kubernetes.client") as mock_client,
         ):
@@ -274,7 +275,7 @@ class TestOneClusterPerServer:
         path = tmp_path / "config"
         _write_kubeconfig(path, "dev")
         monkeypatch.setenv("KUBECONFIG", str(path))
-        # The Spark SDK and list_kube_config_contexts() default to this constant.
+        # The Spark SDK defaults to this constant.
         monkeypatch.setattr(kube_config, "KUBE_CONFIG_DEFAULT_LOCATION", str(path))
         monkeypatch.setattr(
             "kubeflow_mcp.common.utils._SA_NAMESPACE_PATH", str(tmp_path / "not-in-a-pod")
@@ -345,6 +346,63 @@ class TestOneClusterPerServer:
         assert client.backend.namespace == "dev-ns"
         assert _host(client.backend.custom_api) == "https://dev.example"
         assert _host(get_custom_objects_api()) == "https://dev.example"
+
+    def test_kubeconfig_replaced_while_it_is_being_read(
+        self, kubeconfig: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The namespace and the connection settings come from a single read."""
+        text = kubeconfig.read_text(encoding="utf-8")
+        text = text.replace("dev.example", "other.example").replace("dev-ns", "other-ns")
+        safe_load = yaml.safe_load
+
+        def load_then_replace(stream: Any) -> Any:
+            loaded = safe_load(stream)
+            kubeconfig.write_text(text, encoding="utf-8")
+            return loaded
+
+        monkeypatch.setattr(kube_config.yaml, "safe_load", load_then_replace)
+
+        assert get_default_kubeconfig_namespace() == "dev-ns"
+        assert _host(get_custom_objects_api()) == "https://dev.example"
+
+    def test_broken_credentials_only_matter_when_connecting(self, kubeconfig: Path) -> None:
+        """Pipelines with its own URL needs the namespace, but not the Kubernetes login."""
+        good = kubeconfig.read_text(encoding="utf-8")
+        broken = yaml.safe_load(good)
+        broken["users"][0]["user"] = {"client-certificate": "gone.crt", "client-key": "gone.key"}
+        kubeconfig.write_text(yaml.safe_dump(broken), encoding="utf-8")
+
+        assert get_default_kubeconfig_namespace() == "dev-ns"
+        with pytest.raises(ConfigException, match="gone.crt"):
+            get_custom_objects_api()
+
+        # Nothing is connected yet, so the repaired file is used without a restart.
+        kubeconfig.write_text(good, encoding="utf-8")
+        assert _host(get_custom_objects_api()) == "https://dev.example"
+
+    @pytest.mark.parametrize("replaced", [False, True])
+    def test_refreshed_token_is_saved_unless_the_kubeconfig_was_replaced(
+        self, kubeconfig: Path, tmp_path: Path, replaced: bool
+    ) -> None:
+        """The Kubernetes client saves a new token by writing back the whole file it read."""
+        helper = tmp_path / "helper.py"
+        token = {"access_token": "new-token", "token_expiry": "2099-01-01T00:00:00Z"}
+        helper.write_text(f"print({json.dumps(json.dumps({'credential': token}))})")
+        config = yaml.safe_load(kubeconfig.read_text(encoding="utf-8"))
+        provider = {"cmd-path": sys.executable, "cmd-args": str(helper)}
+        config["users"][0]["user"] = {"auth-provider": {"name": "gcp", "config": provider}}
+        kubeconfig.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+        get_default_kubeconfig_namespace()
+        if replaced:
+            _write_kubeconfig(kubeconfig, "prod")
+        before = kubeconfig.read_text(encoding="utf-8")
+        configuration = get_custom_objects_api().api_client.configuration
+
+        assert configuration.api_key["authorization"] == "Bearer new-token"
+        after = kubeconfig.read_text(encoding="utf-8")
+        assert (after == before) is replaced
+        assert ("new-token" in after) is not replaced
 
     def test_spark_client_follows_the_same_context(self, kubeconfig: Path) -> None:
         pytest.importorskip("kubeflow.spark")
@@ -446,73 +504,80 @@ class TestOneClusterPerServer:
 
 
 class TestGetApiClientConfigLoading:
-    def _load(self, monkeypatch, kubeconfig):
-        if kubeconfig is None:
-            monkeypatch.delenv("KUBECONFIG", raising=False)
-        else:
-            monkeypatch.setenv("KUBECONFIG", kubeconfig)
+    @pytest.fixture(autouse=True)
+    def _fresh_client(self) -> Iterator[None]:
         reset_clients()
-        with (
-            patch("kubernetes.config.load_kube_config") as mock_kube,
-            patch("kubernetes.config.load_incluster_config") as mock_incluster,
-            patch("kubernetes.client"),
-        ):
-            _get_api_client()
+        with patch("kubernetes.config.load_incluster_config") as incluster:
+            yield
+        incluster.assert_not_called()
         reset_clients()
-        return mock_kube, mock_incluster
 
-    def test_single_kubeconfig_path(self, monkeypatch, tmp_path):
-        kubeconfig = tmp_path / "config"
-        _write_kubeconfig(kubeconfig, "dev")
-        mock_kube, mock_incluster = self._load(monkeypatch, str(kubeconfig))
-        mock_kube.assert_called_once_with(config_file=str(kubeconfig), context="dev")
-        mock_incluster.assert_not_called()
+    def test_single_kubeconfig_path(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        _write_kubeconfig(tmp_path / "config", "dev")
+        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "config"))
+        assert _get_api_client().configuration.host == "https://dev.example"
 
-    def test_kubeconfig_path_list(self, monkeypatch, tmp_path):
+    def test_kubeconfig_path_list(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         """A KUBECONFIG list loads when any entry exists; the client merges the list."""
-        existing = tmp_path / "b.yaml"
-        _write_kubeconfig(existing, "dev")
-        paths = os.pathsep.join([str(tmp_path / "missing.yaml"), str(existing)])
-        mock_kube, mock_incluster = self._load(monkeypatch, paths)
-        mock_kube.assert_called_once_with(config_file=paths, context="dev")
-        mock_incluster.assert_not_called()
+        _write_kubeconfig(tmp_path / "b.yaml", "dev")
+        paths = [str(tmp_path / "missing.yaml"), str(tmp_path / "b.yaml")]
+        monkeypatch.setenv("KUBECONFIG", os.pathsep.join(paths))
+        assert _get_api_client().configuration.host == "https://dev.example"
 
-    def test_empty_kubeconfig_uses_default_location(self, monkeypatch, tmp_path):
+    def test_empty_kubeconfig_uses_default_location(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("KUBECONFIG", "")
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("USERPROFILE", str(tmp_path))  # expanduser on Windows
         (tmp_path / ".kube").mkdir()
         _write_kubeconfig(tmp_path / ".kube" / "config", "dev")
-        mock_kube, mock_incluster = self._load(monkeypatch, "")
-        mock_kube.assert_called_once_with(config_file="~/.kube/config", context="dev")
-        mock_incluster.assert_not_called()
+        assert _get_api_client().configuration.host == "https://dev.example"
 
-    def test_kubeconfig_read_at_call_time(self, monkeypatch, tmp_path):
+    def test_kubeconfig_read_at_call_time(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         """KUBECONFIG set after import is honoured (KUBE_CONFIG_DEFAULT_LOCATION is not)."""
-        kubeconfig = tmp_path / "late.yaml"
-        _write_kubeconfig(kubeconfig, "dev")
-        with patch("kubernetes.config.KUBE_CONFIG_DEFAULT_LOCATION", "/nonexistent/kubeconfig"):
-            mock_kube, _ = self._load(monkeypatch, str(kubeconfig))
-        mock_kube.assert_called_once_with(config_file=str(kubeconfig), context="dev")
+        _write_kubeconfig(tmp_path / "late.yaml", "dev")
+        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "late.yaml"))
+        monkeypatch.setattr(kube_config, "KUBE_CONFIG_DEFAULT_LOCATION", "/nonexistent/kubeconfig")
+        assert _get_api_client().configuration.host == "https://dev.example"
 
-    def test_in_cluster_fallback_does_not_write_to_stdout(self, monkeypatch, capsys):
+    def test_relative_certificate_path(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A relative path is relative to its kubeconfig, not to the working directory."""
+        _write_kubeconfig(tmp_path / "config", "dev")
+        config = yaml.safe_load((tmp_path / "config").read_text(encoding="utf-8"))
+        config["clusters"][0]["cluster"]["certificate-authority"] = "ca.crt"
+        (tmp_path / "config").write_text(yaml.safe_dump(config), encoding="utf-8")
+        (tmp_path / "ca.crt").touch()
+        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "config"))
+        assert _get_api_client().configuration.ssl_ca_cert == str(tmp_path / "ca.crt")
+
+
+class TestGetApiClientInCluster:
+    def test_in_cluster_fallback_does_not_write_to_stdout(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         """The fallback notice must stay off stdout, which is the stdio transport's wire."""
         monkeypatch.setenv("KUBECONFIG", "/nonexistent/kubeconfig")
         reset_clients()
         with (
-            patch("kubernetes.config.load_kube_config") as mock_kube,
             patch("kubernetes.config.load_incluster_config") as mock_incluster,
             patch("kubernetes.client"),
         ):
             _get_api_client()
 
-        mock_kube.assert_not_called()
         mock_incluster.assert_called_once()
         assert capsys.readouterr().out == ""
         reset_clients()
 
 
 class TestGetDefaultKubeconfigNamespace:
-    def test_corrupt_kubeconfig_fails_when_not_running_in_cluster(self, monkeypatch, tmp_path):
+    def test_corrupt_kubeconfig_fails_when_not_running_in_cluster(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         kubeconfig = tmp_path / "corrupt-config"
         kubeconfig.touch()
         monkeypatch.setenv("KUBECONFIG", str(kubeconfig))
@@ -520,12 +585,8 @@ class TestGetDefaultKubeconfigNamespace:
             "kubeflow_mcp.common.utils._SA_NAMESPACE_PATH",
             str(tmp_path / "missing-service-account-namespace"),
         )
-        with patch(
-            "kubernetes.config.list_kube_config_contexts",
-            side_effect=ValueError("invalid kubeconfig"),
-        ):
-            with pytest.raises(RuntimeError, match="kubeconfig is invalid"):
-                get_default_kubeconfig_namespace()
+        with pytest.raises(RuntimeError, match="kubeconfig is invalid"):
+            get_default_kubeconfig_namespace()
 
 
 class TestGetCoreV1Api:
@@ -625,7 +686,7 @@ class TestGetTrainerClientForNamespace:
 
 class TestPipelinesClient:
     @pytest.fixture
-    def fake_sdk(self, monkeypatch, tmp_path):
+    def fake_sdk(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[ModuleType]:
         """A stand-in ``kubeflow.pipelines`` so the factory runs without kfp."""
         sdk = ModuleType("kubeflow.pipelines")
         sdk.KubernetesBackendConfig = lambda **kwargs: SimpleNamespace(**kwargs)

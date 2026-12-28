@@ -445,6 +445,7 @@ def k8s_writes():
 
     with (
         mock.patch("kubernetes.config.load_kube_config"),
+        mock.patch("kubernetes.config.kube_config.KubeConfigLoader.load_and_set"),
         mock.patch("kubernetes.config.load_incluster_config"),
         mock.patch("kubernetes.client.ApiClient.call_api", fake_call_api),
         # No GPUs exist behind the fake API, and the Hub check would reach the network.

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from collections.abc import Iterator
 
 import pytest
 
@@ -48,7 +49,7 @@ def _reset_circuit_breakers():
 
 
 @pytest.fixture(autouse=True)
-def _reset_kube_target():
+def _reset_kube_target() -> Iterator[None]:
     """Forget the kubeconfig context chosen by a previous test."""
     from kubeflow_mcp.common import utils
 

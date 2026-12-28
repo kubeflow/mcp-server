@@ -31,6 +31,7 @@ from kubeflow.trainer import TrainerClient
 if TYPE_CHECKING:
     from kubeflow.common.types import KubernetesBackendConfig
     from kubernetes import client as k8s_client
+    from kubernetes.config.kube_config import KubeConfigLoader
 
 logger = logging.getLogger(__name__)
 
@@ -49,11 +50,32 @@ class _KubeTarget(NamedTuple):
 
     context: str | None = None
     namespace: str | None = None
-    configuration: "k8s_client.Configuration | None" = None
+    loader: "KubeConfigLoader | None" = None
 
 
 _kube_target: _KubeTarget | None = None
 _kube_target_lock = threading.Lock()
+
+
+def _read_kubeconfig(paths: str) -> "KubeConfigLoader":
+    """Read the kubeconfig once, without logging in.
+
+    The namespace and the connection settings are both taken from the result, so they
+    belong together even if the file is replaced in the meantime.
+    """
+    from kubernetes.config import kube_config
+
+    merger = kube_config.KubeConfigMerger(paths)
+
+    def save_refreshed_token() -> None:
+        # This writes back the whole file, so leave it alone if it was replaced.
+        if kube_config.KubeConfigMerger(paths).config_files == merger.config_saved:
+            merger.save_changes()
+
+    # config_base_path=None keeps certificate paths relative to the file they are in.
+    return kube_config.KubeConfigLoader(
+        merger.config, config_base_path=None, config_persister=save_refreshed_token
+    )
 
 
 def _get_kube_target() -> _KubeTarget:
@@ -63,11 +85,7 @@ def _get_kube_target() -> _KubeTarget:
     per namespace, and each loads the kubeconfig itself. If they read
     ``current-context`` on their own, switching it while the server runs would
     leave one tool call checking ownership on one cluster and deleting on another.
-    The connection settings are loaded here too, so that they and the namespace come
-    from the same version of the file.
     """
-    from kubernetes import client, config
-
     global _kube_target
     with _kube_target_lock:
         if _kube_target is not None:
@@ -77,12 +95,11 @@ def _get_kube_target() -> _KubeTarget:
         # missing.
         paths = os.getenv("KUBECONFIG") or "~/.kube/config"
         if any(os.path.exists(os.path.expanduser(p)) for p in paths.split(os.pathsep) if p):
-            _, active = config.list_kube_config_contexts(config_file=paths)
+            loader = _read_kubeconfig(paths)
+            active = loader.current_context
             # "default" is the kubectl convention for a context without a namespace.
             namespace = active["context"].get("namespace") or "default"
-            config.load_kube_config(config_file=paths, context=active["name"])
-            configuration = client.Configuration.get_default_copy()
-            _kube_target = _KubeTarget(active["name"], str(namespace), configuration)
+            _kube_target = _KubeTarget(active["name"], str(namespace), loader)
             logger.info("Using kubeconfig context %s", active["name"])
         elif os.path.isfile(_SA_NAMESPACE_PATH):
             _kube_target = _KubeTarget()
@@ -101,9 +118,10 @@ def _trainer_backend_config(namespace: str | None = None) -> "KubernetesBackendC
     """
     from kubeflow.common.types import KubernetesBackendConfig
 
+    configuration = _get_api_client().configuration
     return KubernetesBackendConfig(
         namespace=namespace or _get_kube_target().namespace,
-        client_configuration=_get_api_client().configuration,
+        client_configuration=configuration,
     )
 
 
@@ -116,12 +134,24 @@ def _get_api_client() -> "k8s_client.ApiClient":
     """
     from kubernetes import client, config
 
-    # Not config.load_config(): it print()s its in-cluster fallback notice to
-    # stdout, the MCP wire under the stdio transport.
-    configuration = _get_kube_target().configuration
-    if configuration is None:
+    global _kube_target
+    target = _get_kube_target()
+    if target.loader is None:
+        # Not config.load_config(): it print()s its in-cluster fallback notice to
+        # stdout, the MCP wire under the stdio transport.
         config.load_incluster_config()
         configuration = client.Configuration.get_default_copy()
+    else:
+        # Configuration() would copy the process-wide default, which the Spark SDK sets.
+        configuration = type.__call__(client.Configuration)
+        try:
+            target.loader.load_and_set(configuration)
+        except Exception:
+            # Nothing is connected yet, so read the file again next time. It may get fixed.
+            with _kube_target_lock:
+                if _kube_target is target:
+                    _kube_target = None
+            raise
     configuration.retries = 1
     configuration.socket_options = None  # rely on OS defaults
     configuration.connect_timeout = K8S_TIMEOUT
