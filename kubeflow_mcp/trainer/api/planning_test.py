@@ -992,8 +992,13 @@ class TestPreFlight:
     @patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources")
     @patch("kubeflow_mcp.trainer.api.planning.check_compatibility")
     def test_pre_flight_warns_when_no_gpu_is_free(
-        self, mock_compat, mock_cluster, mock_runtimes, gpu_available, warns
-    ):
+        self,
+        mock_compat: MagicMock,
+        mock_cluster: MagicMock,
+        mock_runtimes: MagicMock,
+        gpu_available: int | None,
+        warns: bool,
+    ) -> None:
         mock_compat.return_value = {
             "success": True,
             "data": {"compatible": True, "blockers": [], "platform": "kubernetes"},
