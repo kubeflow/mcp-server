@@ -566,3 +566,90 @@ async def test_full_mode_instructions_have_no_tool_access_block():
     instructions, _ = await _instructions_and_tools("full")
 
     assert "TOOL ACCESS" not in instructions
+
+
+@pytest.mark.parametrize("mode", ["progressive", "semantic", "full"])
+async def test_lazy_instruction_guidance(mode, monkeypatch):
+    from kubeflow_mcp.core import dynamic_tools
+
+    monkeypatch.setattr(dynamic_tools._embedding_cache, "get", lambda: (None, None))
+    server = create_server(
+        clients=["trainer"], persona="platform-admin", mode=mode, instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        if mode == "full":
+            assert "TRAINING RULES:" in client.instructions
+            return
+        assert "TRAINING RULES:" not in client.instructions
+        if mode == "progressive":
+            result = await client.call_tool("list_tools", {"prefix": "training"})
+            assert "TRAINING RULES:" in result.structured_content["guidance"]
+        else:
+            result = await client.call_tool("find_tools", {"query": "training", "top_k": 20})
+            assert sum(t["category"] == "training" for t in result.structured_content["tools"]) > 1
+            guidance = result.structured_content["guidance"]
+            assert "TRAINING RULES:" in guidance["training"]
+            assert list(guidance).count("training") == 1
+
+
+@pytest.mark.parametrize("persona", ["readonly", "platform-admin"])
+async def test_lazy_guidance_excludes_filtered_tools(persona, tmp_policy_file):
+    tmp_policy_file({"policy": {"deny": ["delete_training_job"]}})
+    server = create_server(
+        clients=["trainer"], persona=persona, mode="progressive", instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        result = (await client.call_tool("list_tools", {"prefix": "monitoring"})).structured_content
+        assert "get_training_logs" in result["guidance"]
+        assert "delete_training_job" not in result["guidance"]
+
+
+async def test_lazy_runtime_discovery_guidance(monkeypatch):
+    from kubeflow_mcp.core import dynamic_tools
+
+    monkeypatch.setattr(dynamic_tools._embedding_cache, "get", lambda: (None, None))
+    server = create_server(
+        clients=["trainer"], persona="readonly", mode="semantic", instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        result = (
+            await client.call_tool("find_tools", {"query": "list_runtimes"})
+        ).structured_content
+        assert "list_runtimes" in result["guidance"]["discovery"]
+
+
+@pytest.mark.parametrize("first_tier", ["lazy", "full"])
+async def test_lazy_guidance_is_server_specific(first_tier):
+    first = create_server(
+        clients=["trainer"],
+        persona="platform-admin",
+        mode="progressive",
+        instruction_tier=first_tier,
+    )
+    async with Client(first) as client:
+        before = (await client.call_tool("list_tools", {"prefix": "training"})).structured_content
+        create_server(
+            clients=["trainer"],
+            persona="platform-admin",
+            mode="progressive",
+            instruction_tier="full" if first_tier == "lazy" else "lazy",
+        )
+        after = (await client.call_tool("list_tools", {"prefix": "training"})).structured_content
+    assert ("guidance" in before) == (first_tier == "lazy")
+    assert after == before
+
+
+async def test_lazy_semantic_guidance_multiple_categories(monkeypatch):
+    from kubeflow_mcp.core import dynamic_tools
+
+    monkeypatch.setattr(dynamic_tools._embedding_cache, "get", lambda: (None, None))
+    server = create_server(
+        clients=["trainer"], persona="platform-admin", mode="semantic", instruction_tier="lazy"
+    )
+    async with Client(server) as client:
+        result = (
+            await client.call_tool("find_tools", {"query": "training", "top_k": 20})
+        ).structured_content
+    categories = {tool["category"] for tool in result["tools"]}
+    assert {"training", "monitoring"} <= categories
+    assert {"training", "monitoring"} <= set(result["guidance"])

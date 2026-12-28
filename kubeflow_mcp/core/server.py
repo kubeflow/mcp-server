@@ -412,7 +412,9 @@ def _build_server_instructions(
     semantic ``mode`` a TOOL ACCESS block follows the header, since the tools named in
     the sections are reachable only through the meta-tools.
     """
-    sections = _sections_for_persona(persona)
+    if tier == "lazy" and mode == "full":
+        tier = "full"
+    sections = [] if tier == "lazy" else _sections_for_persona(persona)
     if allowed is None:
         allowed = get_allowed_tools(persona)
 
@@ -443,6 +445,28 @@ def _build_server_instructions(
     return result
 
 
+def _with_guidance(func, guidance):
+    """Bind discovery guidance to this server's registered handler."""
+
+    @functools.wraps(func)
+    def wrapper(**kwargs):
+        result = func(**kwargs)
+        if func.__name__ == "list_tools":
+            category = result.get("category")
+            if result.get("tools") and category in guidance:
+                result["guidance"] = guidance[category]
+        elif func.__name__ == "find_tools":
+            categories = dict.fromkeys(tool["category"] for tool in result.get("tools", []))
+            selected = {
+                category: guidance[category] for category in categories if category in guidance
+            }
+            if selected:
+                result["guidance"] = selected
+        return result
+
+    return wrapper
+
+
 def create_server(  # noqa: C901
     clients: list[str] | None = None,
     persona: str = "readonly",
@@ -460,7 +484,7 @@ def create_server(  # noqa: C901
               - "full": register all tools directly (default)
               - "progressive": 3 meta-tools (list_tools, describe_tools, execute_tool)
               - "semantic": 2 meta-tools (find_tools, execute_tool)
-        instruction_tier: Instruction verbosity — "full", "compact", or "minimal"
+        instruction_tier: Instruction verbosity — "full", "compact", "minimal", or "lazy"
         auth_provider: Optional FastMCP auth provider for HTTP transport.
 
     Returns:
@@ -559,10 +583,28 @@ def create_server(  # noqa: C901
         raise ValueError(f"Invalid mode '{mode}'. Must be one of: {', '.join(valid_modes)}")
 
     if mode in ("progressive", "semantic"):
+        guidance: dict[str, str] = {}
+        if instruction_tier == "lazy":
+            for module in loaded_modules.values():
+                for phase, section in getattr(module, "PHASE_TO_SECTION", {}).items():
+                    content = (
+                        getattr(module, "INSTRUCTION_SECTIONS", {}).get(section, {}).get("full", "")
+                    )
+                    content = getattr(module, "LAZY_GUIDANCE_SECTIONS", {}).get(phase, content)
+                    if content:
+                        denied = set(TOOL_TO_PHASE) - final_allowed
+                        lines = [
+                            line
+                            for line in content.splitlines()
+                            if not (set(re.findall(r"\b\w+\b", line)) & denied)
+                        ]
+                        guidance[phase] = "\n".join(lines)
         init_dynamic_tools(allowed_funcs, all_descriptions)
         meta_tools = get_mode_tools(mode)
 
         for meta_func in meta_tools:
+            if meta_func.__name__ in ("list_tools", "find_tools"):
+                meta_func = _with_guidance(meta_func, guidance)
             audited = _audit_wrap(
                 meta_func,
                 is_dynamic_execute_tool=meta_func.__name__ == "execute_tool",
