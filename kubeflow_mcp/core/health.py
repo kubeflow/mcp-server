@@ -74,7 +74,8 @@ def get_server_logs(
         limit: Maximum number of log entries to return (1-1000)
 
     Returns:
-        JSON with {logs: [{timestamp, level, message}]}
+        JSON with {logs: [{timestamp, level, message}]}. Entries about a tool call also
+        have tool, and success and duration_ms once it ran. Logged errors have exception.
     """
     try:
         if limit < 1:

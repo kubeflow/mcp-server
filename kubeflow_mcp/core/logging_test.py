@@ -20,6 +20,7 @@ import logging
 import re
 import sys
 import uuid
+from typing import Any
 
 import pytest
 
@@ -288,6 +289,62 @@ class TestLogPathsRedactConsistently:
         assert buffered == "calling API with Authorization: ***"
         assert buffered == structured
         assert buffered in ConsoleFormatter().format(record)
+
+
+class TestBufferedDetails:
+    """What get_server_logs can show about a tool call."""
+
+    def _emit(self, error: str | None = None, **extra: Any) -> dict[str, Any]:
+        exc_info = None
+        if error is not None:
+            try:
+                raise RuntimeError(error)
+            except RuntimeError:
+                exc_info = sys.exc_info()
+        logger = logging.getLogger("kubeflow_mcp.test")
+        BufferingHandler().emit(
+            logger.makeRecord(
+                logger.name,
+                logging.ERROR,
+                __file__,
+                1,
+                "tool_call_failed",
+                (),
+                exc_info,
+                extra=extra,
+            )
+        )
+        return get_log_buffer()[-1]
+
+    def test_keeps_call_outcome_and_traceback(self) -> None:
+        entry = self._emit("boom", tool="fine_tune", success=False, duration_ms=3)
+
+        assert (entry["tool"], entry["success"], entry["duration_ms"]) == ("fine_tune", False, 3)
+        assert entry["exception"].startswith("Traceback")
+        assert entry["exception"].endswith("RuntimeError: boom")
+
+    def test_plain_message_has_no_empty_details(self) -> None:
+        assert not {"tool", "success", "duration_ms", "exception"} & self._emit().keys()
+
+    def test_leaves_out_parameters_and_caller_context(self) -> None:
+        # Any caller can read the buffer, so it must not show what another caller sent.
+        token = request_context.set({"user": "alice"})
+        try:
+            entry = self._emit(tool="run_custom_training", parameters={"script": "import torch"})
+        finally:
+            request_context.reset(token)
+
+        assert "alice" not in str(entry)
+        assert "import torch" not in str(entry)
+
+    def test_redacts_exception(self) -> None:
+        assert _JWT not in self._emit(f"boom: token={_JWT}")["exception"]
+
+    def test_long_exception_keeps_the_end(self) -> None:
+        exception = self._emit("x" * 50_000 + " the actual cause")["exception"]
+
+        assert len(exception) < 5_000
+        assert exception.endswith("the actual cause")
 
 
 class TestCorrelationId:
