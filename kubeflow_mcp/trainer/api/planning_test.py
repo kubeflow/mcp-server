@@ -983,6 +983,35 @@ class TestPreFlight:
         data = res["data"]
         assert "No GPUs detected — LLM fine-tuning requires GPUs" in data["next_steps"]
 
+    @pytest.mark.parametrize(
+        ("gpu_available", "warns"),
+        [(0, True), (3, False), (None, False)],
+        ids=["none-free", "some-free", "unknown"],
+    )
+    @patch("kubeflow_mcp.trainer.api.discovery.list_runtimes")
+    @patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources")
+    @patch("kubeflow_mcp.trainer.api.planning.check_compatibility")
+    def test_pre_flight_warns_when_no_gpu_is_free(
+        self, mock_compat, mock_cluster, mock_runtimes, gpu_available, warns
+    ):
+        mock_compat.return_value = {
+            "success": True,
+            "data": {"compatible": True, "blockers": [], "platform": "kubernetes"},
+        }
+        mock_cluster.return_value = {
+            "success": True,
+            "data": {"gpu_total": 8, "gpu_available": gpu_available},
+        }
+        mock_runtimes.return_value = {
+            "success": True,
+            "data": {"runtimes": [{"name": "torchtune"}]},
+        }
+
+        data = pre_flight()["data"]
+        assert any("No GPUs are free" in step for step in data["next_steps"]) is warns
+        # Busy GPUs only delay the job, so the recommended tool stays the same.
+        assert data["tool_selection"]["recommended"] == "fine_tune"
+
     @patch("kubeflow_mcp.trainer.api.discovery.list_runtimes")
     @patch("kubeflow_mcp.trainer.api.planning.estimate_resources")
     @patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources")
