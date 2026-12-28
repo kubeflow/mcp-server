@@ -257,6 +257,9 @@ class TestRedactText:
                 r'{"args": "{\"password\": \"***\"}"}',
             ),
             ('{"password": "cut off he', '{"password": "***'),
+            ('{"password": "cut off \\', '{"password": "***'),
+            ('{"password": "cut off \\\\', '{"password": "***'),
+            ('{"db.password": "abc"}', '{"db.password": "***"}'),
         ],
         ids=[
             "json",
@@ -268,10 +271,24 @@ class TestRedactText:
             "json-inside-json",
             "json-under-harmless-key",
             "truncated",
+            "truncated-odd-backslashes",
+            "truncated-even-backslashes",
+            "dotted-key",
         ],
     )
-    def test_quoted_key_value_is_masked_inside_the_quotes(self, text, expected):
+    def test_quoted_key_value_is_masked_inside_the_quotes(self, text: str, expected: str) -> None:
         assert _redact_text(text) == expected
+
+    @pytest.mark.parametrize("levels", [0, 1, 2, 3])
+    @pytest.mark.parametrize("secret", ['head"tail', "tail\\", 'head\\"tail', "it's tail"])
+    def test_embedded_json_is_masked_and_stays_valid(self, levels: int, secret: str) -> None:
+        def embed(password: str) -> str:
+            text = json.dumps({"password": password, "user": "bob"})
+            for _ in range(levels):
+                text = json.dumps({"args": text})
+            return text
+
+        assert _redact_text(embed(secret)) == embed("***")
 
     @pytest.mark.parametrize(
         "text",
@@ -282,14 +299,13 @@ class TestRedactText:
             '{"imagePullSecrets": [{"name": "regcred"}]}',
         ],
     )
-    def test_quoted_pair_without_credential_untouched(self, text):
+    def test_quoted_pair_without_credential_untouched(self, text: str) -> None:
         assert _redact_text(text) == text
 
-    def test_backslash_run_in_quoted_value_is_fast(self):
-        # A pattern that can match a backslash two ways never finishes on this input.
-        text = '"password": "' + "\\" * 20_001
+    def test_long_backslash_run_is_fast(self) -> None:
+        text = '"password": "' + "\\" * 50_001
         start = time.monotonic()
-        _redact_text(text)
+        assert _redact_text(text) == '"password": "***'
         assert time.monotonic() - start < 2
 
 

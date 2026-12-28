@@ -38,11 +38,26 @@ _REDACT_KEY = re.compile(r"(?<!\w)(\w+)\s*[=:]\s*")
 # Taking the scheme word too covers ``Authorization: Bearer <jwt>``.
 _REDACT_VALUE = re.compile(r"(?:(?:bearer|basic|digest|token)\s+)?\S+", re.IGNORECASE)
 # ``"password": "x"`` in JSON or a Python dict: a quote sits between the key and the
-# colon, so ``_REDACT_KEY`` never sees it. Quotes may be escaped, as in JSON inside JSON.
-_QUOTED_KEY = re.compile(r"""(\\?["'])([\w-]+)\1\s*:\s*""")
-# Group 2 is the text inside the quotes; a cut-off value runs to the end of the text.
-# ``[^\\]`` must not match a backslash, or a run of them backtracks exponentially.
-_QUOTED_VALUE = re.compile(r"""(\\?["'])((?:(?!\1)(?:\\.|[^\\]))+)(?=\1|\Z)""", re.DOTALL)
+# colon, so ``_REDACT_KEY`` never sees it. Groups 4 and 5 are the value's opening quote.
+# JSON inside a JSON string has escaped quotes, one more level of backslashes each time.
+_QUOTED_KEY = re.compile(r"""(\\{0,7})(["'])([\w.-]+)\1\2\s*:\s*(\\{0,7})(["'])""")
+# Starting only at the front of a backslash run keeps a long run linear.
+_QUOTE = re.compile(r"""(?<!\\)(\\*)(["'])""")
+
+
+def _quoted_value_end(text: str, start: int, escapes: int, quote: str) -> int:
+    """Return where a quoted value ends, or the end of the text if it was cut off.
+
+    ``escapes`` is the number of backslashes before the opening quote. A quote inside
+    the value has more: at the top level ``"`` closes and ``\"`` does not, one level
+    down ``\"`` closes and ``\\\"`` does not. Escaped backslashes at the end of the
+    value come in groups of ``2 * (escapes + 1)``, so the remainder tells them apart.
+    """
+    for match in _QUOTE.finditer(text, start):
+        backslashes = len(match.group(1))
+        if match.group(2) == quote and backslashes % (2 * (escapes + 1)) == escapes:
+            return match.start(2) - escapes
+    return len(text)
 
 
 def _redact_quoted_pairs(text: str) -> str:
@@ -50,14 +65,14 @@ def _redact_quoted_pairs(text: str) -> str:
     pieces: list[str] = []
     pos = 0
     for key in _QUOTED_KEY.finditer(text):
-        if key.start() < pos or not is_sensitive_key(key.group(2)):
+        if key.start() < pos or not is_sensitive_key(key.group(3)):
             continue
-        value = _QUOTED_VALUE.match(text, key.end())
-        if value is None:
+        end = _quoted_value_end(text, key.end(), len(key.group(4)), key.group(5))
+        if end == key.end():
             continue
-        pieces.append(text[pos : value.start(2)])
+        pieces.append(text[pos : key.end()])
         pieces.append("***")
-        pos = value.end()
+        pos = end
     pieces.append(text[pos:])
     return "".join(pieces)
 
