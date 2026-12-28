@@ -333,16 +333,19 @@ TOOL ACCESS (progressive mode):
   list_tools() shows the categories and list_tools("<category>") the tools in one;
   read their parameters with describe_tools([...]), then run them with
   execute_tool(tool_name, {args}).
-- e.g. pre_flight(model="...") means execute_tool("pre_flight", {"model": "..."}).
 """,
     "semantic": """\
 TOOL ACCESS (semantic mode):
 - The tool calls named in these instructions are not registered directly. Find them
   with find_tools("what you want to do"), then run them with
   execute_tool(tool_name, {args}).
-- e.g. pre_flight(model="...") means execute_tool("pre_flight", {"model": "..."}).
 """,
 }
+
+# pre_flight is a trainer tool, so the example is added only with that client.
+_DYNAMIC_MODE_TRAINER_EXAMPLE = (
+    '- e.g. pre_flight(model="...") means execute_tool("pre_flight", {"model": "..."}).\n'
+)
 
 
 def _derive_tier(full_text: str, tier: str, allowed: set[str] | None = None) -> str:
@@ -447,10 +450,13 @@ def _build_server_instructions(
         for uri, (_, desc) in getattr(module, "CLIENT_RESOURCES", {}).items():
             resource_lines.append(f"- {uri} -> {desc}")
 
-    result = _build_header("trainer" in loaded_modules)
+    trainer_loaded = "trainer" in loaded_modules
+    result = _build_header(trainer_loaded)
     tool_access = _DYNAMIC_MODE_TOOL_ACCESS.get(mode)
     if tool_access:
         result += "\n" + tool_access
+        if trainer_loaded:
+            result += _DYNAMIC_MODE_TRAINER_EXAMPLE
     if fragments:
         result += "\n" + "\n\n".join(fragments) + "\n"
     if resource_lines and tier == "full":

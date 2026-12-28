@@ -100,7 +100,7 @@ def test_lifecycle_guidance_reaches_personas_with_lifecycle_tools():
 
 
 @pytest.mark.parametrize("client", ["pipelines", "spark", "optimizer"])
-def test_header_omits_trainer_guidance_when_trainer_is_not_loaded(client):
+def test_header_omits_trainer_guidance_when_trainer_is_not_loaded(client: str) -> None:
     modules = {client: importlib.import_module(CLIENT_MODULES[client])}
     instr = _build_server_instructions(modules, "readonly", "full")
     assert "TrainJob CRD must exist" not in instr
@@ -111,8 +111,20 @@ def test_header_omits_trainer_guidance_when_trainer_is_not_loaded(client):
     assert "ALWAYS preview before submitting" in instr
 
 
-def test_header_keeps_trainer_guidance_when_trainer_is_loaded():
+def test_header_keeps_trainer_guidance_when_trainer_is_loaded() -> None:
     instr = _build_server_instructions(_modules(), "readonly", "minimal")
     assert "TrainJob CRD must exist" in instr
     assert "1. PLANNING -> 2. DISCOVERY -> 3. TRAINING -> 4. MONITORING" in instr
     assert "Use get_training_events() to debug stuck/failed jobs" in instr
+
+
+@pytest.mark.parametrize("mode", ["progressive", "semantic"])
+def test_dynamic_mode_example_uses_trainer_tool_only_when_loaded(mode: str) -> None:
+    optimizer = {"optimizer": importlib.import_module(CLIENT_MODULES["optimizer"])}
+    without_trainer = _build_server_instructions(optimizer, "readonly", "full", mode=mode)
+    assert "TOOL ACCESS" in without_trainer
+    assert "execute_tool(tool_name, {args})" in without_trainer
+    assert 'execute_tool("pre_flight"' not in without_trainer
+
+    with_trainer = _build_server_instructions(_modules(), "readonly", "full", mode=mode)
+    assert 'execute_tool("pre_flight"' in with_trainer
