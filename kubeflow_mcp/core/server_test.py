@@ -23,6 +23,7 @@ See also: kubeflow_mcp/trainer/api/architecture_test.py for full metadata consis
 import contextlib
 import hashlib
 import importlib
+from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
@@ -300,7 +301,7 @@ class TestNextHintNamesAvailableTools:
     """``_meta.next`` must not suggest a tool that this server does not offer."""
 
     @pytest.mark.parametrize("mode", ["full", "progressive"])
-    async def test_persona(self, mode):
+    async def test_persona(self, mode: str) -> None:
         hints = await _next_hints(
             ["get_runtime", "get_training_events", "list_runtimes"], persona="readonly", mode=mode
         )
@@ -310,19 +311,21 @@ class TestNextHintNamesAvailableTools:
             "list_runtimes": TOOL_NEXT_HINTS["list_runtimes"],
         }
 
-    async def test_client_not_loaded(self):
+    async def test_client_not_loaded(self) -> None:
         hint = await _next_hints(["wait_for_training"], persona="ml-engineer")
         assert hint == {"wait_for_training": "Check get_training_logs(name) for final output."}
         hint = await _next_hints(["get_best_trial"], persona="ml-engineer", clients=["optimizer"])
         assert hint == {"get_best_trial": None}
 
-    async def test_hint_kept_when_both_clients_are_loaded(self):
+    async def test_hint_kept_when_both_clients_are_loaded(self) -> None:
         tools = ["wait_for_training", "get_best_trial"]
         hints = await _next_hints(tools, persona="ml-engineer", clients=["trainer", "optimizer"])
         assert hints == {name: TOOL_NEXT_HINTS[name] for name in tools}
 
     @pytest.mark.parametrize("policy", [{"read_only": True}, {"deny": ["fine_tune"]}])
-    async def test_policy_file(self, tmp_policy_file, policy):
+    async def test_policy_file(
+        self, tmp_policy_file: Callable[[dict[str, Any]], Any], policy: dict[str, Any]
+    ) -> None:
         tmp_policy_file({"policy": policy})
         hints = await _next_hints(["get_runtime", "list_runtimes"], persona="platform-admin")
         assert hints == {
@@ -330,7 +333,7 @@ class TestNextHintNamesAvailableTools:
             "list_runtimes": TOOL_NEXT_HINTS["list_runtimes"],
         }
 
-    async def test_available_alternative_is_kept(self):
+    async def test_available_alternative_is_kept(self) -> None:
         """The default persona keeps the read-only half of a hint."""
         hints = await _next_hints(
             ["katib_pre_flight", "get_spark_session", "list_experiments"],
