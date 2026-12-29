@@ -70,6 +70,16 @@ from kubeflow_mcp.trainer.api.platform import (
                 "confirmed": False,
             },
         ),
+        TestCase(
+            name="rejects metadata None",
+            expected_status=FAILED,
+            config={
+                "name": "torchtune-llama",
+                "patch": {"metadata": None},
+                "confirmed": True,
+            },
+            expected_error_code=VALIDATION_ERROR,
+        ),
     ],
 )
 def test_patch_runtime_validation(test_case):
@@ -338,6 +348,42 @@ def test_patch_runtime_merges_volume_mounts_by_mount_path(mock_k8s_apis):
 
     mounts = _sent_jobs(api)[1]["containers"][0]["volumeMounts"]
     assert [m["mountPath"] for m in mounts] == ["/data/train", "/data/eval"]
+
+
+def test_patch_runtime_replaces_env_and_volume_sources(mock_k8s_apis):
+    api = mock_k8s_apis["custom"]
+    current = _runtime_with_jobs()
+    node = current["spec"]["template"]["spec"]["replicatedJobs"][1]
+    node["containers"][0]["env"] = [{"name": "TOKEN", "value": "plain"}]
+    node["volumes"] = [{"name": "data", "emptyDir": {}}]
+    api.get_cluster_custom_object.return_value = current
+    api.patch_cluster_custom_object.return_value = {"metadata": {}}
+    patch_body = _patch_jobs(
+        [
+            {
+                "name": "node",
+                "containers": [
+                    {
+                        "name": "node",
+                        "env": [
+                            {
+                                "name": "TOKEN",
+                                "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}},
+                            }
+                        ],
+                    }
+                ],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "c"}}],
+            }
+        ]
+    )
+
+    verify_tool_success(patch_runtime("torchtune-llama", patch=patch_body, confirmed=True))
+
+    sent = _sent_jobs(api)[1]
+    env = sent["containers"][0]["env"]
+    assert env == [{"name": "TOKEN", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}]
+    assert sent["volumes"] == [{"name": "data", "persistentVolumeClaim": {"claimName": "c"}}]
 
 
 def test_patch_runtime_keeps_caller_resource_version(mock_k8s_apis):
