@@ -24,6 +24,7 @@ from kubeflow_mcp.common.types import (
     ToolError,
     ToolResponse,
     exception_details,
+    has_k8s_status,
     is_k8s_forbidden,
     is_k8s_not_found,
 )
@@ -44,6 +45,12 @@ _TRUNCATION_MARKER = "... (logs truncated)\n"
 # ``sdk_contracts_test.py`` against the installed SDK.
 _MISSING_POD_RE = re.compile(r"\bno (?:server|driver) pod\b", re.IGNORECASE)
 
+# The kubelet refuses a log read with HTTP 400 while the container is waiting:
+# ``container "c" in pod "p" is waiting to start: ContainerCreating``. The reason
+# separates a pod that is still starting from one that cannot (image pull errors).
+# Other 400s, such as an ambiguous container name, do not carry this wording.
+_CONTAINER_WAITING_RE = re.compile(r"is waiting to start(?:: (?P<reason>[^\"\\]+))?")
+
 
 def _is_missing_server_pod(exc: Exception) -> bool:
     """Return True when *exc* reports a session without a server (driver) pod."""
@@ -52,6 +59,23 @@ def _is_missing_server_pod(exc: Exception) -> bool:
         for e in (exc, exc.__cause__, exc.__context__)
         if e is not None
     )
+
+
+def _container_waiting_reason(exc: BaseException) -> str | None:
+    """Return why the driver container has not started, or None for any other error.
+
+    The SDK wraps the API error twice, so the whole chain is searched.
+    """
+    if not has_k8s_status(exc, 400):
+        return None
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if match := _CONTAINER_WAITING_RE.search(str(current)):
+            return match["reason"] or "no reason given"
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def get_spark_session_logs(
@@ -79,8 +103,8 @@ def get_spark_session_logs(
         - ``truncated`` (bool): True if log lines or characters were dropped to honor limits
 
     Raises:
-        ToolError: If the session is not found (``RESOURCE_NOT_FOUND``) or has no
-        driver pod yet (``VALIDATION_ERROR``).
+        ToolError: If the session is not found (``RESOURCE_NOT_FOUND``), or has no
+        driver pod or no started driver container yet (``VALIDATION_ERROR``).
     """
     ns_err = check_namespace_allowed(namespace)
     if ns_err is not None:
@@ -170,6 +194,24 @@ def get_spark_session_logs(
                     f"provisioning. Check get_spark_session(name='{name}')."
                 ),
                 error_code=ErrorCode.VALIDATION_ERROR,
+            ).model_dump()
+        # A container that has not started is a state of this session, not an
+        # API failure: as SDK_ERROR, a few early log reads would open the
+        # breaker that every session shares.
+        waiting_reason = _container_waiting_reason(e)
+        if waiting_reason is not None:
+            return ToolError(
+                error=(
+                    f"SparkConnect session '{name}' has no logs yet: its driver container "
+                    f"has not started ({waiting_reason})"
+                ),
+                error_code=ErrorCode.VALIDATION_ERROR,
+                details=exception_details(e),
+                hint=(
+                    "If the container is still being created, retry shortly. If the reason "
+                    "is an image or configuration error, retrying will not help: check the "
+                    "driver pod's events with kubectl describe pod."
+                ),
             ).model_dump()
         return ToolError(
             error=str(e),

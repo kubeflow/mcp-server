@@ -14,12 +14,27 @@
 
 """Tests for spark monitoring tools (SparkConnect driver logs)."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from kubeflow_mcp.common.constants import is_infrastructure_error
 from kubeflow_mcp.spark.api import monitoring
 from kubeflow_mcp.spark.api.monitoring import _TRUNCATION_MARKER
+
+
+def _log_read_error(status: int, message: str) -> RuntimeError:
+    """An API error on the log read, wrapped twice the way the SDK does."""
+    from kubernetes.client.exceptions import ApiException
+
+    api_error = ApiException(status=status, reason="Bad Request")
+    api_error.body = json.dumps({"kind": "Status", "message": message, "code": status})
+    inner = RuntimeError("Failed to retrieve pod logs.")
+    inner.__cause__ = api_error
+    outer = RuntimeError("Failed to get logs for SparkConnect: default/x")
+    outer.__cause__ = inner
+    return outer
 
 
 class TestLogs:
@@ -91,6 +106,43 @@ class TestLogs:
         with patch.object(monitoring, "get_spark_client_for_namespace", return_value=client):
             out = monitoring.get_spark_session_logs("x")
         assert out["error_code"] == "VALIDATION_ERROR"
+
+    @pytest.mark.parametrize(
+        ("suffix", "reason"),
+        [
+            (": ContainerCreating", "ContainerCreating"),
+            (": image can't be pulled", "image can't be pulled"),
+            (": trying and failing to pull image", "trying and failing to pull image"),
+            # The kubelet's wording when the container state is not known yet.
+            (" - no logs yet", "no reason given"),
+        ],
+    )
+    def test_container_not_started_does_not_count_toward_breaker(
+        self, mock_spark_client, suffix, reason
+    ):
+        mock_spark_client.get_session_logs.side_effect = _log_read_error(
+            400, f'container "spark" in pod "x-server" is waiting to start{suffix}'
+        )
+        out = monitoring.get_spark_session_logs("x")
+        assert out["error_code"] == "VALIDATION_ERROR"
+        assert not is_infrastructure_error(out)
+        assert f"has not started ({reason})" in out["error"]
+        assert "kubectl describe pod" in out["hint"]
+
+    @pytest.mark.parametrize(
+        ("status", "message"),
+        [
+            (400, "a container name must be specified for pod x-server, choose one of: [a b]"),
+            (500, 'container "spark" in pod "x-server" is waiting to start: ContainerCreating'),
+        ],
+    )
+    def test_other_log_errors_are_not_reported_as_not_started(
+        self, mock_spark_client, status, message
+    ):
+        mock_spark_client.get_session_logs.side_effect = _log_read_error(status, message)
+        out = monitoring.get_spark_session_logs("x")
+        assert out["error_code"] == "SDK_ERROR"
+        assert "has not started" not in out["error"]
 
     def test_forbidden_logs_are_permission_denied(self):
         from kubernetes.client.exceptions import ApiException
