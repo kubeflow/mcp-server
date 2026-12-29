@@ -226,34 +226,58 @@ class TestCircuitBreaker:
         assert cb.failure_count == num_threads * ops_per_thread
         assert cb.state == CircuitState.CLOSED
 
-    def test_concurrent_record_failure_and_success_is_race_free(self):
-        """Concurrent mixed failure and success calls must preserve state invariants."""
-        cb = CircuitBreaker(failure_threshold=5, recovery_timeout=60.0)
-        num_threads = 8
-        ops_per_thread = 100
-        barrier = threading.Barrier(num_threads)
-        errors: list[Exception] = []
+    def test_concurrent_half_open_successes_close_circuit(self):
+        """Concurrent record_success calls for all probes must close the circuit cleanly."""
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0.0, half_open_max_calls=5)
+        cb.record_failure()
+        assert cb.state == CircuitState.OPEN
 
-        def worker(fail: bool):
-            try:
-                barrier.wait()
-                for _ in range(ops_per_thread):
-                    if fail:
-                        cb.record_failure()
-                    else:
-                        cb.record_success()
-            except Exception as exc:
-                errors.append(exc)
+        generations = [cb.acquire() for _ in range(cb.half_open_max_calls)]
+        assert all(g == 1 for g in generations)
+        assert cb.state == CircuitState.HALF_OPEN
 
-        threads = [threading.Thread(target=worker, args=(i % 2 == 0,)) for i in range(num_threads)]
+        barrier = threading.Barrier(cb.half_open_max_calls)
+
+        def worker(gen: int | None):
+            barrier.wait()
+            cb.record_success(gen)
+
+        threads = [threading.Thread(target=worker, args=(g,)) for g in generations]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
 
-        assert errors == []
-        assert cb.state in {CircuitState.CLOSED, CircuitState.OPEN}
-        assert cb.failure_count >= 0
+        assert cb.state == CircuitState.CLOSED
+        assert cb.failure_count == 0
+
+    def test_concurrent_half_open_limits_probes_to_max_calls(self):
+        """Only half_open_max_calls threads may acquire probes in a half-open window."""
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0.0, half_open_max_calls=3)
+        cb.record_failure()
+        assert cb.state == CircuitState.OPEN
+
+        num_threads = 10
+        barrier = threading.Barrier(num_threads)
+        generations: list[int | None] = []
+        results_lock = threading.Lock()
+
+        def worker():
+            barrier.wait()
+            gen = cb.acquire()
+            with results_lock:
+                generations.append(gen)
+
+        threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        granted = [g for g in generations if g is not None]
+        assert len(granted) == cb.half_open_max_calls
+        assert set(granted) == {1}
+        assert cb.state == CircuitState.HALF_OPEN
 
 
 # ─── get_breaker / configure ────────────────────────────────────────────────
