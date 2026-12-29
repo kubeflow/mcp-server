@@ -177,7 +177,7 @@ class TestStalledSessionHints:
         steps = discovery.get_spark_session("x")["data"]["next_steps"]
         assert len(steps) == 1
         assert "poll until state is Ready" in steps[0]
-        assert "5 minutes" in steps[0]
+        assert "after 5 minutes, stop polling and look for the cause" in steps[0]
 
     @pytest.mark.parametrize("state", ["NotReady", "Provisioning"])
     def test_stalled_session_points_at_diagnosis_not_polling(self, mock_spark_client, state):

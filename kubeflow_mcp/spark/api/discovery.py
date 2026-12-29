@@ -41,9 +41,9 @@ SESSION_STATES = ("Provisioning", "Ready", "Running", "NotReady", "Failed")
 
 # The Spark Operator only ever sets Ready or NotReady on a SparkConnect (checked
 # through v2.6.1), never Failed. A server that cannot start (image pull failure,
-# crash loop, unschedulable pod) therefore stays NotReady indefinitely, and
-# "poll until Ready" would never end. Past this age the hints switch to diagnosis.
-# It matches create_spark_session's default readiness timeout.
+# crash loop, unschedulable pod) therefore stays NotReady until the cause clears,
+# which may be never, and "poll until Ready" might not end. Past this age the hints
+# switch to diagnosis. It matches create_spark_session's default readiness timeout.
 STALLED_SESSION_SECONDS = 300
 
 
@@ -82,8 +82,8 @@ def _starting_session_steps(
     if age is None or age < STALLED_SESSION_SECONDS:
         return [
             f"{_call_hint('get_spark_session', name, namespace)} — poll until state is Ready. "
-            f"If it is still not Ready after {STALLED_SESSION_SECONDS // 60} minutes it will "
-            "not recover on its own: the operator never marks a stuck session Failed",
+            f"If it is still not Ready after {STALLED_SESSION_SECONDS // 60} minutes, stop "
+            "polling and look for the cause: the operator never marks a stuck session Failed",
         ]
     stalled_for = _format_age(age)
     if driver_pod:
