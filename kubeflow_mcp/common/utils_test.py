@@ -22,6 +22,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from kubernetes.client import Configuration
 
 from kubeflow_mcp.common.utils import (
     MCP_MANAGED_LABEL,
@@ -50,6 +51,9 @@ from kubeflow_mcp.common.utils import (
 PATCH_CUSTOM_API = "kubeflow_mcp.common.utils.get_custom_objects_api"
 PATCH_GET_API_CLIENT = "kubeflow_mcp.common.utils._get_api_client"
 PATCH_TRAINER_CLIENT = "kubeflow_mcp.common.utils.get_trainer_client"
+PATCH_API_CLIENT = "kubeflow_mcp.common.utils._get_api_client"
+# The SDK validates the type, so the stand-in must hold a real Configuration.
+SERVER_API_CLIENT = SimpleNamespace(configuration=Configuration())
 
 
 @pytest.mark.parametrize(
@@ -371,8 +375,9 @@ class TestGetTrainerClientForNamespace:
         result = get_trainer_client_for_namespace(None)
         assert result is sentinel
 
+    @patch(PATCH_API_CLIENT, return_value=SERVER_API_CLIENT)
     @patch("kubeflow_mcp.common.utils.TrainerClient")
-    def test_explicit_namespace_creates_new_client(self, mock_cls):
+    def test_explicit_namespace_creates_new_client(self, mock_cls, _mock_api):
         from kubeflow_mcp.common.utils import _ns_client_cache, _ns_client_lock
 
         with _ns_client_lock:
@@ -384,8 +389,9 @@ class TestGetTrainerClientForNamespace:
         with _ns_client_lock:
             _ns_client_cache.pop("test-ns", None)
 
+    @patch(PATCH_API_CLIENT, return_value=SERVER_API_CLIENT)
     @patch("kubeflow_mcp.common.utils.TrainerClient")
-    def test_cached_namespace_returns_same_client(self, mock_cls):
+    def test_cached_namespace_returns_same_client(self, mock_cls, _mock_api):
         from kubeflow_mcp.common.utils import _ns_client_cache, _ns_client_lock
 
         with _ns_client_lock:
@@ -397,6 +403,42 @@ class TestGetTrainerClientForNamespace:
         assert mock_cls.call_count == 1
         with _ns_client_lock:
             _ns_client_cache.pop("cache-ns", None)
+
+
+class TestTrainerClientsShareServerConfig:
+    """The SDK client must target the cluster the server's own client reads."""
+
+    @patch(PATCH_API_CLIENT, return_value=SERVER_API_CLIENT)
+    @patch("kubeflow_mcp.common.utils.TrainerClient")
+    def test_singleton_uses_server_configuration(self, mock_cls, _mock_api) -> None:
+        from kubeflow_mcp.common.utils import get_trainer_client
+
+        get_trainer_client.cache_clear()
+        try:
+            get_trainer_client()
+        finally:
+            get_trainer_client.cache_clear()
+
+        cfg = mock_cls.call_args.kwargs["backend_config"]
+        assert cfg.client_configuration is SERVER_API_CLIENT.configuration
+        assert cfg.namespace is None
+
+    @patch(PATCH_API_CLIENT, return_value=SERVER_API_CLIENT)
+    @patch("kubeflow_mcp.common.utils.TrainerClient")
+    def test_namespaced_client_uses_server_configuration(self, mock_cls, _mock_api) -> None:
+        from kubeflow_mcp.common.utils import _ns_client_cache, _ns_client_lock
+
+        with _ns_client_lock:
+            _ns_client_cache.pop("share-ns", None)
+        try:
+            get_trainer_client_for_namespace("share-ns")
+        finally:
+            with _ns_client_lock:
+                _ns_client_cache.pop("share-ns", None)
+
+        cfg = mock_cls.call_args.kwargs["backend_config"]
+        assert cfg.client_configuration is SERVER_API_CLIENT.configuration
+        assert cfg.namespace == "share-ns"
 
 
 class TestPipelinesClient:

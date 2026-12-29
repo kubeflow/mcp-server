@@ -123,13 +123,27 @@ def get_trainer_custom_objects_api() -> "k8s_client.CustomObjectsApi":
     return get_custom_objects_api()
 
 
+def _trainer_backend_config(namespace: str | None = None) -> Any:
+    """Backend config that reuses the server's own Kubernetes configuration.
+
+    Left alone, the SDK loads the kubeconfig itself at its own time and can pick a
+    different cluster than the one the ownership checks read.
+    """
+    from kubeflow.common.types import KubernetesBackendConfig
+
+    return KubernetesBackendConfig(
+        namespace=namespace, client_configuration=_get_api_client().configuration
+    )
+
+
 @lru_cache(maxsize=1)
 def get_trainer_client() -> TrainerClient:
     """Get or create TrainerClient singleton.
 
-    Uses default KubernetesBackendConfig with current kubeconfig context.
+    Built from the server's own Kubernetes configuration, so it targets the same
+    cluster as the ownership checks.
     """
-    return TrainerClient()
+    return TrainerClient(backend_config=_trainer_backend_config())
 
 
 _ns_client_cache: dict[str, Any] = {}
@@ -149,9 +163,7 @@ def get_trainer_client_for_namespace(namespace: str | None = None) -> Any:
     with _ns_client_lock:
         if namespace in _ns_client_cache:
             return _ns_client_cache[namespace]
-        from kubeflow.common.types import KubernetesBackendConfig
-
-        client = TrainerClient(backend_config=KubernetesBackendConfig(namespace=namespace))
+        client = TrainerClient(backend_config=_trainer_backend_config(namespace))
         if len(_ns_client_cache) >= _NS_CLIENT_CACHE_MAX:
             oldest = next(iter(_ns_client_cache))
             del _ns_client_cache[oldest]
