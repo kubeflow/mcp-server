@@ -43,7 +43,7 @@ The `Makefile` targets require `bash`, `make`, and GNU `sed`. On Windows, run th
    powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
    ```
 
-2. Sync all optional extras and dev dependencies (plain `uv sync` omits extras and dev tools):
+2. Sync all optional extras and dev dependencies (plain `uv sync` omits optional extras; the `dev` group is included by default, but is specified explicitly here for clarity):
    ```powershell
    uv sync --all-extras --group dev
    ```
