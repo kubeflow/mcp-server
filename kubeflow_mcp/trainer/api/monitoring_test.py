@@ -494,6 +494,9 @@ class TestGetTrainingLogs:
         result = get_training_logs("crash-job", step="node-0")
         assert result["success"] is True
         assert "previous crash output" in result["data"]["logs"]
+        assert any(
+            "previous (terminated) container" in step for step in result["data"]["next_steps"]
+        )
         mock_v1.list_namespaced_pod.assert_called_once_with(
             namespace="default",
             label_selector=trainer_constants.POD_LABEL_SELECTOR.format(trainjob_name="crash-job"),

@@ -431,16 +431,27 @@ def get_training_logs(
             "logs": sanitized,
             "lines": len(sanitized.splitlines()) if sanitized else 0,
         }
+        next_steps: list[str] = []
+        if _fallback_was_used and sanitized:
+            next_steps.append(
+                "These logs are from the previous (terminated) container; "
+                "the active container had none. They may describe a crash "
+                "the current attempt has not hit."
+            )
         if availability_hint:
-            data["next_steps"] = [availability_hint]
+            next_steps.append(availability_hint)
 
         hint = extract_failure_hint(logs)
         if hint:
             data["failure_hint"] = hint
-            data["next_steps"] = [
-                f"Detected {hint['category']}: {hint['suggestion']}",
-                "Read trainer://guides/troubleshooting for detailed fixes",
-            ]
+            next_steps.extend(
+                [
+                    f"Detected {hint['category']}: {hint['suggestion']}",
+                    "Read trainer://guides/troubleshooting for detailed fixes",
+                ]
+            )
+        if next_steps:
+            data["next_steps"] = next_steps
 
         return ToolResponse(data=data).model_dump()
 
