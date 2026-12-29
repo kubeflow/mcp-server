@@ -20,6 +20,7 @@ dependencies = [
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "click>=8.0",
+    "httpx2>=2.13.1",
     "kubeflow>=0.5.0,<0.6.0",
     # Imported directly by the optimizer client to build V1beta1Experiment CRs.
     # Ships as a dependency of `kubeflow`, but declared here because we import
@@ -53,7 +54,6 @@ dev = [
     "pytest-benchmark>=5.2.3",
     "pytest-cov>=4.0",
     "ruff>=0.9",
-    "httpx2>=2.13.1",
 ]
 docs = [
     "sphinx>=7.0",

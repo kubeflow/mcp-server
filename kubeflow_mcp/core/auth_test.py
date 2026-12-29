@@ -319,6 +319,13 @@ class TestOIDCDiscovery:
         assert reason in str(exc.value)
         assert "KUBEFLOW_MCP_JWKS_URI" in str(exc.value)
 
+    def test_malformed_issuer_url_refuses_to_start(self):
+        # Not mocked: httpx2 rejects the URL before it opens a connection.
+        with pytest.raises(ValueError, match="OIDC discovery failed.*Invalid port"):
+            build_auth_provider(
+                AuthConfig(issuer="https://keycloak.example.com:notaport", audience=AUDIENCE)
+            )
+
 
 class TestJWTVerification:
     async def test_accepts_token_issued_for_this_server(self, jwt_verifier):

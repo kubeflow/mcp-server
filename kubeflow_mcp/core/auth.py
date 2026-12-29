@@ -74,7 +74,7 @@ def discover_jwks_uri(issuer: str) -> str:
         response = httpx2.get(url, timeout=_DISCOVERY_TIMEOUT_SECONDS)
         response.raise_for_status()
         doc = response.json()
-    except (httpx2.HTTPError, ValueError) as e:
+    except (httpx2.HTTPError, httpx2.InvalidURL, ValueError) as e:
         raise ValueError(f"OIDC discovery failed: could not read {url} ({e}). {hint}") from e
 
     if not isinstance(doc, dict):
