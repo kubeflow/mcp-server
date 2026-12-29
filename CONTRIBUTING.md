@@ -34,6 +34,32 @@ We encourage the judicious use of AI/LLM tools; please refer to the [Kubeflow AI
    git checkout -b feat/your-feature
    ```
 
+### Windows (PowerShell)
+
+The `Makefile` targets require `bash`, `make`, and GNU `sed`. On Windows, run the `uv` commands directly:
+
+1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if you do not already have it:
+   ```powershell
+   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+   ```
+
+2. Sync all optional extras and dev dependencies (plain `uv sync` omits extras and dev tools):
+   ```powershell
+   uv sync --all-extras --group dev
+   ```
+   The lockfile targets Python `>=3.10,<3.13` (see `pyproject.toml`). If a newer Python (such as 3.13 or 3.14) is your default, pin a supported version explicitly:
+   ```powershell
+   uv sync --python 3.12 --all-extras --group dev
+   ```
+
+3. Install pre-commit hooks, run checks, and execute unit tests:
+   ```powershell
+   uv run pre-commit install
+   uv lock --check
+   uv run pre-commit run --all-files   # equivalent to `make verify`
+   uv run pytest                       # equivalent to `make test-python` (add `--cov=kubeflow_mcp` for coverage)
+   ```
+
 ## Development
 
 The Kubeflow MCP Server project includes a `Makefile` with several helpful commands to streamline your development workflow.
