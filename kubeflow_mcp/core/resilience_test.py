@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from unittest.mock import AsyncMock
@@ -204,7 +205,55 @@ class TestCircuitBreaker:
         assert cb.can_execute() is False
         assert cb.state == CircuitState.OPEN
 
-    # TODO(test): test thread safety with concurrent record_failure/record_success
+    def test_concurrent_record_failure_is_atomic(self):
+        """Concurrent record_failure calls must not lose increments."""
+        cb = CircuitBreaker(failure_threshold=10_000, recovery_timeout=60.0)
+        num_threads = 8
+        ops_per_thread = 100
+        barrier = threading.Barrier(num_threads)
+
+        def worker():
+            barrier.wait()
+            for _ in range(ops_per_thread):
+                cb.record_failure()
+
+        threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert cb.failure_count == num_threads * ops_per_thread
+        assert cb.state == CircuitState.CLOSED
+
+    def test_concurrent_record_failure_and_success_is_race_free(self):
+        """Concurrent mixed failure and success calls must preserve state invariants."""
+        cb = CircuitBreaker(failure_threshold=5, recovery_timeout=60.0)
+        num_threads = 8
+        ops_per_thread = 100
+        barrier = threading.Barrier(num_threads)
+        errors: list[Exception] = []
+
+        def worker(fail: bool):
+            try:
+                barrier.wait()
+                for _ in range(ops_per_thread):
+                    if fail:
+                        cb.record_failure()
+                    else:
+                        cb.record_success()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i % 2 == 0,)) for i in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        assert cb.state in {CircuitState.CLOSED, CircuitState.OPEN}
+        assert cb.failure_count >= 0
 
 
 # ─── get_breaker / configure ────────────────────────────────────────────────
@@ -341,7 +390,33 @@ class TestRateLimiter:
         monkeypatch.setattr("time.time", lambda: 0.0)
         assert rl.acquire() is True
 
-    # TODO(test): test thread safety with concurrent acquire
+    def test_concurrent_acquire_respects_capacity(self, monkeypatch):
+        """Concurrent acquire calls must never grant more tokens than capacity."""
+        monkeypatch.setattr("time.monotonic", lambda: 100.0)
+        capacity = 25
+        rl = RateLimiter(rate=10.0, capacity=float(capacity))
+        num_threads = 10
+        attempts_per_thread = 5
+        barrier = threading.Barrier(num_threads)
+        results: list[bool] = []
+        results_lock = threading.Lock()
+
+        def worker():
+            local_results: list[bool] = []
+            barrier.wait()
+            for _ in range(attempts_per_thread):
+                local_results.append(rl.acquire())
+            with results_lock:
+                results.extend(local_results)
+
+        threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == num_threads * attempts_per_thread
+        assert sum(results) == capacity
 
 
 # ─── retry_with_backoff ─────────────────────────────────────────────────────
@@ -377,7 +452,41 @@ class TestRetryWithBackoff:
         with pytest.raises(ValueError, match="permanent"):
             always_fail()
 
-    # TODO(test): test retryable_exceptions filtering
+    def test_does_not_retry_non_retryable_exception(self):
+        call_count = 0
+
+        @retry_with_backoff(
+            max_retries=3,
+            base_delay=0.001,
+            retryable_exceptions=(ConnectionError,),
+        )
+        def fail_fast():
+            nonlocal call_count
+            call_count += 1
+            raise ValueError("non-retryable")
+
+        with pytest.raises(ValueError, match="non-retryable"):
+            fail_fast()
+
+        assert call_count == 1
+
+    def test_retries_matching_retryable_exception(self):
+        call_count = 0
+
+        @retry_with_backoff(
+            max_retries=3,
+            base_delay=0.001,
+            retryable_exceptions=(ConnectionError,),
+        )
+        def flaky_connection():
+            nonlocal call_count
+            call_count += 1
+            if call_count < 3:
+                raise ConnectionError("transient")
+            return "ok"
+
+        assert flaky_connection() == "ok"
+        assert call_count == 3
 
 
 # ─── retry_with_backoff_async ─────────────────────────────────────────────
