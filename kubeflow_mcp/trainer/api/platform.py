@@ -326,8 +326,69 @@ _MERGE_SEMANTICS = (
     "Keyed lists (replicatedJobs, containers, initContainers, env, volumes by name; "
     "volumeMounts by mountPath) merge by key: unmentioned entries are kept and a partial list cannot "
     "remove one. Listing every current entry applies the supplied order. An empty list [] "
-    "replaces the list and clears all entries. Other lists are replaced; null deletes a key."
+    "replaces the list and clears all entries. Other lists are replaced; null deletes a key. "
+    "Switching an env entry between value and valueFrom, or a volume to a different source, "
+    "replaces the old source; you do not need to send the old field as null."
 )
+
+# EnvVar.value and EnvVar.valueFrom are mutually exclusive.
+_ENV_SOURCES = frozenset({"value", "valueFrom"})
+# Volume.name identifies the entry; every other core v1 Volume field is a source.
+_VOLUME_SOURCES = frozenset(
+    {
+        "awsElasticBlockStore",
+        "azureDisk",
+        "azureFile",
+        "cephfs",
+        "cinder",
+        "configMap",
+        "csi",
+        "downwardAPI",
+        "emptyDir",
+        "ephemeral",
+        "fc",
+        "flexVolume",
+        "flocker",
+        "gcePersistentDisk",
+        "gitRepo",
+        "glusterfs",
+        "hostPath",
+        "image",
+        "iscsi",
+        "nfs",
+        "persistentVolumeClaim",
+        "photonPersistentDisk",
+        "portworxVolume",
+        "projected",
+        "quobyte",
+        "rbd",
+        "scaleIO",
+        "secret",
+        "storageos",
+        "vsphereVolume",
+    }
+)
+
+
+def _exclusive_sources(key: str | None) -> frozenset[str] | None:
+    if key == "env":
+        return _ENV_SOURCES
+    if key == "volumes":
+        return _VOLUME_SOURCES
+    return None
+
+
+def _drop_replaced_sources(
+    current: dict[str, Any], patch: dict[str, Any], key: str | None
+) -> dict[str, Any]:
+    """Drop exclusive sibling sources that a patch is replacing."""
+    sources = _exclusive_sources(key)
+    if not sources:
+        return dict(current)
+    incoming = {s for s in sources if s in patch and patch[s] is not None}
+    if not incoming:
+        return dict(current)
+    return {k: v for k, v in current.items() if k not in sources or k in incoming}
 
 
 def _is_keyed_list(value: Any, id_field: str) -> bool:
@@ -341,12 +402,12 @@ def _is_keyed_list(value: Any, id_field: str) -> bool:
 def _merge(current: Any, patch: Any, key: str | None = None) -> Any:
     """Overlay ``patch`` on ``current``, merging name-keyed lists entry by entry."""
     if isinstance(patch, dict) and isinstance(current, dict):
-        merged = dict(current)
+        merged = _drop_replaced_sources(current, patch, key)
         for k, value in patch.items():
             if value is None:
                 merged.pop(k, None)
             else:
-                merged[k] = _merge(current.get(k), value, k)
+                merged[k] = _merge(merged.get(k), value, k)
         return merged
     id_field = _MERGED_LIST_KEYS.get(key)
     if id_field and _is_keyed_list(patch, id_field) and _is_keyed_list(current, id_field):
@@ -354,8 +415,8 @@ def _merge(current: Any, patch: Any, key: str | None = None) -> Any:
         current_by_id = {c[id_field]: c for c in current}
         if current_by_id.keys() <= patch_by_id.keys():
             # Every current entry is listed: honour the supplied order (initContainers run in sequence).
-            return [_merge(current_by_id.get(p[id_field], {}), p) for p in patch]
-        merged_list = [_merge(c, patch_by_id.pop(c[id_field], {})) for c in current]
+            return [_merge(current_by_id.get(p[id_field], {}), p, key) for p in patch]
+        merged_list = [_merge(c, patch_by_id.pop(c[id_field], {}), key) for c in current]
         return merged_list + list(patch_by_id.values())
     return patch
 
@@ -421,6 +482,13 @@ def patch_runtime(
             f"Allowed: {sorted(_PATCH_ALLOWED_KEYS)}",
             error_code=ErrorCode.VALIDATION_ERROR,
         ).model_dump()
+
+    for field in ("spec", "metadata"):
+        if field in patch and not isinstance(patch[field], dict):
+            return ToolError(
+                error=f"{field} must be an object",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            ).model_dump()
 
     if not confirmed:
         return ToolResponse(
