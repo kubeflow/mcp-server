@@ -260,16 +260,19 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
 def _move_future_imports_up(wrapped: str) -> str:
     """Move ``from __future__`` imports above the function, the only place Python allows them."""
     lines = wrapped.split("\n")
-    imports = []
-    for node in ast.iter_child_nodes(ast.parse(wrapped).body[0]):
-        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
-            statement = ast.get_source_segment(wrapped, node) or ""
-            first, last = node.lineno - 1, node.end_lineno or node.lineno
-            # Leave "pass": the import may be the whole script, and a function needs a body.
-            rest = "\n".join(lines[first:last]).replace(statement, "pass", 1)
-            lines[first:last] = [rest] + [""] * (last - first - 1)
-            imports.append(statement)
-    return "\n".join(imports + lines)
+    imports = [
+        node
+        for node in ast.iter_child_nodes(ast.parse(wrapped).body[0])
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+    ]
+    for node in reversed(imports):  # From the end, so the columns of the others stay right.
+        first, last = node.lineno - 1, node.end_lineno or node.lineno
+        # The AST counts columns in UTF-8 bytes.
+        before = lines[first].encode()[: node.col_offset].decode()
+        after = lines[last - 1].encode()[node.end_col_offset :].decode()
+        # Leave "pass": the import may be the whole script, and a function needs a body.
+        lines[first:last] = [f"{before}pass{after}"] + [""] * (last - first - 1)
+    return "\n".join([ast.unparse(node) for node in imports] + lines)
 
 
 def _uncalled_train_call(script: str, func_args: dict[str, Any] | None = None) -> list[str]:
@@ -529,7 +532,7 @@ def _validate_k8s_fields(value: Any, model: Any, path: str) -> None:
 def _validate_star_imports(script: str) -> ToolError | None:
     """Refuse ``from x import *``: the script runs inside a function, where Python forbids it."""
     try:
-        tree = ast.parse(script)
+        tree = ast.parse(textwrap.dedent(script))
     except SyntaxError:
         return None  # is_safe_python_code() reports it.
     for node in ast.walk(tree):

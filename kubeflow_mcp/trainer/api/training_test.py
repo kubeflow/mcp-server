@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import textwrap
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -973,9 +974,12 @@ def test_make_train_func_syntax_error():
             "{'path': 'Later'} .\n",
         ),
         ("from __future__ import annotations", ""),
+        ('"""from __future__ import division"""; from __future__ import division; print(1)', "1\n"),
     ],
 )
-def test_make_train_func_keeps_future_imports(script, expected, capsys):
+def test_make_train_func_keeps_future_imports(
+    script: str, expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The pod runs inspect.getsource(func), so the imports have to be at the top of it."""
     source = inspect.getsource(_make_train_func(script))
 
@@ -986,8 +990,10 @@ def test_make_train_func_keeps_future_imports(script, expected, capsys):
 
 
 @pytest.mark.parametrize("confirmed", [False, True])
-def test_star_import_is_refused_before_the_preview(confirmed):
+@pytest.mark.parametrize("indent", ["", "    "])
+def test_star_import_is_refused_before_the_preview(indent: str, confirmed: bool) -> None:
     script = "try:\n    from math import *\nexcept ImportError:\n    pass"
+    script = textwrap.indent(script, indent)
     with patch(PATCH_CLIENT) as mock_client:
         result = run_custom_training(script=script, confirmed=confirmed)
 
