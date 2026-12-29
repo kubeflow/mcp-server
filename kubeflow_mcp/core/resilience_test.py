@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from unittest.mock import AsyncMock
@@ -204,7 +205,79 @@ class TestCircuitBreaker:
         assert cb.can_execute() is False
         assert cb.state == CircuitState.OPEN
 
-    # TODO(test): test thread safety with concurrent record_failure/record_success
+    def test_concurrent_record_failure_is_atomic(self):
+        """Concurrent record_failure calls must not lose increments."""
+        cb = CircuitBreaker(failure_threshold=10_000, recovery_timeout=60.0)
+        num_threads = 8
+        ops_per_thread = 100
+        barrier = threading.Barrier(num_threads)
+
+        def worker():
+            barrier.wait()
+            for _ in range(ops_per_thread):
+                cb.record_failure()
+
+        threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert cb.failure_count == num_threads * ops_per_thread
+        assert cb.state == CircuitState.CLOSED
+
+    def test_concurrent_half_open_successes_close_circuit(self):
+        """Concurrent record_success calls for all probes must close the circuit cleanly."""
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0.0, half_open_max_calls=5)
+        cb.record_failure()
+        assert cb.state == CircuitState.OPEN
+
+        generations = [cb.acquire() for _ in range(cb.half_open_max_calls)]
+        assert all(g == 1 for g in generations)
+        assert cb.state == CircuitState.HALF_OPEN
+
+        barrier = threading.Barrier(cb.half_open_max_calls)
+
+        def worker(gen: int | None):
+            barrier.wait()
+            cb.record_success(gen)
+
+        threads = [threading.Thread(target=worker, args=(g,)) for g in generations]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert cb.state == CircuitState.CLOSED
+        assert cb.failure_count == 0
+
+    def test_concurrent_half_open_limits_probes_to_max_calls(self):
+        """Only half_open_max_calls threads may acquire probes in a half-open window."""
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0.0, half_open_max_calls=3)
+        cb.record_failure()
+        assert cb.state == CircuitState.OPEN
+
+        num_threads = 10
+        barrier = threading.Barrier(num_threads)
+        generations: list[int | None] = []
+        results_lock = threading.Lock()
+
+        def worker():
+            barrier.wait()
+            gen = cb.acquire()
+            with results_lock:
+                generations.append(gen)
+
+        threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        granted = [g for g in generations if g is not None]
+        assert len(granted) == cb.half_open_max_calls
+        assert set(granted) == {1}
+        assert cb.state == CircuitState.HALF_OPEN
 
 
 # ─── get_breaker / configure ────────────────────────────────────────────────
@@ -341,7 +414,33 @@ class TestRateLimiter:
         monkeypatch.setattr("time.time", lambda: 0.0)
         assert rl.acquire() is True
 
-    # TODO(test): test thread safety with concurrent acquire
+    def test_concurrent_acquire_respects_capacity(self, monkeypatch):
+        """Concurrent acquire calls must never grant more tokens than capacity."""
+        monkeypatch.setattr("time.monotonic", lambda: 100.0)
+        capacity = 25
+        rl = RateLimiter(rate=10.0, capacity=float(capacity))
+        num_threads = 10
+        attempts_per_thread = 5
+        barrier = threading.Barrier(num_threads)
+        results: list[bool] = []
+        results_lock = threading.Lock()
+
+        def worker():
+            local_results: list[bool] = []
+            barrier.wait()
+            for _ in range(attempts_per_thread):
+                local_results.append(rl.acquire())
+            with results_lock:
+                results.extend(local_results)
+
+        threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == num_threads * attempts_per_thread
+        assert sum(results) == capacity
 
 
 # ─── retry_with_backoff ─────────────────────────────────────────────────────
@@ -377,7 +476,41 @@ class TestRetryWithBackoff:
         with pytest.raises(ValueError, match="permanent"):
             always_fail()
 
-    # TODO(test): test retryable_exceptions filtering
+    def test_does_not_retry_non_retryable_exception(self):
+        call_count = 0
+
+        @retry_with_backoff(
+            max_retries=3,
+            base_delay=0.001,
+            retryable_exceptions=(ConnectionError,),
+        )
+        def fail_fast():
+            nonlocal call_count
+            call_count += 1
+            raise ValueError("non-retryable")
+
+        with pytest.raises(ValueError, match="non-retryable"):
+            fail_fast()
+
+        assert call_count == 1
+
+    def test_retries_matching_retryable_exception(self):
+        call_count = 0
+
+        @retry_with_backoff(
+            max_retries=3,
+            base_delay=0.001,
+            retryable_exceptions=(ConnectionError,),
+        )
+        def flaky_connection():
+            nonlocal call_count
+            call_count += 1
+            if call_count < 3:
+                raise ConnectionError("transient")
+            return "ok"
+
+        assert flaky_connection() == "ok"
+        assert call_count == 3
 
 
 # ─── retry_with_backoff_async ─────────────────────────────────────────────
