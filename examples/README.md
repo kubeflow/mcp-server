@@ -61,6 +61,6 @@ Reference environment used for these tested examples:
 | Kubernetes | `v1.32.10` |
 | Kubeflow MCP Server | `0.1.1` (Kubernetes profile); `latest` (KAgent profiles) |
 | Kubeflow Trainer | `2.3.0` and Trainer CRDs |
-| KAgent | `v1.0.0-alpha4` with `RemoteMCPServer` |
+| KAgent | `v0.10.x` with `RemoteMCPServer` |
 | Agentgateway | `v1.5.0` with Gateway API |
 | Observability | OpenTelemetry Operator/Collector and Grafana Operator with Prometheus and Tempo |

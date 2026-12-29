@@ -31,6 +31,8 @@ The following captures show the expected user-facing results after registration.
 - KAgent installed in the `kagent` namespace.
 - Kubeflow Trainer installed and its CRDs available.
 - `agents.kagent.dev`, `remotemcpservers.kagent.dev`, and Trainer CRDs installed.
+  KAgent 1.x serves its CRDs as `api.kagent.dev/v1alpha3`: set that `apiVersion` in
+  [`remote-mcp-server.yaml`](remote-mcp-server.yaml) first.
 - Agentgateway installed with the `agentgateway` GatewayClass and Gateway API CRDs.
 - Permission to create the ServiceAccount, cluster-scoped RBAC, Deployment, Service, and RemoteMCPServer.
 
