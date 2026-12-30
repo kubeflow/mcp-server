@@ -19,6 +19,8 @@ from __future__ import annotations
 import ast
 import inspect
 import threading
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -1869,7 +1871,7 @@ def test_preview_warns_when_overrides_omit_inherited_gpus(
     sdk.assert_not_called()
 
 
-@pytest.mark.parametrize("status", [401, 403, 500])
+@pytest.mark.parametrize("status", [401, 403, 404, 500])
 @pytest.mark.parametrize("wrapping", ["direct", "cause", "context", "nested"])
 def test_sdk_error_classifies_kubernetes_errors(status: int, wrapping: str) -> None:
     from kubeflow_mcp.trainer.api.training import _sdk_error
@@ -1887,4 +1889,186 @@ def test_sdk_error_classifies_kubernetes_errors(status: int, wrapping: str) -> N
             error = RuntimeError("Training submission failed")
             error.__cause__ = cause
     result = _sdk_error(error)
-    assert result["error_code"] == ("PERMISSION_DENIED" if status in (401, 403) else "SDK_ERROR")
+    expected = (
+        "PERMISSION_DENIED"
+        if status in (401, 403)
+        else "RESOURCE_NOT_FOUND"
+        if status == 404
+        else "SDK_ERROR"
+    )
+    assert result["error_code"] == expected
+
+
+@pytest.mark.parametrize(
+    ("tool", "config"),
+    _TRAINING_TOOLS,
+    ids=["custom", "container", "fine_tune"],
+)
+@pytest.mark.parametrize("wrapping", ["direct", "cause", "nested"])
+def test_training_tools_404_returns_resource_not_found_and_keeps_breaker_closed(
+    tool: Callable[..., dict[str, Any]], config: dict[str, Any], wrapping: str
+) -> None:
+    from kubeflow_mcp.core.resilience import CircuitState, get_breaker, reset_breakers
+    from kubeflow_mcp.core.server import _audit_wrap
+
+    err: Exception = ApiException(status=404, reason="Not Found")
+    if wrapping != "direct":
+        inner = err
+        err = RuntimeError("Runtime or namespace not found")
+        err.__cause__ = inner
+        if wrapping == "nested":
+            outer = RuntimeError("Training submission failed")
+            outer.__cause__ = err
+            err = outer
+
+    mock_client = MagicMock()
+    mock_client.train.side_effect = err
+    wrapped = _audit_wrap(tool)
+    reset_breakers()
+    breaker = get_breaker(tool.__name__)
+    expected_runtime = config.get("runtime", "torch-distributed")
+
+    try:
+        with (
+            patch(PATCH_NS_CHECK, return_value=None),
+            patch(PATCH_CLIENT, return_value=mock_client),
+            patch("kubeflow_mcp.trainer.api.training._check_hf_repos_exist", return_value=None),
+            patch("kubeflow_mcp.trainer.api.training._ensure_workspace", return_value=(None, None)),
+        ):
+            for _ in range(breaker.failure_threshold):
+                res = wrapped(**config, confirmed=True)
+                assert res["success"] is False
+                assert res["error_code"] == "RESOURCE_NOT_FOUND"
+                assert expected_runtime in res["error"]
+
+        assert breaker.state == CircuitState.CLOSED
+        assert breaker.failure_count == 0
+    finally:
+        reset_breakers()
+
+
+@pytest.mark.parametrize(
+    ("tool", "config", "expects_workspace_check"),
+    [
+        (run_custom_training, {"script": "print('hello')"}, True),
+        (run_container_training, {"image": "pytorch/pytorch:2.0"}, False),
+    ],
+    ids=["custom", "container"],
+)
+@pytest.mark.parametrize("runtime_arg", [None, ""], ids=["none", "empty"])
+def test_optional_runtime_empty_string_normalized_to_none(
+    tool: Callable[..., dict[str, Any]],
+    config: dict[str, Any],
+    expects_workspace_check: bool,
+    runtime_arg: str | None,
+) -> None:
+    from kubeflow_mcp.trainer.api import training as training_mod
+
+    mock_client = MagicMock()
+    mock_client.train.return_value = "job-1"
+
+    with (
+        patch(PATCH_NS_CHECK, return_value=None),
+        patch(PATCH_CLIENT, return_value=mock_client),
+        patch(
+            "kubeflow_mcp.trainer.api.training._ensure_workspace",
+            wraps=training_mod._ensure_workspace,
+        ) as spy_workspace,
+    ):
+        preview = tool(**config, runtime=runtime_arg, confirmed=False)
+        submitted = tool(**config, runtime=runtime_arg, confirmed=True)
+
+    assert preview["status"] == "preview"
+    assert preview["config"]["runtime"] == "(default: torch-distributed)"
+    assert submitted["success"] is True
+    assert mock_client.train.call_args.kwargs["runtime"] is None
+    if expects_workspace_check:
+        assert spy_workspace.call_args.kwargs["runtime"] == "torch-distributed"
+    else:
+        spy_workspace.assert_not_called()
+
+
+def _assert_runtime_rejected_before_cluster_calls(
+    tool: Callable[..., dict[str, Any]], kwargs: dict[str, Any]
+) -> None:
+    with (
+        patch("kubeflow_mcp.core.policy.get_allowed_namespaces", return_value=["team-a"]),
+        patch("kubeflow_mcp.common.utils.get_trainer_effective_namespace") as mock_resolve_ns,
+        patch("kubeflow_mcp.trainer.api.training._get_runtime_node_spec") as mock_node_spec,
+        patch("kubeflow_mcp.trainer.api.training._check_hf_repos_exist") as mock_hub,
+        patch("kubeflow_mcp.trainer.api.planning.get_cluster_resources") as mock_cluster_res,
+        patch(PATCH_CLIENT) as mock_client,
+        patch(PATCH_GPU_CHECK) as mock_gpu_check,
+    ):
+        result = tool(**kwargs)
+
+    assert result["success"] is False
+    assert result["error_code"] == VALIDATION_ERROR
+    assert "runtime" in result["error"].lower()
+    mock_resolve_ns.assert_not_called()
+    mock_node_spec.assert_not_called()
+    mock_hub.assert_not_called()
+    mock_cluster_res.assert_not_called()
+    mock_client.assert_not_called()
+    mock_gpu_check.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tool", "config"),
+    _TRAINING_TOOLS,
+    ids=["custom", "container", "fine_tune"],
+)
+@pytest.mark.parametrize(
+    "bad_runtime",
+    ["INVALID_RUNTIME!", "   ", "-leading", "a" * 254, "bad/runtime"],
+    ids=["uppercase-bang", "whitespace", "leading-hyphen", "too-long", "slash"],
+)
+@pytest.mark.parametrize("confirmed", [False, True], ids=["preview", "confirm"])
+def test_training_tools_reject_invalid_runtime_before_cluster_calls(
+    tool: Callable[..., dict[str, Any]],
+    config: dict[str, Any],
+    bad_runtime: str,
+    confirmed: bool,
+) -> None:
+    _assert_runtime_rejected_before_cluster_calls(
+        tool, {**config, "runtime": bad_runtime, "namespace": None, "confirmed": confirmed}
+    )
+
+
+@pytest.mark.parametrize("confirmed", [False, True], ids=["preview", "confirm"])
+def test_fine_tune_rejects_empty_runtime_before_cluster_calls(confirmed: bool) -> None:
+    _assert_runtime_rejected_before_cluster_calls(
+        fine_tune,
+        {
+            "model": "hf://org/model",
+            "dataset": "hf://org/ds",
+            "runtime": "",
+            "namespace": None,
+            "confirmed": confirmed,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool", "config"),
+    [
+        (
+            fine_tune,
+            {
+                "model": "hf://org/model",
+                "dataset": "hf://org/ds",
+                "runtime": "torchtune-llama3.2-1b",
+            },
+        ),
+        (run_custom_training, {"script": "print('hello')", "runtime": "torch.distributed-v2"}),
+        (run_container_training, {"image": "pytorch/pytorch:2.0", "runtime": "custom.rt-v1"}),
+    ],
+    ids=["fine_tune", "custom", "container"],
+)
+def test_training_tools_accept_dotted_runtime_names(
+    tool: Callable[..., dict[str, Any]], config: dict[str, Any]
+) -> None:
+    with patch(PATCH_NS_CHECK, return_value=None), patch(PATCH_GPU_CHECK, return_value=None):
+        result = tool(**config)
+
+    assert result["status"] == "preview"

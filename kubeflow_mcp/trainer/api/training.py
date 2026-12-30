@@ -48,6 +48,7 @@ from kubeflow_mcp.common.types import (
     PreviewResponse,
     ToolError,
     ToolResponse,
+    has_k8s_status,
     is_k8s_forbidden,
     is_k8s_not_found,
 )
@@ -64,6 +65,7 @@ from kubeflow_mcp.core.security import (
     validate_image_reference,
     validate_k8s_name,
     validate_k8s_subdomain_name,
+    validate_runtime_name,
     validate_training_bounds,
 )
 
@@ -429,7 +431,13 @@ def _check_hf_repos_exist(model: str, dataset: str) -> dict[str, Any] | None:
     return dataset_err.model_dump() if dataset_err is not None else None
 
 
-def _sdk_error(e: Exception, hint: str | None = None) -> dict[str, Any]:
+def _sdk_error(
+    e: Exception,
+    hint: str | None = None,
+    *,
+    runtime: str | None = None,
+    namespace: str | None = None,
+) -> dict[str, Any]:
     """Convert an exception into a ToolError dict with optional K8s response detail."""
     details: dict[str, Any] | None = None
     if e.__cause__:
@@ -439,6 +447,23 @@ def _sdk_error(e: Exception, hint: str | None = None) -> dict[str, Any]:
             details = {"response": e.response.text}  # type: ignore[union-attr]
         except Exception:
             pass
+    if has_k8s_status(e, 404):
+        if runtime is not None:
+            return ToolError(
+                error=(
+                    f"Training resource not found (runtime '{runtime}', "
+                    f"namespace '{namespace or 'default configuration'}')"
+                ),
+                error_code=ErrorCode.RESOURCE_NOT_FOUND,
+                details=details,
+                hint="Verify the namespace and referenced resources exist; use list_runtimes to check the runtime.",
+            ).model_dump()
+        return ToolError(
+            error=str(e),
+            error_code=ErrorCode.RESOURCE_NOT_FOUND,
+            details=details,
+            hint="Verify the namespace and referenced resources exist; use list_runtimes to check runtimes.",
+        ).model_dump()
     # The SDK wraps the Kubernetes ApiException, so check the cause for a 403 (and the
     # context, for errors raised without ``from``, as is_k8s_not_found does). RBAC or
     # an admission policy (e.g. one restricting service_account_name) denied the
@@ -835,6 +860,7 @@ def _build_runtime_patch(
 def _validate_fine_tune_params(
     model: str,
     dataset: str,
+    runtime: str,
     namespace: str | None,
     name: str | None,
     dtype: str | None,
@@ -892,7 +918,7 @@ def _validate_fine_tune_params(
         lora_rank=lora_rank,
         lora_alpha=lora_alpha,
         lora_dropout=lora_dropout,
-    )
+    ) or validate_runtime_name(runtime, "runtime")
     if bounds_err:
         return bounds_err.model_dump()
 
@@ -1236,6 +1262,7 @@ def fine_tune(
         validation_err = _validate_fine_tune_params(
             model=model,
             dataset=dataset,
+            runtime=runtime,
             namespace=namespace,
             name=name,
             dtype=dtype,
@@ -1418,6 +1445,8 @@ def fine_tune(
         return _sdk_error(
             e,
             hint="Read trainer://guides/troubleshooting, or call pre_flight() to check requirements",
+            runtime=runtime,
+            namespace=namespace,
         )
 
 
@@ -1511,12 +1540,17 @@ def run_custom_training(
 
         # Input checks run before the namespace check: with an allowlist and no
         # namespace, that check resolves the default through the Trainer SDK.
-        bounds_err = validate_training_bounds(
-            num_nodes=num_nodes,
-            gpu_per_node=gpu_per_node,
-            script=script,
-            packages=packages,
-        ) or validate_image_reference(image or None)  # "" means unset: the SDK skips it too
+        runtime = runtime or None  # "" means unset, matching preview and image="" behavior
+        bounds_err = (
+            validate_training_bounds(
+                num_nodes=num_nodes,
+                gpu_per_node=gpu_per_node,
+                script=script,
+                packages=packages,
+            )
+            or validate_image_reference(image or None)  # "" means unset: the SDK skips it too
+            or (validate_runtime_name(runtime, "runtime") if runtime is not None else None)
+        )
         if bounds_err:
             return bounds_err.model_dump()
 
@@ -1641,16 +1675,12 @@ def run_custom_training(
         ).model_dump()
 
     except Exception as e:
-        if is_k8s_not_found(e):
-            return ToolError(
-                error=(
-                    f"Training resource not found (runtime '{runtime or DEFAULT_TRAINING_RUNTIME}', "
-                    f"namespace '{namespace or 'default configuration'}')"
-                ),
-                error_code=ErrorCode.RESOURCE_NOT_FOUND,
-                hint="Verify the namespace and referenced resources exist; use list_runtimes to check the runtime.",
-            ).model_dump()
-        return _sdk_error(e, hint="Read trainer://guides/troubleshooting")
+        return _sdk_error(
+            e,
+            hint="Read trainer://guides/troubleshooting",
+            runtime=runtime or DEFAULT_TRAINING_RUNTIME,
+            namespace=namespace,
+        )
 
 
 def run_container_training(
@@ -1733,10 +1763,15 @@ def run_container_training(
 
         # Input checks run before the namespace check: with an allowlist and no
         # namespace, that check resolves the default through the Trainer SDK.
-        bounds_err = validate_training_bounds(
-            num_nodes=num_nodes,
-            gpu_per_node=gpu_per_node,
-        ) or validate_image_reference(image)
+        runtime = runtime or None  # "" means unset, matching preview and image="" behavior
+        bounds_err = (
+            validate_training_bounds(
+                num_nodes=num_nodes,
+                gpu_per_node=gpu_per_node,
+            )
+            or validate_image_reference(image)
+            or (validate_runtime_name(runtime, "runtime") if runtime is not None else None)
+        )
         if bounds_err:
             return bounds_err.model_dump()
 
@@ -1831,4 +1866,9 @@ def run_container_training(
         ).model_dump()
 
     except Exception as e:
-        return _sdk_error(e, hint="Read trainer://guides/troubleshooting")
+        return _sdk_error(
+            e,
+            hint="Read trainer://guides/troubleshooting",
+            runtime=runtime or DEFAULT_TRAINING_RUNTIME,
+            namespace=namespace,
+        )
