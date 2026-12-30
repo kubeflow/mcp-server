@@ -222,7 +222,7 @@ def _load_policy_file() -> dict[str, Any]:
     try:
         import yaml
 
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f)
     except ImportError as e:
         raise PolicyFileError(f"Cannot enforce policy file {path}: PyYAML is not installed") from e

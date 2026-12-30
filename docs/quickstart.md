@@ -293,7 +293,7 @@ unreachable it returns `"status": "degraded"`.
 
 ### Namespace restrictions (policy file)
 
-Restrict which namespaces tools may target by creating `~/.kf-mcp-policy.yaml`:
+Restrict which namespaces tools may target by creating `~/.kf-mcp-policy.yaml` (saved as UTF-8):
 
 ```yaml
 policy:
@@ -335,7 +335,7 @@ make inspector
 | `ModuleNotFoundError: kubeflow_mcp` | Package not installed | `pip install kubeflow-mcp` |
 | Unsupported Python version error | Wrong Python version | Use Python 3.10 – 3.12; Python 3.13 is not yet supported |
 | Server exits immediately on stdio | The MCP client is not reading from the process stdin | Start with `--transport http` first to isolate config errors |
-| `Failed to load policy file <path>:` or `Cannot enforce policy file <path>: PyYAML is not installed` | Syntax error in `~/.kf-mcp-policy.yaml` or missing PyYAML | Fix YAML syntax; a bad policy file is fatal by design |
+| `Failed to load policy file <path>:` or `Cannot enforce policy file <path>: PyYAML is not installed` | Syntax error in `~/.kf-mcp-policy.yaml`, a file that is not UTF-8, or missing PyYAML | Fix YAML syntax or save the file as UTF-8; a bad policy file is fatal by design |
 | `PyYAML not installed, skipping config file` | Optional YAML dep missing | `pip install pyyaml` |
 
 ---
