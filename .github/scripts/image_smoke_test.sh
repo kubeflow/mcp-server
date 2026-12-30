@@ -212,9 +212,11 @@ init_raw=$(curl -sf --max-time 15 -X POST "$MCP_URL" \
 
 init_json=$(_parse_mcp_body "$init_raw")
 session_id=""
+init_ok=false
 
 if [ "$init_exit" -eq 0 ] && \
    printf '%s\n' "$init_json" | jq -e '.result.protocolVersion' > /dev/null 2>&1; then
+    init_ok=true
     proto=$(printf '%s\n' "$init_json" | jq -r '.result.protocolVersion')
     _pass "mcp-initialize: protocolVersion=${proto}"
     session_id=$(grep -i "^mcp-session-id:" "$headers_file" \
@@ -228,16 +230,23 @@ rm -f "$headers_file"
 
 # Test 8: MCP tools/list
 _log "Test 8: mcp-tools-list"
-if [ -z "$session_id" ]; then
-    _fail "mcp-tools-list" "skipped — no session ID from Test 7 (mcp-initialize)"
+if ! $init_ok; then
+    _fail "mcp-tools-list" "skipped — Test 7 (mcp-initialize) failed"
 else
+    # Stateless HTTP does not return an Mcp-Session-Id. Stateful mode requires
+    # the session header on every request after initialize.
+    session_headers=()
+    if [ -n "$session_id" ]; then
+        session_headers=(-H "Mcp-Session-Id: ${session_id}")
+    fi
+
     # notifications/initialized is a fire-and-forget notification (no id field,
     # no response expected).  Ignore errors; some server versions may close the
     # SSE stream before we read the body.
     curl -s --max-time 5 -X POST "$MCP_URL" \
         -H "Content-Type: application/json" \
         -H "Accept: application/json, text/event-stream" \
-        -H "Mcp-Session-Id: ${session_id}" \
+        ${session_headers[@]+"${session_headers[@]}"} \
         -d '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}' \
         > /dev/null 2>&1 || true
 
@@ -245,7 +254,7 @@ else
     tools_raw=$(curl -sf --max-time 15 -X POST "$MCP_URL" \
         -H "Content-Type: application/json" \
         -H "Accept: application/json, text/event-stream" \
-        -H "Mcp-Session-Id: ${session_id}" \
+        ${session_headers[@]+"${session_headers[@]}"} \
         -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
         2>&1) || tools_exit=$?
 
