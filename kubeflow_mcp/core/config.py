@@ -87,6 +87,7 @@ class ServerConfig(BaseModel):
     clients: list[str] = Field(default=["trainer"])
     persona: str = Field(default="readonly")
     transport: Literal["stdio", "http", "sse"] = Field(default="stdio")
+    stateless_http: bool = Field(default=True)
     instruction_tier: Literal["full", "compact", "minimal"] = Field(default="full")
     mode: Literal["full", "progressive", "semantic"] = Field(default="full")
 
@@ -222,6 +223,20 @@ def _load_yaml_config(path: Path) -> dict[str, Any]:
     return data
 
 
+_BOOL_TRUE = {"1", "true", "yes", "on"}
+_BOOL_FALSE = {"0", "false", "no", "off"}
+
+
+def _parse_bool_env(name: str, value: str) -> bool:
+    """Parse a boolean environment variable, rejecting ambiguous values."""
+    normalized = value.strip().lower()
+    if normalized in _BOOL_TRUE:
+        return True
+    if normalized in _BOOL_FALSE:
+        return False
+    raise ValueError(f"Invalid boolean value for {name}: {value!r} (expected true or false)")
+
+
 def load_config(config_path: Path | None = None) -> Config:
     """Load configuration from file and environment variables.
 
@@ -261,6 +276,13 @@ def load_config(config_path: Path | None = None) -> Config:
     if raw_clients.strip() and not clients:
         raise ValueError("at least one client must be specified")
 
+    stateless_http_env = os.getenv("KUBEFLOW_MCP_STATELESS_HTTP")
+    stateless_http = (
+        _parse_bool_env("KUBEFLOW_MCP_STATELESS_HTTP", stateless_http_env)
+        if stateless_http_env is not None
+        else server_file.get("stateless_http", True)
+    )
+
     server = ServerConfig(
         clients=clients,
         persona=os.getenv(
@@ -271,6 +293,7 @@ def load_config(config_path: Path | None = None) -> Config:
             "MCP_TRANSPORT",
             server_file.get("transport", "stdio"),
         ),
+        stateless_http=stateless_http,
         instruction_tier=os.getenv(
             "KUBEFLOW_MCP_INSTRUCTION_TIER",
             server_file.get("instruction_tier", "full"),

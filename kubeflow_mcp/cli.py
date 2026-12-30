@@ -84,6 +84,13 @@ def cli() -> None:
     "Falls back to KUBEFLOW_MCP_INSTRUCTION_TIER env var, config file, then 'full'.",
 )
 @click.option(
+    "--stateless-http/--no-stateless-http",
+    default=None,
+    help="Run Streamable HTTP without server-side sessions for horizontal scaling (default). "
+    "Use --no-stateless-http for stateful sessions. Falls back to "
+    "KUBEFLOW_MCP_STATELESS_HTTP env var, config file, then true.",
+)
+@click.option(
     "--no-banner",
     is_flag=True,
     default=False,
@@ -110,6 +117,7 @@ def serve(
     log_level: str | None,
     log_format: str | None,
     instruction_tier: str | None,
+    stateless_http: bool | None,
     no_banner: bool,
     auth_token: str | None,
     otel_endpoint: str | None,
@@ -148,6 +156,8 @@ def serve(
     transport = transport or cfg.server.transport
     mode = mode or cfg.server.mode
     instruction_tier = instruction_tier or cfg.server.instruction_tier
+    if stateless_http is None:
+        stateless_http = cfg.server.stateless_http
     log_level = log_level or cfg.logging.level
     log_format = log_format or cfg.logging.format
 
@@ -243,6 +253,7 @@ def serve(
             transport="streamable-http",
             show_banner=show_banner,
             middleware=http_middleware,
+            stateless_http=stateless_http,
         )
 
 

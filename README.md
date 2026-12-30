@@ -212,6 +212,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `--mode` | `full` \| `progressive` \| `semantic` | `progressive` (3 meta-tools) and `semantic` (2 meta-tools) reduce token usage |
 | `--instruction-tier` | `full` \| `compact` \| `minimal` | Agent instruction verbosity |
 | `--transport` | `stdio` \| `http` *(default: `stdio`)* | Transport protocol (`sse` is deprecated) |
+| `--stateless-http` / `--no-stateless-http` | `--stateless-http` *(default)* | Run Streamable HTTP without server-side sessions for horizontal scaling; `--no-stateless-http` enables stateful sessions |
 | `--auth-token` | `<token>` | Bearer token for HTTP authentication |
 | `--otel-endpoint` | `<url>` | Optional OTLP HTTP endpoint for OpenTelemetry tracing |
 | `--log-level` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` | Server log verbosity |
@@ -224,6 +225,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MCP_TRANSPORT` | `stdio` | Transport protocol (`http`, `stdio`) |
+| `KUBEFLOW_MCP_STATELESS_HTTP` | `true` | Set `false` for stateful Streamable HTTP sessions |
 | `KUBEFLOW_MCP_CLIENTS` | `trainer` | Comma-separated client modules |
 | `KUBEFLOW_MCP_PERSONA` | `readonly` | Active persona name |
 | `KUBEFLOW_MCP_INSTRUCTION_TIER` | `full` | Instruction verbosity (`full`, `compact`, `minimal`) |

@@ -35,6 +35,7 @@ def test_server_config_defaults():
     cfg = ServerConfig()
     assert cfg.persona == "readonly"
     assert cfg.transport == "stdio"
+    assert cfg.stateless_http is True
     assert cfg.instruction_tier == "full"
     assert cfg.mode == "full"
     assert cfg.clients == ["trainer"]
@@ -44,13 +45,56 @@ def test_server_config_custom_values():
     cfg = ServerConfig(
         persona="ml-engineer",
         transport="http",
+        stateless_http=False,
         instruction_tier="compact",
         mode="progressive",
     )
     assert cfg.persona == "ml-engineer"
     assert cfg.transport == "http"
+    assert cfg.stateless_http is False
     assert cfg.instruction_tier == "compact"
     assert cfg.mode == "progressive"
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no", "off", " False "])
+def test_load_config_stateless_http_env_false(monkeypatch, value):
+    monkeypatch.setenv("KUBEFLOW_MCP_STATELESS_HTTP", value)
+    with patch("kubeflow_mcp.core.config._find_config_file", return_value=None):
+        cfg = load_config()
+    assert cfg.server.stateless_http is False
+
+
+@pytest.mark.parametrize("value", ["true", "1", "yes", "on", " TRUE "])
+def test_load_config_stateless_http_env_true(monkeypatch, value):
+    monkeypatch.setenv("KUBEFLOW_MCP_STATELESS_HTTP", value)
+    with patch("kubeflow_mcp.core.config._find_config_file", return_value=None):
+        cfg = load_config()
+    assert cfg.server.stateless_http is True
+
+
+@pytest.mark.parametrize("value", ["maybe", "", "   "])
+def test_load_config_rejects_invalid_stateless_http_env(monkeypatch, value):
+    monkeypatch.setenv("KUBEFLOW_MCP_STATELESS_HTTP", value)
+    with (
+        patch("kubeflow_mcp.core.config._find_config_file", return_value=None),
+        pytest.raises(ValueError, match="Invalid boolean value for KUBEFLOW_MCP_STATELESS_HTTP"),
+    ):
+        load_config()
+
+
+def test_load_config_stateless_http_from_file(tmp_path):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump({"server": {"stateless_http": False}}))
+    cfg = load_config(config_path=config_file)
+    assert cfg.server.stateless_http is False
+
+
+def test_load_config_stateless_http_env_overrides_file(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump({"server": {"stateless_http": True}}))
+    monkeypatch.setenv("KUBEFLOW_MCP_STATELESS_HTTP", "false")
+    cfg = load_config(config_path=config_file)
+    assert cfg.server.stateless_http is False
 
 
 def test_load_config_defaults_when_no_file():

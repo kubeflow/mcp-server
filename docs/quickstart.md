@@ -171,6 +171,7 @@ server:
   clients: [trainer]
   persona: data-scientist   # readonly | data-scientist | ml-engineer | platform-admin
   transport: stdio
+  stateless_http: true      # false keeps stateful Streamable HTTP sessions
 
 auth:
   auth_token: my-secret-token   # dev/staging bearer token
