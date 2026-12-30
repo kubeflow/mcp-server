@@ -925,6 +925,35 @@ def _check_gpu_available(cluster_data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _is_torchtune_runtime(name: str) -> bool:
+    return name.startswith("torchtune") or name == "torch-tune"
+
+
+def _runtime_not_installed_error(runtime: str, namespace: str | None) -> dict[str, Any]:
+    """Report a missing fine_tune runtime with the installed ones to choose from."""
+    try:
+        names = sorted(
+            rt.name
+            for rt in _get_client(namespace).list_runtimes()
+            if _is_torchtune_runtime(rt.name)
+        )
+    except Exception:
+        logger.warning("Could not list runtimes for %s in %s", runtime, namespace, exc_info=True)
+        hint = "Installed runtimes could not be listed. Run pre_flight() to check requirements."
+    else:
+        if names:
+            hint = f"Choose one of the installed torchtune runtimes: {', '.join(names)}."
+        else:
+            hint = (
+                "No torchtune runtimes are installed. Use run_custom_training() with a LoRA "
+                "fine-tuning script instead — see trainer://guides/training-patterns."
+            )
+    return ToolError(
+        error=f"Runtime '{runtime}' is not installed. {hint}",
+        error_code=ErrorCode.RESOURCE_NOT_FOUND,
+    ).model_dump()
+
+
 def _fine_tune_resource_preview(
     runtime: str,
     namespace: str | None,
@@ -943,7 +972,10 @@ def _fine_tune_resource_preview(
         container = next(c for c in pod_spec["containers"] if c["name"] == "node")
         inherited = container.get("resources", {})
         effective = {**inherited.get("limits", {}), **inherited.get("requests", {})}
-    except Exception:
+    except Exception as e:
+        # Not is_k8s_not_found(): a cluster-scope 403 carries the namespaced 404 as its context.
+        if getattr(e, "status", None) == 404:
+            raise
         warnings.append(
             "Runtime resource defaults could not be read; effective requests may be incomplete."
         )
@@ -1298,7 +1330,7 @@ def fine_tune(
             optional_fields=optional_fields,
         )
 
-        if not (runtime.startswith("torchtune") or runtime == "torch-tune"):
+        if not _is_torchtune_runtime(runtime):
             return ToolError(
                 error=(
                     f"Runtime '{runtime}' does not support BuiltinTrainer. "
@@ -1324,11 +1356,16 @@ def fine_tune(
             gpu_err = _check_gpu_available(cluster_data)
             if gpu_err:
                 return gpu_err
-            config.update(
-                _fine_tune_resource_preview(
-                    runtime, namespace, resources_per_node, num_nodes, cluster_data
+            try:
+                config.update(
+                    _fine_tune_resource_preview(
+                        runtime, namespace, resources_per_node, num_nodes, cluster_data
+                    )
                 )
-            )
+            except Exception as e:
+                if getattr(e, "status", None) == 404:
+                    return _runtime_not_installed_error(runtime, namespace)
+                raise
             return PreviewResponse(
                 message="Review config and set confirmed=True to submit job", config=config
             ).model_dump()
@@ -1353,6 +1390,13 @@ def fine_tune(
         # rejects TrainerArgs with BuiltinTrainer (#494).
 
         client = _get_client(namespace)
+        # A caller can confirm without previewing, so check here too.
+        try:
+            client.get_runtime(runtime)
+        except Exception as e:
+            if is_k8s_not_found(e):
+                return _runtime_not_installed_error(runtime, namespace)
+            raise
         initializer = _build_initializer(
             model=model,
             dataset=dataset,
