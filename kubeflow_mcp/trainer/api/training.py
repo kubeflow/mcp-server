@@ -28,6 +28,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Any
 
 from kubeflow.trainer.constants.constants import (
@@ -239,6 +240,7 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
     for tl in train_lines:
         wrapped += f"    {tl}\n"
 
+    wrapped = _move_future_imports_up(wrapped)
     script_dir = _get_script_dir()
     script_path = os.path.join(script_dir, f"_mcp_train_{uuid.uuid4().hex[:8]}.py")
     with open(script_path, "w") as f:
@@ -247,7 +249,30 @@ def _make_train_func(script: str, func_args: dict[str, Any] | None = None) -> Ca
     code = compile(wrapped, script_path, "exec")
     ns: dict[str, Any] = {}
     exec(code, ns)  # noqa: S102
-    return ns[func_name]
+    func = ns[func_name]
+    # The SDK sends inspect.getsource(func), which follows __wrapped__. For a module it returns
+    # the whole file, so the __future__ imports above the function reach the pod too.
+    func.__wrapped__ = ModuleType(func_name)
+    func.__wrapped__.__file__ = script_path
+    return func
+
+
+def _move_future_imports_up(wrapped: str) -> str:
+    """Move ``from __future__`` imports above the function, the only place Python allows them."""
+    lines = wrapped.split("\n")
+    imports = [
+        node
+        for node in ast.iter_child_nodes(ast.parse(wrapped).body[0])
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+    ]
+    for node in reversed(imports):  # From the end, so the columns of the others stay right.
+        first, last = node.lineno - 1, node.end_lineno or node.lineno
+        # The AST counts columns in UTF-8 bytes.
+        before = lines[first].encode()[: node.col_offset].decode()
+        after = lines[last - 1].encode()[node.end_col_offset :].decode()
+        # Leave "pass": the import may be the whole script, and a function needs a body.
+        lines[first:last] = [f"{before}pass{after}"] + [""] * (last - first - 1)
+    return "\n".join([ast.unparse(node) for node in imports] + lines)
 
 
 def _uncalled_train_call(script: str, func_args: dict[str, Any] | None = None) -> list[str]:
@@ -502,6 +527,23 @@ def _validate_k8s_fields(value: Any, model: Any, path: str) -> None:
     unknown = value.keys() - set(model.attribute_map.values())
     if unknown:
         raise ValueError(f"{path}: unknown Kubernetes fields {sorted(unknown)}; use camelCase")
+
+
+def _validate_star_imports(script: str) -> ToolError | None:
+    """Refuse ``from x import *``: the script runs inside a function, where Python forbids it."""
+    try:
+        tree = ast.parse(textwrap.dedent(script))
+    except SyntaxError:
+        return None  # is_safe_python_code() reports it.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.names[0].name == "*":
+            return ToolError(
+                error=f"The script has a star import on line {node.lineno}: '{ast.unparse(node)}'. "
+                "It runs inside a function, where Python does not allow that",
+                error_code=ErrorCode.VALIDATION_ERROR,
+                hint="Import the names that the script uses, or import the module.",
+            )
+    return None
 
 
 def _validate_storage(volumes: Any, volume_mounts: Any) -> ToolError | None:
@@ -1511,12 +1553,16 @@ def run_custom_training(
 
         # Input checks run before the namespace check: with an allowlist and no
         # namespace, that check resolves the default through the Trainer SDK.
-        bounds_err = validate_training_bounds(
-            num_nodes=num_nodes,
-            gpu_per_node=gpu_per_node,
-            script=script,
-            packages=packages,
-        ) or validate_image_reference(image or None)  # "" means unset: the SDK skips it too
+        bounds_err = (
+            validate_training_bounds(
+                num_nodes=num_nodes,
+                gpu_per_node=gpu_per_node,
+                script=script,
+                packages=packages,
+            )
+            or validate_image_reference(image or None)  # "" means unset: the SDK skips it too
+            or _validate_star_imports(script)
+        )
         if bounds_err:
             return bounds_err.model_dump()
 

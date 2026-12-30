@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import textwrap
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -959,6 +960,46 @@ def test_make_train_func_inspect_getsource():
 def test_make_train_func_syntax_error():
     with pytest.raises(SyntaxError):
         _make_train_func("def broken(:\n    pass")
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        (
+            # The docstring only quotes the import.
+            '"""\nfrom __future__ import annotations\n"""\n'
+            "from __future__ import (\n    annotations,\n); import os\n"
+            "def load(path: Later): ...\n"
+            "print(load.__annotations__, os.curdir)",
+            "{'path': 'Later'} .\n",
+        ),
+        ("from __future__ import annotations", ""),
+        ('"""from __future__ import division"""; from __future__ import division; print(1)', "1\n"),
+    ],
+)
+def test_make_train_func_keeps_future_imports(
+    script: str, expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The pod runs inspect.getsource(func), so the imports have to be at the top of it."""
+    source = inspect.getsource(_make_train_func(script))
+
+    # dont_inherit: this file has a __future__ import of its own.
+    exec(compile(f"{source}\ntrain()", "<job>", "exec", dont_inherit=True), {})  # noqa: S102
+
+    assert capsys.readouterr().out == expected
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize("indent", ["", "    "])
+def test_star_import_is_refused_before_the_preview(indent: str, confirmed: bool) -> None:
+    script = "try:\n    from math import *\nexcept ImportError:\n    pass"
+    script = textwrap.indent(script, indent)
+    with patch(PATCH_CLIENT) as mock_client:
+        result = run_custom_training(script=script, confirmed=confirmed)
+
+    assert result["error_code"] == VALIDATION_ERROR
+    assert "line 2: 'from math import *'" in result["error"]
+    mock_client.assert_not_called()
 
 
 def test_make_train_func_args_appear_as_params():
