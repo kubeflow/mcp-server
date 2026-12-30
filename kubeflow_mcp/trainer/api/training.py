@@ -938,7 +938,7 @@ def _runtime_not_installed_error(runtime: str, namespace: str | None) -> dict[st
             if _is_torchtune_runtime(rt.name)
         )
     except Exception:
-        logger.debug("Could not list runtimes for the missing runtime error", exc_info=True)
+        logger.warning("Could not list runtimes for %s in %s", runtime, namespace, exc_info=True)
         hint = "Installed runtimes could not be listed. Run pre_flight() to check requirements."
     else:
         if names:
