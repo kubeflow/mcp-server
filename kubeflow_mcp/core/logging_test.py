@@ -388,22 +388,32 @@ class TestRedactTextEdgeCases:
     def test_many_unclosed_standalone_pem_begins_do_not_stall(self):
         import time
 
-        payload = "-----BEGIN PRIVATE KEY-----\n" * 10_000
+        payload = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\n" * 10_000
         start = time.monotonic()
         result = _redact_text(payload)
         elapsed = time.monotonic() - start
         assert elapsed < 1.0
-        assert result == payload
+        assert result == "***"
 
     def test_many_unclosed_assigned_pem_begins_do_not_stall(self):
         import time
 
-        payload = "private_key=-----BEGIN PRIVATE KEY-----\n" * 10_000
+        payload = "private_key=-----BEGIN PRIVATE KEY-----\nsecret_body\n" * 10_000
         start = time.monotonic()
         result = _redact_text(payload)
         elapsed = time.monotonic() - start
         assert elapsed < 1.0
-        assert "private_key=***" in result
+        assert result == "private_key=***"
+
+    def test_many_unclosed_quoted_values_do_not_stall(self):
+        import time
+
+        payload = 'password="foo\n' * 10_000
+        start = time.monotonic()
+        result = _redact_text(payload)
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.0
+        assert "foo" not in result
 
     def test_oversized_complete_pem_block_still_redacted(self):
         body = "A" * 25_000

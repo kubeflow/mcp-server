@@ -44,8 +44,8 @@ _REDACT_VALUE = re.compile(
     (?:(?:bearer|basic|digest|token)\s+)?
     (?:
         [^\s"']
-      | "(?:\\[\s\S]|[^"\\])*"
-      | '(?:\\[\s\S]|[^'\\])*'
+      | "(?:\\[^\n]|[^"\\\n])*"
+      | '(?:\\[^\n]|[^'\\\n])*'
       | ["'][^\n]*
     )+
     """,
@@ -61,8 +61,12 @@ _PEM_END_PRIVATE = re.compile(r"-----END [A-Z0-9 -]*PRIVATE KEY-----")
 
 
 def _redact_standalone_pem(text: str) -> str:
-    """Redact standalone private-key PEM blocks in strictly linear time."""
-    if "-----BEGIN " not in text or "-----END " not in text:
+    """Redact standalone private-key PEM blocks in strictly linear time.
+
+    Fails closed for truncated blocks: a BEGIN marker with no matching END
+    masks through the end of the text rather than leaving key bytes visible.
+    """
+    if "-----BEGIN " not in text:
         return text
     pieces: list[str] = []
     pos = 0
@@ -71,8 +75,9 @@ def _redact_standalone_pem(text: str) -> str:
             continue
         end = _PEM_END_PRIVATE.search(text, begin.end())
         if end is None:
-            # No END marker exists anywhere after this point, so no later BEGIN can close.
-            break
+            pieces.append(text[pos : begin.start()])
+            pieces.append("***")
+            return "".join(pieces)
         pieces.append(text[pos : begin.start()])
         pieces.append("***")
         pos = end.end()
@@ -92,21 +97,19 @@ def _redact_text(text: str) -> str:
     text = _redact_standalone_pem(text)
     pieces: list[str] = []
     pos = 0
-    has_pem_end = True
     for key in _REDACT_KEY.finditer(text):
         if key.start() < pos or not is_sensitive_key(key.group(1)):
             continue
-        if has_pem_end:
-            pem_begin = _PEM_BEGIN_ANY.match(text, key.end())
-            if pem_begin is not None:
-                pem_end = _PEM_END_ANY.search(text, pem_begin.end())
-                if pem_end is not None:
-                    pieces.append(text[pos : key.end()])
-                    pieces.append("***")
-                    pos = pem_end.end()
-                    continue
-                # No END marker remains in the rest of the message; skip future END scans.
-                has_pem_end = False
+        pem_begin = _PEM_BEGIN_ANY.match(text, key.end())
+        if pem_begin is not None:
+            pem_end = _PEM_END_ANY.search(text, pem_begin.end())
+            pieces.append(text[pos : key.end()])
+            pieces.append("***")
+            if pem_end is None:
+                # Fail closed: truncated PEM block masks through end of text.
+                return "".join(pieces)
+            pos = pem_end.end()
+            continue
         value = _REDACT_VALUE.match(text, key.end())
         if value is None:
             continue
