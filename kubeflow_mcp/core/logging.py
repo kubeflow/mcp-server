@@ -35,8 +35,56 @@ _log_buffer: deque[dict[str, Any]] = deque(maxlen=1000)
 # A key needs a real ``=`` or ``:`` after it, otherwise prose such as
 # ``bearer auth`` reads as a key and ordinary log lines get mangled.
 _REDACT_KEY = re.compile(r"(?<!\w)(\w+)\s*[=:]\s*")
-# Taking the scheme word too covers ``Authorization: Bearer <jwt>``.
-_REDACT_VALUE = re.compile(r"(?:(?:bearer|basic|digest|token)\s+)?\S+", re.IGNORECASE)
+# Taking the scheme word covers ``Authorization: Bearer <jwt>``.
+# Supports quoted strings and tokens with adjacent quoted segments; PEM blocks
+# are matched separately in linear time to avoid quadratic backtracking on
+# repeated unclosed BEGIN markers.
+_REDACT_VALUE = re.compile(
+    r"""(?x)
+    (?:(?:bearer|basic|digest|token)\s+)?
+    (?:
+        [^\s"']
+      | "(?:\\[^\n]|[^"\\\n])*"
+      | '(?:\\[^\n]|[^'\\\n])*'
+      | ["'][^\n]*
+    )+
+    """,
+    re.IGNORECASE,
+)
+
+_PEM_BEGIN_ANY = re.compile(r"-----BEGIN [A-Z0-9 -]+-----", re.IGNORECASE)
+_PEM_END_ANY = re.compile(r"-----END [A-Z0-9 -]+-----", re.IGNORECASE)
+
+# Standalone private key PEM blocks must also be redacted even without a preceding key
+_PEM_BEGIN_PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
+_PEM_END_PRIVATE = re.compile(r"-----END [A-Z0-9 -]*PRIVATE KEY-----")
+
+
+def _redact_standalone_pem(text: str) -> str:
+    """Redact standalone private-key PEM blocks in strictly linear time.
+
+    Fails closed for truncated blocks: a BEGIN marker with no matching END
+    masks through the end of the text rather than leaving key bytes visible.
+    """
+    if "-----BEGIN " not in text:
+        return text
+    pieces: list[str] = []
+    pos = 0
+    for begin in _PEM_BEGIN_PRIVATE.finditer(text):
+        if begin.start() < pos:
+            continue
+        end = _PEM_END_PRIVATE.search(text, begin.end())
+        if end is None:
+            pieces.append(text[pos : begin.start()])
+            pieces.append("***")
+            return "".join(pieces)
+        pieces.append(text[pos : begin.start()])
+        pieces.append("***")
+        pos = end.end()
+    if not pieces:
+        return text
+    pieces.append(text[pos:])
+    return "".join(pieces)
 
 
 def _redact_text(text: str) -> str:
@@ -46,10 +94,21 @@ def _redact_text(text: str) -> str:
     the same check ``mask_sensitive_data`` uses. A value that follows a harmless
     key is still scanned, which is how ``user: password=hunter2`` gets caught.
     """
+    text = _redact_standalone_pem(text)
     pieces: list[str] = []
     pos = 0
     for key in _REDACT_KEY.finditer(text):
         if key.start() < pos or not is_sensitive_key(key.group(1)):
+            continue
+        pem_begin = _PEM_BEGIN_ANY.match(text, key.end())
+        if pem_begin is not None:
+            pem_end = _PEM_END_ANY.search(text, pem_begin.end())
+            pieces.append(text[pos : key.end()])
+            pieces.append("***")
+            if pem_end is None:
+                # Fail closed: truncated PEM block masks through end of text.
+                return "".join(pieces)
+            pos = pem_end.end()
             continue
         value = _REDACT_VALUE.match(text, key.end())
         if value is None:
