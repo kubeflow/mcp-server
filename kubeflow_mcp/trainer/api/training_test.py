@@ -1551,6 +1551,33 @@ def test_custom_training_reports_runtime_not_found(confirmed: bool) -> None:
     client.assert_not_called()
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize(
+    ("fallback_status", "expected_code"),
+    [(403, "PERMISSION_DENIED"), (500, "SDK_ERROR")],
+)
+def test_custom_training_cluster_fallback_errors_preserve_status(
+    confirmed: bool, fallback_status: int, expected_code: str
+) -> None:
+    api = MagicMock()
+    api.get_namespaced_custom_object.side_effect = ApiException(status=404)
+    api.get_cluster_custom_object.side_effect = ApiException(status=fallback_status)
+    with (
+        patch(PATCH_NS_CHECK, return_value=None),
+        patch(PATCH_CLIENT) as client,
+        patch("kubeflow_mcp.common.utils.get_custom_objects_api", return_value=api),
+    ):
+        result = run_custom_training(
+            script="print('hello')",
+            runtime="some-runtime",
+            namespace="workloads",
+            confirmed=confirmed,
+        )
+    assert result["success"] is False
+    assert result["error_code"] == expected_code
+    client.assert_not_called()
+
+
 def test_custom_training_namespace_404_keeps_the_submission_context() -> None:
     with patch(PATCH_NS_CHECK, return_value=None), patch(PATCH_CLIENT) as client:
         client.return_value.train.side_effect = ApiException(status=404, reason="Namespace missing")

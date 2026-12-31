@@ -683,6 +683,7 @@ def _get_runtime_node_spec(runtime: str, namespace: str | None) -> dict[str, Any
     )
 
     api = get_custom_objects_api()
+    fallback_to_cluster = False
     try:
         raw = api.get_namespaced_custom_object(
             group=constants.GROUP,
@@ -695,6 +696,10 @@ def _get_runtime_node_spec(runtime: str, namespace: str | None) -> dict[str, Any
     except Exception as e:
         if not is_k8s_not_found(e):
             raise
+        fallback_to_cluster = True
+
+    # Run outside except so a cluster-lookup failure does not chain the 404 as __context__.
+    if fallback_to_cluster:
         raw = api.get_cluster_custom_object(
             group=constants.GROUP,
             version=constants.VERSION,
