@@ -27,6 +27,8 @@ from unittest import mock
 
 import pytest
 from fastmcp import Client
+from mcp.types import LATEST_PROTOCOL_VERSION
+from starlette.testclient import TestClient
 
 from kubeflow_mcp import __version__
 from kubeflow_mcp.common import utils as mcp_utils
@@ -566,3 +568,34 @@ async def test_full_mode_instructions_have_no_tool_access_block():
     instructions, _ = await _instructions_and_tools("full")
 
     assert "TOOL ACCESS" not in instructions
+
+
+@pytest.mark.parametrize(
+    ("stateless_http", "expect_session"),
+    [(True, False), (False, True)],
+    ids=["stateless", "stateful"],
+)
+def test_http_app_honors_stateless_http(stateless_http, expect_session):
+    """FastMCP accepts stateless_http and only issues a session id in stateful mode."""
+    mcp = create_server()
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": LATEST_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1.0"},
+        },
+    }
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    with TestClient(
+        mcp.http_app(transport="streamable-http", stateless_http=stateless_http)
+    ) as client:
+        response = client.post("/mcp", json=initialize, headers=headers)
+
+    assert response.status_code == 200
+    assert ("mcp-session-id" in response.headers) is expect_session

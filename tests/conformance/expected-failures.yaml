@@ -23,6 +23,12 @@
 # so that scenario is a required pass and CI must flag any regression.
 
 server:
+  # --- Stateless HTTP transport limitations (default) ---
+  # Stateless Streamable HTTP has no GET SSE stream or server-to-client
+  # requests on the 2025 protocol. Run with --no-stateless-http for those
+  # features.
+  - server-sse-multiple-streams
+
   # --- Capabilities not advertised by this server ---
   # Completions capability is not implemented (JSON-RPC -32601 Method not found).
   - completion-complete

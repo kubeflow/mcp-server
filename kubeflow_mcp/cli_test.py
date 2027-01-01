@@ -270,6 +270,114 @@ def test_serve_http_transport_uses_streamable_http():
 
     _, kwargs = mock_server.run.call_args
     assert kwargs.get("transport") == "streamable-http"
+    assert kwargs.get("stateless_http") is True
+
+
+def test_serve_http_no_stateless_flag_disables_stateless():
+    mock_server, _, modules_patch = _make_serve_mocks()
+
+    with patch.dict(sys.modules, modules_patch):
+        runner = CliRunner()
+        runner.invoke(cli, ["serve", "--transport", "http", "--no-stateless-http"])
+
+    _, kwargs = mock_server.run.call_args
+    assert kwargs.get("stateless_http") is False
+
+
+def test_serve_http_stateless_flag_overrides_config():
+    config = _make_default_config(transport="http", stateless_http=False)
+    mock_server, _, modules_patch = _make_serve_mocks(config=config)
+
+    with patch.dict(sys.modules, modules_patch):
+        runner = CliRunner()
+        runner.invoke(cli, ["serve", "--stateless-http"])
+
+    _, kwargs = mock_server.run.call_args
+    assert kwargs.get("stateless_http") is True
+
+
+def test_serve_http_stateless_http_config_fallback():
+    config = _make_default_config(transport="http", stateless_http=False)
+    mock_server, _, modules_patch = _make_serve_mocks(config=config)
+
+    with patch.dict(sys.modules, modules_patch):
+        runner = CliRunner()
+        runner.invoke(cli, ["serve"])
+
+    _, kwargs = mock_server.run.call_args
+    assert kwargs.get("stateless_http") is False
+
+
+def test_serve_http_stateless_http_env_false():
+    mock_server = MagicMock()
+    with (
+        patch("kubeflow_mcp.core.config._get_config_paths", return_value=[]),
+        patch("kubeflow_mcp.core.policy._get_policy_paths", return_value=[]),
+        patch("kubeflow_mcp.core.logging.setup_logging", return_value=MagicMock()),
+        patch("kubeflow_mcp.core.telemetry.setup_tracing", return_value=False),
+        patch("kubeflow_mcp.core.resilience.configure_circuit_breaker"),
+        patch("kubeflow_mcp.core.server.configure_resilience"),
+        patch("kubeflow_mcp.core.server.create_server", return_value=mock_server),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["serve", "--transport", "http"],
+            env={"KUBEFLOW_MCP_STATELESS_HTTP": "false"},
+        )
+
+    assert result.exit_code == 0, result.output
+    _, kwargs = mock_server.run.call_args
+    assert kwargs.get("stateless_http") is False
+
+
+def test_serve_http_stateless_flag_overrides_env():
+    mock_server = MagicMock()
+    with (
+        patch("kubeflow_mcp.core.config._get_config_paths", return_value=[]),
+        patch("kubeflow_mcp.core.policy._get_policy_paths", return_value=[]),
+        patch("kubeflow_mcp.core.logging.setup_logging", return_value=MagicMock()),
+        patch("kubeflow_mcp.core.telemetry.setup_tracing", return_value=False),
+        patch("kubeflow_mcp.core.resilience.configure_circuit_breaker"),
+        patch("kubeflow_mcp.core.server.configure_resilience"),
+        patch("kubeflow_mcp.core.server.create_server", return_value=mock_server),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["serve", "--transport", "http", "--stateless-http"],
+            env={"KUBEFLOW_MCP_STATELESS_HTTP": "false"},
+        )
+
+    assert result.exit_code == 0, result.output
+    _, kwargs = mock_server.run.call_args
+    assert kwargs.get("stateless_http") is True
+
+
+def test_serve_reports_invalid_stateless_http_env_cleanly():
+    with (
+        patch("kubeflow_mcp.core.config._get_config_paths", return_value=[]),
+        patch("kubeflow_mcp.core.server.create_server") as mock_create_server,
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["serve", "--transport", "http"],
+            env={"KUBEFLOW_MCP_STATELESS_HTTP": "sometimes"},
+        )
+
+    assert result.exit_code == 1
+    assert "Invalid boolean value for KUBEFLOW_MCP_STATELESS_HTTP" in result.output
+    assert "Traceback" not in result.output
+    mock_create_server.assert_not_called()
+
+
+def test_serve_stdio_does_not_pass_stateless_http():
+    mock_server, _, modules_patch = _make_serve_mocks()
+
+    with patch.dict(sys.modules, modules_patch):
+        runner = CliRunner()
+        runner.invoke(cli, ["serve", "--transport", "stdio"])
+
+    _, kwargs = mock_server.run.call_args
+    assert "stateless_http" not in kwargs
 
 
 def test_serve_sse_transport_uses_sse():
@@ -281,6 +389,7 @@ def test_serve_sse_transport_uses_sse():
 
     _, kwargs = mock_server.run.call_args
     assert kwargs.get("transport") == "sse"
+    assert "stateless_http" not in kwargs
 
 
 def test_serve_sse_transport_logs_deprecation_warning():
