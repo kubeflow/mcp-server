@@ -462,6 +462,33 @@ def test_setup_metrics_adds_otlp_reader_with_metrics_path(monkeypatch: pytest.Mo
     assert exporter.timeout == 2
 
 
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("http://collector:4318/v1/traces", "http://collector:4318/v1/metrics"),
+        ("http://collector:4318/v1/traces/", "http://collector:4318/v1/metrics"),
+        ("http://collector:4318/v1/metrics", "http://collector:4318/v1/metrics"),
+        ("http://collector:4318/otlp", "http://collector:4318/otlp/v1/metrics"),
+        ("http://collector:4318/otlp/", "http://collector:4318/otlp/v1/metrics"),
+        ("http://collector:4318/otlp/v1/traces", "http://collector:4318/otlp/v1/metrics"),
+        ("https://collector/otlp?tenant=demo", "https://collector/otlp/v1/metrics?tenant=demo"),
+    ],
+)
+@pytest.mark.parametrize("from_env", [False, True])
+def test_setup_metrics_derives_metrics_url(
+    monkeypatch: pytest.MonkeyPatch, configured: str, expected: str, from_env: bool
+) -> None:
+    """Trace URLs and base paths both resolve to the metrics signal URL."""
+    calls: dict[str, object] = {}
+    _install_fake_metrics(monkeypatch, calls, prometheus_available=False)
+    if from_env:
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", configured)
+
+    assert telemetry.setup_metrics(None if from_env else configured) is True
+
+    assert calls["provider"].metric_readers[0].exporter.endpoint == expected
+
+
 def test_setup_metrics_falls_back_to_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
     _install_fake_metrics(monkeypatch, calls, prometheus_available=False)

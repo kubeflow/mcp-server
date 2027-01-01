@@ -126,6 +126,22 @@ def _resolve_endpoint(endpoint: str | None, signal_path: str) -> str:
     return _normalize_and_validate_endpoint(endpoint, signal_path)
 
 
+def _resolve_metrics_endpoint(endpoint: str | None) -> str:
+    """Resolve the OTLP metrics endpoint from a base URL or a full trace URL.
+
+    ``serve`` hands the same endpoint to tracing and metrics, so a trailing
+    ``/v1/traces`` is swapped for ``/v1/metrics``. Any other path is treated as a
+    base path and gets ``/v1/metrics`` appended, as the OTLP exporter spec requires
+    for ``OTEL_EXPORTER_OTLP_ENDPOINT``.
+    """
+    resolved = _resolve_endpoint(endpoint, "/v1/metrics")
+    if not resolved:
+        return ""
+    parsed = urlparse(resolved)
+    base_path = parsed.path.rstrip("/").removesuffix("/v1/traces").removesuffix("/v1/metrics")
+    return parsed._replace(path=f"{base_path}/v1/metrics").geturl()
+
+
 def _warn_otel_packages_missing() -> None:
     """Warn that an endpoint is configured but the optional OTel extras are absent."""
     logger.warning(
@@ -202,7 +218,7 @@ def setup_metrics(
     """
     global _configured_metrics_endpoint, _metrics_initialized, _prometheus_enabled
 
-    normalized_endpoint = _resolve_endpoint(endpoint, "/v1/metrics")
+    normalized_endpoint = _resolve_metrics_endpoint(endpoint)
 
     if not _METRICS_AVAILABLE:
         if normalized_endpoint:

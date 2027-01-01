@@ -112,6 +112,7 @@ def _make_serve_mocks(config=None):
     fake_resilience_mod.configure_circuit_breaker = mock_configure_circuit_breaker
     fake_telemetry_mod = MagicMock()
     fake_telemetry_mod.setup_tracing = mock_setup_tracing
+    fake_telemetry_mod.setup_metrics = MagicMock(return_value=False)
 
     modules_patch = {
         "kubeflow_mcp.core.server": fake_server_mod,
@@ -629,6 +630,20 @@ def test_serve_calls_setup_tracing_with_config_endpoint():
     )
 
 
+def test_serve_calls_setup_metrics_with_config_endpoint():
+    from kubeflow_mcp.core.config import ObservabilityConfig
+
+    config = _make_default_config()
+    config.observability = ObservabilityConfig(otel_endpoint="http://otel-collector:4318")
+    _, _, modules_patch = _make_serve_mocks(config=config)
+    fake_telemetry_mod = modules_patch["kubeflow_mcp.core.telemetry"]
+
+    with patch.dict(sys.modules, modules_patch):
+        CliRunner().invoke(cli, ["serve"])
+
+    fake_telemetry_mod.setup_metrics.assert_called_once_with(endpoint="http://otel-collector:4318")
+
+
 def test_serve_otel_endpoint_cli_overrides_config():
     from kubeflow_mcp.core.config import ObservabilityConfig
 
@@ -645,6 +660,9 @@ def test_serve_otel_endpoint_cli_overrides_config():
         )
 
     fake_telemetry_mod.setup_tracing.assert_called_once_with(
+        endpoint="http://new-endpoint:4318/v1/traces"
+    )
+    fake_telemetry_mod.setup_metrics.assert_called_once_with(
         endpoint="http://new-endpoint:4318/v1/traces"
     )
 
