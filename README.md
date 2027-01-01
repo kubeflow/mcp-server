@@ -212,7 +212,7 @@ Custom personas can also be defined in `~/.kf-mcp-policy.yaml` (see [Architectur
 | `--mode` | `full` \| `progressive` \| `semantic` | `progressive` (3 meta-tools) and `semantic` (2 meta-tools) reduce token usage |
 | `--instruction-tier` | `full` \| `compact` \| `minimal` | Agent instruction verbosity |
 | `--transport` | `stdio` \| `http` *(default: `stdio`)* | Transport protocol (`sse` is deprecated) |
-| `--stateless-http` / `--no-stateless-http` | `--stateless-http` *(default)* | Run Streamable HTTP without server-side sessions for horizontal scaling; `--no-stateless-http` enables stateful sessions |
+| `--stateless-http` / `--no-stateless-http` | `--stateless-http` *(default)* | Run Streamable HTTP without server-side sessions for horizontal scaling. Stateless mode has no GET SSE stream or server-to-client requests on the 2025 protocol; use `--no-stateless-http` for GET-stream notifications or 2025-protocol elicitation/sampling/roots |
 | `--auth-token` | `<token>` | Bearer token for HTTP authentication |
 | `--otel-endpoint` | `<url>` | Optional OTLP HTTP endpoint for OpenTelemetry tracing |
 | `--log-level` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` | Server log verbosity |
