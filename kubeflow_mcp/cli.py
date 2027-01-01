@@ -161,7 +161,10 @@ def serve(
     except ValueError as e:
         raise click.ClickException(str(e)) from e
     tracing_enabled = setup_tracing(endpoint=cfg.observability.otel_endpoint)
-    metrics_enabled = setup_metrics(endpoint=cfg.observability.otel_endpoint)
+    try:
+        metrics_enabled = setup_metrics(endpoint=cfg.observability.otel_endpoint)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
     logger.info(
         "Starting kubeflow-mcp",
         extra={

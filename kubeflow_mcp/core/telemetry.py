@@ -203,6 +203,18 @@ def get_tracer(name: str = "kubeflow_mcp") -> Any:
     return _otel_trace.get_tracer(name)
 
 
+def _build_otlp_metric_reader(endpoint: str) -> Any:
+    """Build the periodic OTLP reader, naming the setting when its interval is invalid."""
+    exporter = OTLPMetricExporter(endpoint=endpoint, timeout=2)
+    try:
+        return PeriodicExportingMetricReader(exporter)
+    except ValueError as e:
+        raise ValueError(
+            "Invalid OpenTelemetry metrics export interval. Set OTEL_METRIC_EXPORT_INTERVAL "
+            "to a positive number of milliseconds, for example: 60000"
+        ) from e
+
+
 def setup_metrics(
     endpoint: str | None = None,
     service_name: str = "kubeflow-mcp-server",
@@ -252,28 +264,31 @@ def setup_metrics(
 
         readers: list[Any] = []
         prometheus_reader_added = False
-        if enable_prometheus:
-            if _PROMETHEUS_AVAILABLE:
-                readers.append(PrometheusMetricReader())
-                prometheus_reader_added = True
-            else:
-                logger.warning(
-                    "Prometheus metrics requested but the exporter is not installed. "
-                    "Install OpenTelemetry dependencies from source with: uv sync --group otel"
-                )
+        try:
+            if enable_prometheus:
+                if _PROMETHEUS_AVAILABLE:
+                    readers.append(PrometheusMetricReader())
+                    prometheus_reader_added = True
+                else:
+                    logger.warning(
+                        "Prometheus metrics requested but the exporter is not installed. "
+                        "Install OpenTelemetry dependencies from source with: uv sync --group otel"
+                    )
 
-        if normalized_endpoint:
-            readers.append(
-                PeriodicExportingMetricReader(
-                    OTLPMetricExporter(endpoint=normalized_endpoint, timeout=2)
-                )
-            )
+            if normalized_endpoint:
+                readers.append(_build_otlp_metric_reader(normalized_endpoint))
 
-        if not readers:
-            return False
+            if not readers:
+                return False
 
-        resource = Resource.create({"service.name": service_name})
-        provider = MeterProvider(resource=resource, metric_readers=readers)
+            resource = Resource.create({"service.name": service_name})
+            provider = MeterProvider(resource=resource, metric_readers=readers)
+        except Exception:
+            # No provider owns the readers yet, so release what they registered.
+            for reader in readers:
+                reader.shutdown()
+            raise
+
         _otel_api_metrics.set_meter_provider(provider)
         atexit.register(provider.shutdown)
 

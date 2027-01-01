@@ -569,6 +569,59 @@ def test_setup_metrics_builds_no_readers_when_provider_exists(
     assert spy.total == 0
 
 
+def test_setup_metrics_names_the_setting_for_an_invalid_export_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The SDK rejects the interval without naming the env var that set it."""
+    calls: dict[str, object] = {}
+    _install_fake_metrics(monkeypatch, calls, prometheus_available=False)
+
+    def _reject_interval(exporter: object, **kwargs) -> None:
+        raise ValueError("interval value 0.0 is invalid")
+
+    monkeypatch.setattr(telemetry, "PeriodicExportingMetricReader", _reject_interval)
+
+    with pytest.raises(ValueError, match="OTEL_METRIC_EXPORT_INTERVAL"):
+        telemetry.setup_metrics("http://collector:4318")
+
+
+@pytest.mark.parametrize("failing_step", ["PeriodicExportingMetricReader", "MeterProvider"])
+def test_setup_metrics_shuts_down_readers_when_setup_fails(
+    monkeypatch: pytest.MonkeyPatch, failing_step: str
+) -> None:
+    """A failed setup must not leave the Prometheus collector registered."""
+    calls: dict[str, object] = {}
+    _install_fake_metrics(monkeypatch, calls)
+    shut_down: list[str] = []
+
+    class _Reader:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            shut_down.append(type(self).__name__)
+
+    class _PrometheusReader(_Reader):
+        pass
+
+    class _Failing:
+        def __init__(self, *args, **kwargs) -> None:
+            raise ValueError("boom")
+
+    monkeypatch.setattr(telemetry, "PrometheusMetricReader", _PrometheusReader)
+    monkeypatch.setattr(telemetry, "PeriodicExportingMetricReader", _Reader)
+    monkeypatch.setattr(telemetry, failing_step, _Failing)
+
+    with pytest.raises(ValueError):
+        telemetry.setup_metrics("http://collector:4318")
+
+    assert "_PrometheusReader" in shut_down
+    assert ("_Reader" in shut_down) is (failing_step == "MeterProvider")
+    assert "provider" not in calls
+    assert telemetry.metrics_enabled() is False
+    assert telemetry.prometheus_enabled() is False
+
+
 def test_setup_metrics_rejects_invalid_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
     _install_fake_metrics(monkeypatch, calls)
