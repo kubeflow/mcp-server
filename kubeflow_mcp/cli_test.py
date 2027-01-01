@@ -720,10 +720,28 @@ def test_agent_passes_its_options_to_the_server_and_model(tmp_path: Path) -> Non
     log = tmp_path / ".kubeflow-mcp-agent.log"
     # No log level is forced on the server: audit records are INFO, so WARNING would lose them.
     serve.assert_called_once_with({"clients": None, "persona": "ml-engineer", "mode": None}, log)
-    assert log.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert log.stat().st_mode & 0o777 == 0o600
     provider.assert_called_once_with("llama3.1", thinking=True, num_ctx=16384)
     chat.assert_called_once_with(connect.return_value.__enter__.return_value, provider.return_value)
     provider.return_value.close.assert_called_once_with()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Needs POSIX file modes")
+@pytest.mark.parametrize(("chosen", "mode"), [(False, 0o600), (True, 0o644)])
+def test_agent_makes_only_its_own_log_private(tmp_path: Path, chosen: bool, mode: int) -> None:
+    log = tmp_path / ("chosen.log" if chosen else ".kubeflow-mcp-agent.log")
+    log.touch()
+    log.chmod(0o644)
+    options = ["--server-log", str(log)] if chosen else []
+    with (
+        patch("kubeflow_mcp.agents.session.connect"),
+        patch("kubeflow_mcp.agents.terminal.chat"),
+        patch.object(Path, "home", return_value=tmp_path),
+    ):
+        result = CliRunner().invoke(cli, ["agent", *options])
+    assert result.exit_code == 0, result.output
+    assert log.stat().st_mode & 0o777 == mode
 
 
 def test_agent_says_why_the_server_did_not_start(tmp_path: Path) -> None:
@@ -734,6 +752,21 @@ def test_agent_says_why_the_server_did_not_start(tmp_path: Path) -> None:
     assert "The server did not start." in result.output
     assert "Unknown persona: nope" in result.output
     assert "an earlier run" not in result.output
+
+
+def test_agent_reports_a_failed_start_without_its_log(tmp_path: Path) -> None:
+    from kubeflow_mcp.agents.session import ServerStartError
+
+    log = tmp_path / "server.log"
+
+    def fail(transport: object) -> None:
+        log.unlink()
+        raise ServerStartError("The server did not start.")
+
+    with patch("kubeflow_mcp.agents.session.connect", side_effect=fail):
+        result = CliRunner().invoke(cli, ["agent", "--server-log", str(log)])
+    assert result.exit_code == 1
+    assert result.output == "Error: The server did not start.\n"
 
 
 def test_agent_points_to_the_log_when_the_server_goes_away(tmp_path: Path) -> None:

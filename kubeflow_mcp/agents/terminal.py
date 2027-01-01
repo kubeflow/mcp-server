@@ -31,7 +31,10 @@ EXIT_COMMANDS = frozenset({"exit", "quit"})
 # Parts of a preview that say nothing about what would change.
 _PREVIEW_ENVELOPE = frozenset({"success", "status", "_meta"})
 # How previews tell an MCP client to go on. Here the user answers a prompt instead.
-_CONFIRM_SENTENCE = re.compile(r"\s*Set confirmed=True[^.]*\.?$")
+# It is a sentence of its own at the end, or the last part of one: "Review it and set ...".
+_CONFIRM_SENTENCE = re.compile(
+    r",?\s+(and|then) set confirmed=True[^.]*|\s*\bset confirmed=True[^.]*\.?$", re.IGNORECASE
+)
 
 
 # Kubernetes fields that point to a Secret, and the parts that only name it.

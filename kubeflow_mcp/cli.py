@@ -15,7 +15,7 @@
 """Kubeflow MCP Server CLI."""
 
 import warnings
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 import click
@@ -24,6 +24,10 @@ from kubeflow_mcp import __version__
 
 # Suppress pydantic warnings from fastmcp/mcp dependencies
 warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
+
+
+def _default_agent_log() -> Path:
+    return Path.home() / ".kubeflow-mcp-agent.log"
 
 
 @click.group()
@@ -298,7 +302,7 @@ def status() -> None:
 )
 @click.option(
     "--server-log",
-    default=lambda: Path.home() / ".kubeflow-mcp-agent.log",
+    default=_default_agent_log,
     show_default="~/.kubeflow-mcp-agent.log",
     type=click.Path(dir_okay=False, writable=True, path_type=Path),
     help="Append the server's logs, including the audit log, to this file.",
@@ -329,8 +333,12 @@ def agent(
     from kubeflow_mcp.agents.terminal import chat, printable
 
     try:
-        # The audit log names jobs and tool arguments, so keep a new file private.
+        # The audit log names jobs and tool arguments, so keep it private.
         server_log.touch(mode=0o600)
+        if server_log == _default_agent_log():
+            # touch() leaves an existing file's mode alone. A file the user chose, which
+            # can be shared on purpose or be a device, keeps its mode.
+            server_log.chmod(0o600)
         log_start = server_log.stat().st_size
     except OSError as e:
         raise click.ClickException(f"Cannot write the server log: {e}. Set --server-log.") from e
@@ -344,10 +352,12 @@ def agent(
             click.echo(f"Model: {model} at {backend.address}")
             chat(session, backend)
     except ServerStartError as e:
-        with server_log.open("rb") as log:
+        reason = ""
+        # A log that cannot be read must not hide that the server did not start.
+        with suppress(OSError), server_log.open("rb") as log:
             log.seek(max(log_start, server_log.stat().st_size - 2000))
             reason = log.read().decode(errors="replace").strip()
-        raise click.ClickException(f"{e}\n{printable(reason)}") from e
+        raise click.ClickException(f"{e}\n{printable(reason)}".strip()) from e
     except ServerError as e:
         raise click.ClickException(f"{e}\nThe server's log is in {server_log}") from e
     except ProviderError as e:

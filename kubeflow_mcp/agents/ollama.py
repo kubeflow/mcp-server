@@ -16,7 +16,7 @@
 
 import os
 from ipaddress import ip_address
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx2
 
@@ -34,6 +34,8 @@ DEFAULT_HOST = f"http://127.0.0.1:{DEFAULT_PORT}"
 CONNECT_TIMEOUT = 5.0
 # A local model can take minutes to load and answer, so only the connection is short.
 CHAT_TIMEOUT = 600.0
+
+T = TypeVar("T", str, list, dict)
 
 
 def _base_url(host: str) -> str:
@@ -64,6 +66,14 @@ def _to_wire(message: Message) -> dict[str, Any]:
     if message.tool_name:
         wire["tool_name"] = message.tool_name
     return wire
+
+
+def _field(data: Any, key: str, kind: type[T]) -> T:
+    """Read a field of Ollama's answer, which is empty if the field is missing."""
+    value = (data.get(key) or kind()) if isinstance(data, dict) else None
+    if not isinstance(value, kind):
+        raise ProviderError(f"Ollama sent an unreadable answer (unexpected '{key}').")
+    return value
 
 
 class OllamaProvider:
@@ -162,14 +172,15 @@ class OllamaProvider:
                 raise ContextOverflowError(f"Ollama: {error}")
             raise ProviderError(f"Ollama: {error}")
 
-        message = payload.get("message") or {}
-        calls = [call.get("function") or {} for call in message.get("tool_calls") or []]
+        message = _field(payload, "message", dict)
+        calls = [_field(call, "function", dict) for call in _field(message, "tool_calls", list)]
         return Reply(
-            content=message.get("content") or "",
+            content=_field(message, "content", str),
             tool_calls=[
-                ToolCall(name=call.get("name") or "", arguments=call.get("arguments") or {})
+                # The agent checks the arguments, and tells the model if they are not an object.
+                ToolCall(name=_field(call, "name", str), arguments=call.get("arguments") or {})
                 for call in calls
             ],
             # Some models think even when told not to.
-            thinking=(message.get("thinking") or "") if self._thinking else "",
+            thinking=_field(message, "thinking", str) if self._thinking else "",
         )

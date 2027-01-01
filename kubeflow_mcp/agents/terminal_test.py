@@ -65,6 +65,7 @@ def test_only_an_explicit_yes_approves(
     assert terminal.ask_approval("delete_training_job", {"config": {}}) is approved
 
 
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="Needs a POSIX pseudo-terminal")
 def test_a_yes_typed_before_the_prompt_does_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
     keyboard, tty = os.openpty()
     try:
@@ -124,6 +125,27 @@ def test_the_preview_shows_scripts_as_readable_text(
     assert "nodes: 2" in shown
     assert "    import os\n    print('hi')\n" in shown
     assert "confirmed" not in shown
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Review config and set confirmed=True to submit job", "Review config"),
+        (
+            "Review the parameters, then set confirmed=True. Not safe.",
+            "Review the parameters. Not safe.",
+        ),
+        ("Will delete session 'a'. Set confirmed=True.", "Will delete session 'a'."),
+        ("Set confirmed=True to apply this patch.", ""),
+    ],
+)
+def test_the_preview_does_not_ask_for_confirmed(
+    answers: Answers, capsys: pytest.CaptureFixture[str], message: str, expected: str
+) -> None:
+    answers("n")
+    terminal.ask_approval("some_tool", {"message": message, "config": {"nodes": 2}})
+    _, _, shown = capsys.readouterr().out.partition("wants to make this change:\n")
+    assert shown.partition("config:")[0].strip() == expected
 
 
 @pytest.mark.parametrize(
@@ -242,6 +264,7 @@ def test_talks_to_a_real_server_process(tmp_path: Path) -> None:
     assert "tool_call" in log.read_text()
 
 
+@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="Needs POSIX signals")
 def test_ctrl_c_cancels_the_running_tool_call() -> None:
     server = FastMCP("test")
     cancelled = threading.Event()

@@ -73,7 +73,7 @@ def cluster() -> Cluster:
     return Cluster()
 
 
-@pytest.fixture(params=["full", "progressive"])
+@pytest.fixture(params=["full", "progressive", "semantic"])
 def session(request: pytest.FixtureRequest, cluster: Cluster) -> Iterator[ServerSession]:
     """The same mutating tool, registered directly or behind execute_tool."""
 
@@ -89,14 +89,19 @@ def session(request: pytest.FixtureRequest, cluster: Cluster) -> Iterator[Server
             server.tool()(delete_job)
         else:
             dynamic_tools.init_dynamic_tools([delete_job], {})
-            server.tool()(dynamic_tools.execute_tool)
+            for tool in dynamic_tools.get_mode_tools(request.param):
+                server.tool()(tool)
         with connect(server) as connected:
             yield connected
 
 
+def _is_dynamic(session: ServerSession) -> bool:
+    return "execute_tool" in {tool.name for tool in session.tools}
+
+
 def _delete(session: ServerSession, **extra: Any) -> ToolCall:
     arguments = {"name": "job-a", **extra}
-    if session.tools[0].name == "delete_job":
+    if not _is_dynamic(session):
         return ToolCall("delete_job", arguments)
     return ToolCall("execute_tool", {"tool_name": "delete_job", "arguments": arguments})
 
@@ -230,7 +235,7 @@ def test_an_empty_reply_gets_one_hint_and_another_try(session: ServerSession) ->
     hints = [m.content for m in agent.messages if m.content.startswith("Your reply was empty")]
     assert len(hints) == 2
     assert session.tools[0].name in hints[0]
-    assert ("through execute_tool" in hints[0]) is (session.tools[0].name == "execute_tool")
+    assert ("through execute_tool" in hints[0]) is _is_dynamic(session)
 
 
 def test_a_model_that_stays_empty_is_explained(session: ServerSession) -> None:

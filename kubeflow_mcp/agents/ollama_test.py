@@ -100,6 +100,22 @@ def test_error_answers_are_explained(response: httpx2.Response, expected: str) -
         _provider(lambda request: response).chat([], [])
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "text",
+        {"content": ["text"]},
+        {"thinking": {}, "tool_calls": "text"},
+        {"tool_calls": ["text"]},
+        {"tool_calls": [{"function": "text"}]},
+        {"tool_calls": [{"function": {"name": 1}}]},
+    ],
+)
+def test_an_answer_with_an_unexpected_shape_is_explained(message: Any) -> None:
+    with pytest.raises(ProviderError, match="unreadable answer"):
+        _provider(lambda request: httpx2.Response(200, json={"message": message})).chat([], [])
+
+
 def test_a_conversation_that_is_too_long_has_its_own_error() -> None:
     error = "request (6984 tokens) exceeds the available context size (2048 tokens)"
     with pytest.raises(ContextOverflowError):
