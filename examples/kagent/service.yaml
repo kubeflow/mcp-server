@@ -3,6 +3,8 @@ kind: Service
 metadata:
   namespace: kagent
   name: kubeflow-mcp-http
+  labels:
+    app.kubernetes.io/name: kubeflow-mcp-http
 spec:
   type: ClusterIP
   selector:

@@ -5,6 +5,7 @@ metadata:
   name: kubeflow-mcp-http
   labels:
     app: kubeflow-mcp-http
+    app.kubernetes.io/name: kubeflow-mcp-http
 spec:
   replicas: 1
   selector:
