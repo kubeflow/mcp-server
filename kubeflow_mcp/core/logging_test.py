@@ -431,3 +431,12 @@ class TestSetupLogging:
 
         assert len(root.handlers) == 2
         assert sum(isinstance(h, BufferingHandler) for h in root.handlers) == 1
+
+
+@pytest.mark.parametrize("key", ["tracing_enabled", "metrics_enabled"])
+def test_structured_formatter_keeps_telemetry_status(key: str) -> None:
+    """The startup log's telemetry flags must survive into JSON output."""
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "start", None, None)
+    setattr(record, key, True)
+
+    assert json.loads(StructuredFormatter().format(record))[key] is True
