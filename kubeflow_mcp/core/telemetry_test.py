@@ -356,12 +356,12 @@ def _install_fake_metrics(
             spy.prometheus_built += 1
 
     class _FakePeriodicReader:
-        def __init__(self, exporter: object, **kwargs) -> None:
+        def __init__(self, exporter: object, **kwargs: object) -> None:
             self.exporter = exporter
             spy.periodic_built += 1
 
     class _FakeMetricExporter:
-        def __init__(self, endpoint: str, **kwargs) -> None:
+        def __init__(self, endpoint: str, **kwargs: object) -> None:
             self.endpoint = endpoint
             self.timeout = kwargs.get("timeout")
 
@@ -576,7 +576,7 @@ def test_setup_metrics_names_the_setting_for_an_invalid_export_interval(
     calls: dict[str, object] = {}
     _install_fake_metrics(monkeypatch, calls, prometheus_available=False)
 
-    def _reject_interval(exporter: object, **kwargs) -> None:
+    def _reject_interval(exporter: object, **kwargs: object) -> None:
         raise ValueError("interval value 0.0 is invalid")
 
     monkeypatch.setattr(telemetry, "PeriodicExportingMetricReader", _reject_interval)
@@ -595,7 +595,7 @@ def test_setup_metrics_shuts_down_readers_when_setup_fails(
     shut_down: list[str] = []
 
     class _Reader:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
         def shutdown(self) -> None:
@@ -605,7 +605,7 @@ def test_setup_metrics_shuts_down_readers_when_setup_fails(
         pass
 
     class _Failing:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             raise ValueError("boom")
 
     monkeypatch.setattr(telemetry, "PrometheusMetricReader", _PrometheusReader)

@@ -630,7 +630,7 @@ def test_serve_calls_setup_tracing_with_config_endpoint():
     )
 
 
-def test_serve_calls_setup_metrics_with_config_endpoint():
+def test_serve_calls_setup_metrics_with_config_endpoint() -> None:
     from kubeflow_mcp.core.config import ObservabilityConfig
 
     config = _make_default_config()
@@ -644,7 +644,7 @@ def test_serve_calls_setup_metrics_with_config_endpoint():
     fake_telemetry_mod.setup_metrics.assert_called_once_with(endpoint="http://otel-collector:4318")
 
 
-def test_serve_reports_invalid_metrics_config_cleanly():
+def test_serve_reports_invalid_metrics_config_cleanly() -> None:
     _, mock_create_server, modules_patch = _make_serve_mocks()
     setup_metrics = modules_patch["kubeflow_mcp.core.telemetry"].setup_metrics
     setup_metrics.side_effect = ValueError("Set OTEL_METRIC_EXPORT_INTERVAL to a positive number")
