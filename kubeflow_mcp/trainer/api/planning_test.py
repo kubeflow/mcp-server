@@ -1233,3 +1233,18 @@ def test_pre_flight_propagates_failed_checks(step: int, code: str) -> None:
             later.assert_not_called()
     assert result == error
     assert "_meta" not in _inject_meta(result, "pre_flight")
+
+
+@pytest.mark.parametrize("model", [None, 123, "", "   ", "hf://"])
+def test_estimate_resources_rejects_invalid_model(model):
+    """Non-string/empty model IDs are VALIDATION_ERROR, not SDK_ERROR."""
+    with patch(
+        "kubeflow_mcp.trainer.api.planning._get_model_info_from_hf",
+        return_value={"params": 8_000_000_000},
+    ) as mock_lookup:
+        result = estimate_resources(model)
+
+    assert result["success"] is False
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert "model" in result["error"]
+    mock_lookup.assert_not_called()

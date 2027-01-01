@@ -605,6 +605,11 @@ def estimate_resources(
         {"data": {"params_billions": 2.0, "gpu_memory_required": "8GB", ...}}
     """
     try:
+        if not isinstance(model, str) or not model.strip().removeprefix("hf://"):
+            return ToolError(
+                error=f"model must be a non-empty HuggingFace model ID, got {model!r}",
+                error_code=ErrorCode.VALIDATION_ERROR,
+            ).model_dump()
         if num_workers < 1 or num_workers > 100:
             return ToolError(
                 error=f"num_workers must be between 1 and 100, got {num_workers}",
