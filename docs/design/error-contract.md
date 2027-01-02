@@ -101,7 +101,8 @@ it:
   failure, not a caller error. Do not tell the agent to correct a request that
   may be valid. Treat it like `SDK_ERROR`: read the message, retry at most once
   after a back-off if it looks transient, and report it to the user if it fails
-  again.
+  again. After a non-idempotent write, check state first, as described in
+  [Retriable is not the same as safe to repeat](#retriable-is-not-the-same-as-safe-to-repeat).
 
 Both texts come from FastMCP, not from this server, so they are matched by
 prefix only and the pinned FastMCP version is what keeps them stable.
@@ -125,9 +126,9 @@ In short:
 | `TOOL_NOT_FOUND` | The named tool is not registered on this server | Re-discover with the mode's discovery tool, which `hint` names |
 | `PERMISSION_DENIED` | The persona or RBAC forbids the call | Ask the user for permission or a different persona |
 | `QUOTA_EXCEEDED` | A cluster quota blocks the request | Reduce the request, or ask the user |
-| `KUBERNETES_ERROR` | The Kubernetes API failed | Back off and retry |
+| `KUBERNETES_ERROR` | The Kubernetes API failed | Back off and retry. After a non-idempotent write, check state first |
 | `SDK_ERROR` | The Kubeflow SDK or the wrapped tool raised | Read `error` and `details` first: it can be transient or bad input. Never retry unchanged in a loop |
-| `TIMEOUT` | The operation did not finish in time | Back off and retry |
+| `TIMEOUT` | The operation did not finish in time | Back off and retry. After a non-idempotent write, check state first |
 | `RATE_LIMITED` | The server's own rate limiter rejected the call | Back off and retry |
 | `CIRCUIT_OPEN` | The breaker is open for this tool | Back off; it closes after the recovery timeout |
 
@@ -137,14 +138,43 @@ where it cannot, and `UNCLASSIFIED_ERROR_CODES` for codes that cover both.
 `SDK_ERROR` is in the last one because `execute_tool` returns it for any
 exception a tool raises, including a `ValueError` from bad input inside the
 tool, and calling that retriable would send agents into retry loops.
-`is_retriable_error(result)` is the one-call form and returns `False` for
-unclassified codes. A test asserts that every `ErrorCode` is in exactly one set.
+`is_retriable_error(result, annotations)` is the one-call form. It returns
+`False` for unclassified codes, and also applies the rule for repeating writes
+below. A test asserts that every `ErrorCode` is in exactly one set.
 
 The split is deliberately not the same as the breaker's notion of failure.
 `is_infrastructure_error()` decides what trips the circuit and covers only
 `KUBERNETES_ERROR`, `SDK_ERROR` and `TIMEOUT`: `RATE_LIMITED` and
 `CIRCUIT_OPEN` are retriable by the client but must not themselves count as
 failures, or the breaker would feed on its own output.
+
+### Retriable is not the same as safe to repeat
+
+`RETRIABLE_ERROR_CODES` says a failure is transient. It does not say that the
+call had no effect:
+
+- `RATE_LIMITED` and `CIRCUIT_OPEN` are returned before the tool runs, so that
+  call changed nothing and can be repeated for any tool. They say nothing about
+  an earlier attempt that failed with another code.
+- `TIMEOUT` and `KUBERNETES_ERROR` come from inside the tool. A write may have
+  been applied before the failure was reported, so repeating
+  `create_pipeline_run` can start a second run.
+
+The tool's existing annotations decide the second case. With `readOnlyHint` or
+`idempotentHint` set to `true`, back off and retry. Otherwise, look for the
+resource first with the matching `list_*` or `get_*` tool, and repeat the call
+only if the first one had no effect. `is_retriable_error()` applies the same rule
+and treats a tool without annotations as a non-idempotent write.
+
+`SDK_ERROR` is never retriable by code alone, but it is just as ambiguous after a
+write: the training tools return it when creating a TrainJob times out. Check
+state before repeating that call too.
+
+Full mode sends the annotations in `tools/list`. The dynamic modes do not expose
+them, so there an agent should treat any call it made with `confirmed=True` as a
+non-idempotent write. In every mode, a call with `confirmed=False` is only a
+preview and can be repeated. `is_retriable_error()` does not see the arguments,
+so it returns `False` for a preview that fails this way.
 
 ## Where the contract is produced
 

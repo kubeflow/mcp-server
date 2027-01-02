@@ -33,6 +33,7 @@ from typing import Any
 import pytest
 from fastmcp import Client, FastMCP
 
+from kubeflow_mcp import pipelines, trainer
 from kubeflow_mcp.common.constants import (
     CALLER_ERROR_CODES,
     RETRIABLE_ERROR_CODES,
@@ -107,6 +108,57 @@ def test_sdk_error_is_not_retriable() -> None:
     # execute_tool returns SDK_ERROR for any exception, including bad input
     # inside the tool, so telling the agent to resend unchanged can loop.
     assert not is_retriable_error({"success": False, "error_code": ErrorCode.SDK_ERROR})
+
+
+# Transient does not mean safe to repeat. TIMEOUT and KUBERNETES_ERROR come from
+# inside the tool, so a write may have been applied before the failure was reported.
+# Each tool below can return the code it is paired with.
+
+
+@pytest.mark.parametrize(
+    ("annotations", "code", "retriable"),
+    [
+        (pipelines.CLIENT_TOOL_ANNOTATIONS["create_pipeline_run"], ErrorCode.TIMEOUT, False),
+        (trainer.CLIENT_TOOL_ANNOTATIONS["create_runtime"], ErrorCode.KUBERNETES_ERROR, False),
+        (pipelines.CLIENT_TOOL_ANNOTATIONS["stop_pipeline_run"], ErrorCode.TIMEOUT, True),
+        (trainer.CLIENT_TOOL_ANNOTATIONS["delete_runtime"], ErrorCode.KUBERNETES_ERROR, True),
+        ({"readOnlyHint": True}, ErrorCode.TIMEOUT, True),
+        ({"readOnlyHint": True}, ErrorCode.SDK_ERROR, False),
+        (None, ErrorCode.TIMEOUT, False),
+        (None, ErrorCode.KUBERNETES_ERROR, False),
+    ],
+)
+def test_failure_inside_the_tool_is_retriable_only_if_safe_to_repeat(
+    annotations: dict[str, Any] | None, code: str, retriable: bool
+) -> None:
+    result = {"success": False, "error_code": code}
+    assert is_retriable_error(result, annotations) is retriable
+
+
+def test_wrapper_rejections_never_run_the_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    # is_retriable_error() says yes to these two codes for any tool, which is only
+    # right while the wrappers return them before the tool is called.
+    calls: list[str] = []
+
+    def write_tool(name: str) -> dict[str, Any]:
+        calls.append(name)
+        return {"success": True, "data": {"name": name}}
+
+    dynamic_tools.init_dynamic_tools([write_tool], {})
+    limiter = RateLimiter(rate=1.0, capacity=1.0)
+    limiter.acquire()
+    monkeypatch.setattr(server, "_rate_limiter", limiter)
+    results = [server._audit_wrap(write_tool)(name="x")]
+
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    _trip(get_breaker("write_tool"))
+    results.append(server._audit_wrap(write_tool)(name="x"))
+    results.append(dynamic_tools.execute_tool("write_tool", {"name": "x"}))
+
+    codes = [result["error_code"] for result in results]
+    assert codes == [ErrorCode.RATE_LIMITED, ErrorCode.CIRCUIT_OPEN, ErrorCode.CIRCUIT_OPEN]
+    assert all(is_retriable_error(result) for result in results)
+    assert calls == []
 
 
 def test_rate_limited_returns_the_contract(monkeypatch: pytest.MonkeyPatch) -> None:

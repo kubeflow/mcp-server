@@ -52,7 +52,8 @@ class ErrorCode:
 
 
 #: Codes where the same call may succeed later without any change by the caller.
-#: Agents should back off and retry rather than rewrite their request.
+#: Agents should back off and retry rather than rewrite their request. This says the
+#: failure is transient, not that the call is safe to repeat: see is_retriable_error().
 RETRIABLE_ERROR_CODES = frozenset(
     {
         ErrorCode.RATE_LIMITED,
@@ -86,11 +87,23 @@ UNCLASSIFIED_ERROR_CODES = frozenset(
 )
 
 
-def is_retriable_error(result: Any) -> bool:
-    """Return True if a failed tool result is worth retrying unchanged."""
+def is_retriable_error(result: Any, annotations: dict[str, Any] | None = None) -> bool:
+    """Return True if a failed call is worth retrying unchanged and safe to repeat.
+
+    ``annotations`` is the failed tool's entry in ``CLIENT_TOOL_ANNOTATIONS``. TIMEOUT
+    and KUBERNETES_ERROR can follow a write that was applied, so they are retriable only
+    for a tool marked ``readOnlyHint`` or ``idempotentHint``. Without annotations the
+    tool is assumed to be a non-idempotent write.
+    """
     if not isinstance(result, dict):
         return False
-    return result.get("error_code") in RETRIABLE_ERROR_CODES
+    code = result.get("error_code")
+    if code in (ErrorCode.RATE_LIMITED, ErrorCode.CIRCUIT_OPEN):
+        # Returned before the tool runs, so this call changed nothing.
+        return True
+    hints = annotations or {}
+    repeatable = bool(hints.get("readOnlyHint") or hints.get("idempotentHint"))
+    return repeatable and code in RETRIABLE_ERROR_CODES
 
 
 def is_infrastructure_error(result: Any) -> bool:
