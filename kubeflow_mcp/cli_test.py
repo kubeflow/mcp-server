@@ -543,6 +543,32 @@ def test_serve_http_with_incomplete_jwt_env_exits_before_serving(monkeypatch, en
     mock_create_server.assert_not_called()
 
 
+def test_serve_http_exits_when_oidc_discovery_fails(monkeypatch):
+    """An issuer without a JWKS URI must not fall back to serving with no auth."""
+    import httpx2
+
+    monkeypatch.setenv("KUBEFLOW_MCP_JWT_ISSUER", "https://idp.example.com")
+    monkeypatch.setenv("KUBEFLOW_MCP_JWT_AUDIENCE", "kubeflow-mcp")
+
+    with (
+        patch("kubeflow_mcp.core.config._get_config_paths", return_value=[]),
+        patch("kubeflow_mcp.core.logging.setup_logging", return_value=MagicMock()),
+        patch("kubeflow_mcp.core.telemetry.setup_tracing", return_value=False),
+        patch("kubeflow_mcp.core.resilience.configure_circuit_breaker"),
+        patch("kubeflow_mcp.core.server.configure_resilience"),
+        patch(
+            "kubeflow_mcp.core.auth.httpx2.get",
+            side_effect=httpx2.ConnectError("connection refused"),
+        ),
+        patch("kubeflow_mcp.core.server.create_server") as mock_create_server,
+    ):
+        result = CliRunner().invoke(cli, ["serve", "--transport", "http"])
+
+    assert result.exit_code == 1
+    assert "OIDC discovery failed" in result.output
+    mock_create_server.assert_not_called()
+
+
 def test_serve_stdio_skips_auth_provider():
     """stdio transport does not call build_auth_provider."""
     mock_server, mock_create_server, modules_patch = _make_serve_mocks()
