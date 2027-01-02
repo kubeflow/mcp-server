@@ -31,7 +31,13 @@ if TYPE_CHECKING:
 
 
 class ErrorCode:
-    """Standard error codes for tool responses."""
+    """Standard error codes for tool responses.
+
+    This is the agent-facing error contract. Every failing tool response
+    carries ``success: False`` and one of these codes, so a client can decide
+    what to do without parsing human-readable text. See
+    ``docs/design/error-contract.md``.
+    """
 
     RESOURCE_NOT_FOUND = "RESOURCE_NOT_FOUND"
     PERMISSION_DENIED = "PERMISSION_DENIED"
@@ -42,6 +48,64 @@ class ErrorCode:
     TIMEOUT = "TIMEOUT"
     CIRCUIT_OPEN = "CIRCUIT_OPEN"
     RATE_LIMITED = "RATE_LIMITED"
+    TOOL_NOT_FOUND = "TOOL_NOT_FOUND"
+
+
+#: Codes where the same call may succeed later without any change by the caller.
+#: Agents should back off and retry rather than rewrite their request. This says the
+#: failure is transient, not that the call is safe to repeat: see is_retriable_error().
+RETRIABLE_ERROR_CODES = frozenset(
+    {
+        ErrorCode.RATE_LIMITED,
+        ErrorCode.CIRCUIT_OPEN,
+        ErrorCode.TIMEOUT,
+    }
+)
+
+#: Codes caused by the request itself. Retrying unchanged will fail the same way;
+#: the agent must correct its input, pick another resource, or ask for permission.
+CALLER_ERROR_CODES = frozenset(
+    {
+        ErrorCode.VALIDATION_ERROR,
+        ErrorCode.RESOURCE_NOT_FOUND,
+        ErrorCode.TOOL_NOT_FOUND,
+        ErrorCode.PERMISSION_DENIED,
+        ErrorCode.QUOTA_EXCEEDED,
+    }
+)
+
+#: Codes that cover both transient failures and bad input, so the code alone cannot
+#: say whether a retry will help. SDK_ERROR is what execute_tool returns for any
+#: exception a tool raises, including a ValueError from bad input inside the tool.
+#: KUBERNETES_ERROR is what some tools return for every API failure except a 404, so
+#: it covers a refused connection and an RBAC denial alike.
+#: Agents should read ``error`` and ``details`` before deciding, and must not retry
+#: unchanged in a loop.
+UNCLASSIFIED_ERROR_CODES = frozenset(
+    {
+        ErrorCode.KUBERNETES_ERROR,
+        ErrorCode.SDK_ERROR,
+    }
+)
+
+
+def is_retriable_error(result: Any, annotations: dict[str, Any] | None = None) -> bool:
+    """Return True if a failed call is worth retrying unchanged and safe to repeat.
+
+    ``annotations`` is the failed tool's entry in ``CLIENT_TOOL_ANNOTATIONS``. A
+    TIMEOUT can follow a write that was applied, so it is retriable only for a tool
+    marked ``readOnlyHint`` or ``idempotentHint``. Without annotations the tool is
+    assumed to be a non-idempotent write. Unclassified codes are never retriable here.
+    """
+    if not isinstance(result, dict):
+        return False
+    code = result.get("error_code")
+    if code in (ErrorCode.RATE_LIMITED, ErrorCode.CIRCUIT_OPEN):
+        # Returned before the tool runs, so this call changed nothing.
+        return True
+    hints = annotations or {}
+    repeatable = bool(hints.get("readOnlyHint") or hints.get("idempotentHint"))
+    return repeatable and code in RETRIABLE_ERROR_CODES
 
 
 def is_infrastructure_error(result: Any) -> bool:
