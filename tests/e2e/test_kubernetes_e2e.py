@@ -130,21 +130,37 @@ async def mcp_session() -> AsyncGenerator[ClientSession, None]:
         await asyncio.gather(task, return_exceptions=True)
 
 
+RATE_LIMIT_MAX_RETRIES = 5
+RATE_LIMIT_RETRY_DELAY_SECONDS = 0.25
+
+
 async def _call_tool(
     session: ClientSession,
     name: str,
     arguments: dict[str, Any] | None = None,
+    *,
+    rate_limit_retries: int = RATE_LIMIT_MAX_RETRIES,
+    rate_limit_delay: float = RATE_LIMIT_RETRY_DELAY_SECONDS,
 ) -> dict[str, Any]:
-    """Helper to invoke an MCP tool and parse its single-content JSON response."""
-    resp = await session.call_tool(name, arguments=arguments or {})
-    assert len(resp.content) == 1, (
-        f"Expected exactly 1 content block from '{name}', got {len(resp.content)}"
-    )
-    data = json.loads(resp.content[0].text)
-    assert resp.is_error == ("error" in data or "error_code" in data), (
-        f"Tool '{name}' returned is_error={resp.is_error} for {data}"
-    )
-    return data
+    """Helper to invoke an MCP tool and parse its single-content JSON response.
+
+    Retries briefly when the shared runtime-image server responds with
+    ``RATE_LIMITED`` during back-to-back E2E tests.
+    """
+    for attempt in range(rate_limit_retries + 1):
+        resp = await session.call_tool(name, arguments=arguments or {})
+        assert len(resp.content) == 1, (
+            f"Expected exactly 1 content block from '{name}', got {len(resp.content)}"
+        )
+        data = json.loads(resp.content[0].text)
+        assert resp.is_error == ("error" in data or "error_code" in data), (
+            f"Tool '{name}' returned is_error={resp.is_error} for {data}"
+        )
+        if data.get("error_code") == "RATE_LIMITED" and attempt < rate_limit_retries:
+            await asyncio.sleep(rate_limit_delay)
+            continue
+        return data
+    raise AssertionError(f"Unreachable retry exit for tool '{name}'")
 
 
 async def _get_custom_runtime_name(session: ClientSession) -> str:

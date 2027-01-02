@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.e2e.test_kubernetes_e2e import _cleanup_trainjob, _job_diagnostics
+from tests.e2e.test_kubernetes_e2e import _call_tool, _cleanup_trainjob, _job_diagnostics
 
 
 class _FakeSession:
@@ -75,3 +75,40 @@ async def test_cleanup_and_diagnostics_bound_hung_requests():
 
     diag = await _job_diagnostics(_HangingSession(), "job-hung", "default", timeout=0.05)
     assert "timed out" in diag
+
+
+class _SequenceSession:
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = 0
+
+    async def call_tool(self, name, arguments=None):
+        resp = self._responses[self.calls]
+        self.calls += 1
+        return resp
+
+
+async def test_call_tool_retries_transient_rate_limit():
+    session = _SequenceSession(
+        [
+            _result({"error": "Rate limit exceeded", "error_code": "RATE_LIMITED"}, is_error=True),
+            _result({"success": True, "data": {"ok": 1}}, is_error=False),
+        ]
+    )
+
+    data = await _call_tool(session, "list_runtimes", rate_limit_retries=2, rate_limit_delay=0.0)
+
+    assert data == {"success": True, "data": {"ok": 1}}
+    assert session.calls == 2
+
+
+async def test_call_tool_returns_rate_limit_after_retries_exhausted():
+    rate_limited = _result(
+        {"error": "Rate limit exceeded", "error_code": "RATE_LIMITED"}, is_error=True
+    )
+    session = _SequenceSession([rate_limited, rate_limited])
+
+    data = await _call_tool(session, "list_runtimes", rate_limit_retries=1, rate_limit_delay=0.0)
+
+    assert data["error_code"] == "RATE_LIMITED"
+    assert session.calls == 2
