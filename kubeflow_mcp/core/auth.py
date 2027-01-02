@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -59,6 +60,10 @@ _TIME_CLAIMS = JWTClaimsRegistry(leeway=60, exp={"essential": True})
 # Bounds how long startup waits on a slow or unreachable identity provider.
 _DISCOVERY_TIMEOUT_SECONDS = 10
 
+# Scheme, host and optional port only. Anything after them would end up inside the
+# published resource URL, which then matches no client request.
+_PUBLIC_URL = re.compile(r"https?://[^\s/?#@\\]+/?", re.IGNORECASE)
+
 
 def discover_jwks_uri(issuer: str) -> str:
     """Read ``jwks_uri`` from the issuer's OpenID configuration (OIDC Discovery 1.0).
@@ -79,10 +84,9 @@ def discover_jwks_uri(issuer: str) -> str:
 
     if not isinstance(doc, dict):
         raise ValueError(f"OIDC discovery failed: {url} is not a JSON object. {hint}")
-    # OIDC Discovery requires the document's issuer to match the one it was fetched for.
-    # A trailing slash is the only difference tolerated; tokens are still checked
-    # against the configured issuer exactly.
-    if str(doc.get("issuer", "")).rstrip("/") != issuer.rstrip("/"):
+    # OIDC Discovery requires an exact match, and so does the verifier's ``iss`` check:
+    # tolerating a trailing slash here would start a server that rejects every token.
+    if doc.get("issuer") != issuer:
         raise ValueError(
             f"OIDC discovery failed: {url} names issuer {doc.get('issuer')!r}, "
             f"not {issuer!r}. {hint}"
@@ -149,14 +153,14 @@ def build_auth_provider(auth_config: AuthConfig) -> AuthProvider | None:
     Raises:
         ValueError: ``jwks_uri`` or ``issuer`` is set without both ``issuer`` and
             ``audience``, OIDC discovery of the JWKS fails, or ``public_url`` is set
-            without JWT auth or ends in ``/mcp``.
+            without JWT auth or is more than a scheme, host and port.
     """
-    if auth_config.public_url and auth_config.public_url.rstrip("/").endswith("/mcp"):
-        # The server adds /mcp itself; a doubled path would publish a resource that no
-        # client request matches.
+    if auth_config.public_url and not _PUBLIC_URL.fullmatch(auth_config.public_url):
+        # The value is left out of the message because it may contain credentials.
         raise ValueError(
-            "KUBEFLOW_MCP_PUBLIC_URL (auth.public_url) must be the server's base URL without "
-            "/mcp (for example https://mcp.example.com): the server appends /mcp itself."
+            "KUBEFLOW_MCP_PUBLIC_URL (auth.public_url) must be only the scheme, host and port "
+            "clients use (for example https://mcp.example.com), without a path, query, fragment "
+            "or credentials: the server appends /mcp itself."
         )
     # Setting either one asks for JWT auth. Before discovery, an issuer without a
     # jwks_uri was ignored and the server could start with no auth at all.

@@ -174,10 +174,10 @@ server:
 
 auth:
   auth_token: my-secret-token   # dev/staging bearer token
-  # Production JWT/OIDC instead; jwks_uri needs both issuer and audience:
-  # jwks_uri: https://auth.example.com/.well-known/jwks.json
+  # Production JWT/OIDC instead; issuer and audience are required, jwks_uri is optional (discovered):
   # issuer: https://auth.example.com
   # audience: kubeflow-mcp
+  # jwks_uri: https://auth.example.com/.well-known/jwks.json
 
 logging:
   level: INFO

@@ -196,16 +196,41 @@ class TestBuildAuthProvider:
         with pytest.raises(ValueError, match="KUBEFLOW_MCP_PUBLIC_URL"):
             build_auth_provider(config)
 
-    @pytest.mark.parametrize("url", [f"{PUBLIC_URL}/mcp", f"{PUBLIC_URL}/mcp/"])
-    def test_public_url_ending_in_mcp_is_refused(self, url):
+    @pytest.mark.parametrize(
+        "url",
+        [
+            pytest.param(f"{PUBLIC_URL}/mcp", id="mcp"),
+            pytest.param(f"{PUBLIC_URL}/mcp/", id="mcp-slash"),
+            pytest.param(f"{PUBLIC_URL}/prefix", id="path-prefix"),
+            pytest.param(f"{PUBLIC_URL}/mcp?x=1", id="query"),
+            pytest.param(f"{PUBLIC_URL}?", id="empty-query"),
+            pytest.param(f"{PUBLIC_URL}#frag", id="fragment"),
+            pytest.param("https://user:hunter2@mcp.example.com", id="credentials"),
+            pytest.param("mcp.example.com", id="no-scheme"),
+        ],
+    )
+    def test_public_url_with_more_than_an_origin_is_refused(self, url):
         config = AuthConfig(
             jwks_uri="https://example.com/jwks.json",
             issuer=ISSUER,
             audience=AUDIENCE,
             public_url=url,
         )
-        with pytest.raises(ValueError, match="without /mcp"):
+        with pytest.raises(ValueError, match="only the scheme, host and port") as exc:
             build_auth_provider(config)
+        assert "hunter2" not in str(exc.value)
+
+    @pytest.mark.parametrize(
+        "url", [f"{PUBLIC_URL}/", "http://localhost:8000", "http://[::1]:8000"]
+    )
+    def test_public_url_with_only_an_origin_is_accepted(self, url):
+        config = AuthConfig(
+            jwks_uri="https://example.com/jwks.json",
+            issuer=ISSUER,
+            audience=AUDIENCE,
+            public_url=url,
+        )
+        assert isinstance(build_auth_provider(config), RemoteAuthProvider)
 
 
 DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
@@ -236,13 +261,26 @@ class TestOIDCDiscovery:
         get.assert_called_once()
         assert get.call_args.args[0] == DISCOVERY_URL
 
-    def test_trailing_slash_on_the_issuer_is_tolerated(self):
+    def test_issuer_that_ends_in_a_slash_is_discovered(self):
         get = _discovery({"issuer": f"{ISSUER}/", "jwks_uri": DISCOVERED_JWKS})
         with patch("kubeflow_mcp.core.auth.httpx2.get", get):
             provider = build_auth_provider(AuthConfig(issuer=f"{ISSUER}/", audience=AUDIENCE))
 
         assert provider.jwks_uri == DISCOVERED_JWKS
+        assert provider.issuer == f"{ISSUER}/"
         assert get.call_args.args[0] == DISCOVERY_URL
+
+    @pytest.mark.parametrize(
+        ("configured", "named"), [(f"{ISSUER}/", ISSUER), (ISSUER, f"{ISSUER}/")]
+    )
+    def test_trailing_slash_mismatch_refuses_to_start(self, configured, named):
+        # The verifier compares ``iss`` exactly, so this server would reject every token.
+        get = _discovery({"issuer": named, "jwks_uri": DISCOVERED_JWKS})
+        with (
+            patch("kubeflow_mcp.core.auth.httpx2.get", get),
+            pytest.raises(ValueError, match="names issuer"),
+        ):
+            build_auth_provider(AuthConfig(issuer=configured, audience=AUDIENCE))
 
     def test_explicit_jwks_uri_skips_discovery(self):
         get = _discovery()

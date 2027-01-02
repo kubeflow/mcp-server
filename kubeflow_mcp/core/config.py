@@ -108,7 +108,7 @@ class AuthConfig(BaseModel):
     - **JWT**: set ``issuer`` and ``audience`` (both required) for production JWT
       verification via FastMCP's ``JWTVerifier``. ``jwks_uri`` is optional: without
       it the server reads it from the issuer's OpenID configuration at startup.
-      Add ``public_url`` (the server's public base URL, without ``/mcp``) to
+      Add ``public_url`` (the server's public scheme, host and port, without a path) to
       publish OAuth Protected Resource Metadata so MCP clients can sign in.
 
     Ignored when ``transport=stdio`` (stdio inherits OS-level security).
