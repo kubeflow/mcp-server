@@ -126,7 +126,7 @@ In short:
 | `TOOL_NOT_FOUND` | The named tool is not registered on this server | Re-discover with the mode's discovery tool, which `hint` names |
 | `PERMISSION_DENIED` | The persona or RBAC forbids the call | Ask the user for permission or a different persona |
 | `QUOTA_EXCEEDED` | A cluster quota blocks the request | Reduce the request, or ask the user |
-| `KUBERNETES_ERROR` | The Kubernetes API failed | Back off and retry. After a non-idempotent write, check state first |
+| `KUBERNETES_ERROR` | The Kubernetes API failed | Read `error` and `details` first: it can be an outage or a permission denial. Never retry unchanged in a loop |
 | `SDK_ERROR` | The Kubeflow SDK or the wrapped tool raised | Read `error` and `details` first: it can be transient or bad input. Never retry unchanged in a loop |
 | `TIMEOUT` | The operation did not finish in time | Back off and retry. After a non-idempotent write, check state first |
 | `RATE_LIMITED` | The server's own rate limiter rejected the call | Back off and retry |
@@ -138,6 +138,8 @@ where it cannot, and `UNCLASSIFIED_ERROR_CODES` for codes that cover both.
 `SDK_ERROR` is in the last one because `execute_tool` returns it for any
 exception a tool raises, including a `ValueError` from bad input inside the
 tool, and calling that retriable would send agents into retry loops.
+`KUBERNETES_ERROR` is there too: `inspect_crd`, for example, returns it for every
+API failure except a 404, so it can mean a refused connection or an RBAC denial.
 `is_retriable_error(result, annotations)` is the one-call form. It returns
 `False` for unclassified codes, and also applies the rule for repeating writes
 below. A test asserts that every `ErrorCode` is in exactly one set.
@@ -156,9 +158,8 @@ call had no effect:
 - `RATE_LIMITED` and `CIRCUIT_OPEN` are returned before the tool runs, so that
   call changed nothing and can be repeated for any tool. They say nothing about
   an earlier attempt that failed with another code.
-- `TIMEOUT` and `KUBERNETES_ERROR` come from inside the tool. A write may have
-  been applied before the failure was reported, so repeating
-  `create_pipeline_run` can start a second run.
+- `TIMEOUT` comes from inside the tool. A write may have been applied before the
+  failure was reported, so repeating `create_pipeline_run` can start a second run.
 
 The tool's existing annotations decide the second case. With `readOnlyHint` or
 `idempotentHint` set to `true`, back off and retry. Otherwise, look for the
@@ -166,9 +167,9 @@ resource first with the matching `list_*` or `get_*` tool, and repeat the call
 only if the first one had no effect. `is_retriable_error()` applies the same rule
 and treats a tool without annotations as a non-idempotent write.
 
-`SDK_ERROR` is never retriable by code alone, but it is just as ambiguous after a
-write: the training tools return it when creating a TrainJob times out. Check
-state before repeating that call too.
+`SDK_ERROR` and `KUBERNETES_ERROR` are never retriable by code alone, but they are
+just as ambiguous after a write: the training tools return `SDK_ERROR` when creating
+a TrainJob times out. Check state before repeating that call too.
 
 Full mode sends the annotations in `tools/list`. The dynamic modes do not expose
 them, so there an agent should treat any call it made with `confirmed=True` as a

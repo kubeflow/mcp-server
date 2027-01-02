@@ -59,7 +59,6 @@ RETRIABLE_ERROR_CODES = frozenset(
         ErrorCode.RATE_LIMITED,
         ErrorCode.CIRCUIT_OPEN,
         ErrorCode.TIMEOUT,
-        ErrorCode.KUBERNETES_ERROR,
     }
 )
 
@@ -78,10 +77,13 @@ CALLER_ERROR_CODES = frozenset(
 #: Codes that cover both transient failures and bad input, so the code alone cannot
 #: say whether a retry will help. SDK_ERROR is what execute_tool returns for any
 #: exception a tool raises, including a ValueError from bad input inside the tool.
+#: KUBERNETES_ERROR is what some tools return for every API failure except a 404, so
+#: it covers a refused connection and an RBAC denial alike.
 #: Agents should read ``error`` and ``details`` before deciding, and must not retry
 #: unchanged in a loop.
 UNCLASSIFIED_ERROR_CODES = frozenset(
     {
+        ErrorCode.KUBERNETES_ERROR,
         ErrorCode.SDK_ERROR,
     }
 )
@@ -90,10 +92,10 @@ UNCLASSIFIED_ERROR_CODES = frozenset(
 def is_retriable_error(result: Any, annotations: dict[str, Any] | None = None) -> bool:
     """Return True if a failed call is worth retrying unchanged and safe to repeat.
 
-    ``annotations`` is the failed tool's entry in ``CLIENT_TOOL_ANNOTATIONS``. TIMEOUT
-    and KUBERNETES_ERROR can follow a write that was applied, so they are retriable only
-    for a tool marked ``readOnlyHint`` or ``idempotentHint``. Without annotations the
-    tool is assumed to be a non-idempotent write.
+    ``annotations`` is the failed tool's entry in ``CLIENT_TOOL_ANNOTATIONS``. A
+    TIMEOUT can follow a write that was applied, so it is retriable only for a tool
+    marked ``readOnlyHint`` or ``idempotentHint``. Without annotations the tool is
+    assumed to be a non-idempotent write. Unclassified codes are never retriable here.
     """
     if not isinstance(result, dict):
         return False

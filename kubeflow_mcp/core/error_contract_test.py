@@ -32,6 +32,7 @@ from typing import Any
 
 import pytest
 from fastmcp import Client, FastMCP
+from kubernetes.client.exceptions import ApiException
 
 from kubeflow_mcp import pipelines, trainer
 from kubeflow_mcp.common.constants import (
@@ -45,6 +46,7 @@ from kubeflow_mcp.core import dynamic_tools, server
 from kubeflow_mcp.core.dynamic_tools import get_mode_tools
 from kubeflow_mcp.core.middleware import ToolErrorMiddleware
 from kubeflow_mcp.core.resilience import CircuitBreaker, CircuitState, RateLimiter, get_breaker
+from kubeflow_mcp.trainer.api import platform
 
 ALL_ERROR_CODES = {
     value
@@ -110,9 +112,26 @@ def test_sdk_error_is_not_retriable() -> None:
     assert not is_retriable_error({"success": False, "error_code": ErrorCode.SDK_ERROR})
 
 
-# Transient does not mean safe to repeat. TIMEOUT and KUBERNETES_ERROR come from
-# inside the tool, so a write may have been applied before the failure was reported.
-# Each tool below can return the code it is paired with.
+@pytest.mark.parametrize("status", [403, 500])
+def test_kubernetes_error_is_not_retriable(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    # inspect_crd is read-only, so repeating it is safe, but it returns the same code
+    # for an RBAC denial and an outage. The code alone cannot promise a retry helps.
+    def fail() -> None:
+        raise ApiException(status=status)
+
+    monkeypatch.setattr(platform.mcp_utils, "get_apiextensions_api", fail)
+    result = platform.inspect_crd("trainjobs.trainer.kubeflow.org")
+
+    annotations = trainer.CLIENT_TOOL_ANNOTATIONS["inspect_crd"]
+    assert annotations["readOnlyHint"] is True
+    assert_error_contract(result, ErrorCode.KUBERNETES_ERROR)
+    assert result["error_code"] in UNCLASSIFIED_ERROR_CODES
+    assert not is_retriable_error(result, annotations)
+
+
+# Transient does not mean safe to repeat. A TIMEOUT comes from inside the tool, so a
+# write may have been applied before the failure was reported. Each tool below can
+# return the code it is paired with.
 
 
 @pytest.mark.parametrize(
@@ -121,7 +140,7 @@ def test_sdk_error_is_not_retriable() -> None:
         (pipelines.CLIENT_TOOL_ANNOTATIONS["create_pipeline_run"], ErrorCode.TIMEOUT, False),
         (trainer.CLIENT_TOOL_ANNOTATIONS["create_runtime"], ErrorCode.KUBERNETES_ERROR, False),
         (pipelines.CLIENT_TOOL_ANNOTATIONS["stop_pipeline_run"], ErrorCode.TIMEOUT, True),
-        (trainer.CLIENT_TOOL_ANNOTATIONS["delete_runtime"], ErrorCode.KUBERNETES_ERROR, True),
+        (trainer.CLIENT_TOOL_ANNOTATIONS["delete_runtime"], ErrorCode.KUBERNETES_ERROR, False),
         ({"readOnlyHint": True}, ErrorCode.TIMEOUT, True),
         ({"readOnlyHint": True}, ErrorCode.SDK_ERROR, False),
         (None, ErrorCode.TIMEOUT, False),
@@ -145,7 +164,7 @@ def test_wrapper_rejections_never_run_the_tool(monkeypatch: pytest.MonkeyPatch) 
         return {"success": True, "data": {"name": name}}
 
     dynamic_tools.init_dynamic_tools([write_tool], {})
-    limiter = RateLimiter(rate=1.0, capacity=1.0)
+    limiter = RateLimiter(rate=1e-9, capacity=1.0)  # never refills during the test
     limiter.acquire()
     monkeypatch.setattr(server, "_rate_limiter", limiter)
     results = [server._audit_wrap(write_tool)(name="x")]
@@ -162,7 +181,7 @@ def test_wrapper_rejections_never_run_the_tool(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_rate_limited_returns_the_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    limiter = RateLimiter(rate=1.0, capacity=1.0)
+    limiter = RateLimiter(rate=1e-9, capacity=1.0)  # never refills during the test
     limiter.acquire()
     monkeypatch.setattr(server, "_rate_limiter", limiter)
 
