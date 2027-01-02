@@ -565,3 +565,46 @@ def mask_sensitive_data(data: dict[str, Any]) -> dict[str, Any]:
             result[k] = v
 
     return result
+
+
+def validate_wait_bounds(
+    timeout_seconds: Any,
+    polling_interval: Any,
+    *,
+    min_polling_interval: int,
+    max_wait_timeout: int,
+) -> tuple[int, ToolError | None]:
+    """Validate and cap wait timeout and polling interval before any API or namespace call.
+
+    Returns ``(capped_timeout, None)`` when valid, or ``(0, ToolError)`` when invalid.
+    """
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
+        return 0, ToolError(
+            error=f"timeout_seconds must be an integer, got {timeout_seconds!r}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    if timeout_seconds < 1:
+        return 0, ToolError(
+            error=f"timeout_seconds must be >= 1, got {timeout_seconds}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    if isinstance(polling_interval, bool) or not isinstance(polling_interval, int):
+        return 0, ToolError(
+            error=f"polling_interval must be an integer, got {polling_interval!r}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    if polling_interval < min_polling_interval:
+        return 0, ToolError(
+            error=f"polling_interval must be >= {min_polling_interval}, got {polling_interval}",
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    capped_timeout = min(timeout_seconds, max_wait_timeout)
+    if polling_interval >= capped_timeout:
+        return 0, ToolError(
+            error=(
+                "polling_interval must be strictly less than timeout_seconds, got "
+                f"polling_interval={polling_interval}, timeout_seconds={capped_timeout}"
+            ),
+            error_code=ErrorCode.VALIDATION_ERROR,
+        )
+    return capped_timeout, None

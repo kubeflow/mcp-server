@@ -15,6 +15,7 @@
 """Unit tests for optimizer monitoring tools, against a fake Katib cluster."""
 
 import itertools
+from typing import Any
 
 import pytest
 
@@ -230,6 +231,59 @@ def test_wait_rejects_invalid_timeout(katib):
     assert monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=0)["error_code"] == (
         "VALIDATION_ERROR"
     )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_field"),
+    [
+        ({"timeout_seconds": True}, "timeout_seconds"),
+        ({"timeout_seconds": False}, "timeout_seconds"),
+        ({"timeout_seconds": 30.5}, "timeout_seconds"),
+        ({"timeout_seconds": "600"}, "timeout_seconds"),
+        ({"timeout_seconds": None}, "timeout_seconds"),
+        ({"polling_interval": True}, "polling_interval"),
+        ({"polling_interval": False}, "polling_interval"),
+        ({"polling_interval": 5.5}, "polling_interval"),
+        ({"polling_interval": "15"}, "polling_interval"),
+        ({"polling_interval": None}, "polling_interval"),
+    ],
+)
+def test_wait_rejects_invalid_bound_types_before_namespace_check(
+    katib: object,
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, object],
+    expected_field: str,
+) -> None:
+    ns_calls: list[object] = []
+    monkeypatch.setattr(
+        monitoring,
+        "check_optimizer_namespace",
+        lambda ns: ns_calls.append(ns),
+    )
+
+    result = monitoring.wait_for_hpo_experiment("exp-1", **kwargs)
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert expected_field in result["error"]
+    assert ns_calls == []
+    assert katib.custom.calls == []
+
+
+def test_wait_validates_bounds_before_namespace_check(
+    katib: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ns_calls: list[object] = []
+    monkeypatch.setattr(
+        monitoring,
+        "check_optimizer_namespace",
+        lambda ns: ns_calls.append(ns),
+    )
+
+    result = monitoring.wait_for_hpo_experiment("exp-1", timeout_seconds=0)
+
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert ns_calls == []
+    assert katib.custom.calls == []
 
 
 def test_wait_not_found(katib, clock):
@@ -486,3 +540,52 @@ def test_wait_checks_once_more_at_the_deadline(katib, clock, monkeypatch):
     ]
     assert data["reached"] is True
     assert clock == [15, 5]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"timeout_seconds": True},
+        {"timeout_seconds": False},
+        {"timeout_seconds": "600"},
+        {"polling_interval": True},
+        {"polling_interval": False},
+        {"polling_interval": "15"},
+    ],
+)
+def test_wait_for_hpo_experiment_mcp_path_rejects_bool_and_str(
+    katib: Any, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
+) -> None:
+    """FastMCP and dynamic execute_tool must reject bool/str before coercion or namespace checks."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ValidationError as FastMCPValidationError
+
+    from kubeflow_mcp.core import dynamic_tools
+
+    mcp = FastMCP("test-wait-hpo")
+    mcp.tool()(monitoring.wait_for_hpo_experiment)
+
+    mock_ns = MagicMock(return_value=None)
+    monkeypatch.setattr(monitoring, "check_optimizer_namespace", mock_ns)
+    args: dict[str, Any] = {"name": "exp-1", **kwargs}
+
+    prev_registry = dynamic_tools.TOOL_REGISTRY.copy()
+    prev_hierarchy = {k: list(v) for k, v in dynamic_tools.TOOL_HIERARCHY.items()}
+    try:
+        with pytest.raises(FastMCPValidationError):
+            asyncio.run(mcp.call_tool("wait_for_hpo_experiment", args))
+        mock_ns.assert_not_called()
+
+        dynamic_tools.init_dynamic_tools([monitoring.wait_for_hpo_experiment], {})
+        result = dynamic_tools.execute_tool("wait_for_hpo_experiment", args)
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "Invalid arguments for 'wait_for_hpo_experiment'" in result["error"]
+        mock_ns.assert_not_called()
+    finally:
+        dynamic_tools.TOOL_REGISTRY.clear()
+        dynamic_tools.TOOL_REGISTRY.update(prev_registry)
+        dynamic_tools.TOOL_HIERARCHY.clear()
+        dynamic_tools.TOOL_HIERARCHY.update(prev_hierarchy)

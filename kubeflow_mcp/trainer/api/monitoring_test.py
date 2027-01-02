@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1428,6 +1429,53 @@ class TestWaitForTraining:
         assert "polling_interval must be strictly less than timeout_seconds" in res_clamped["error"]
         mock_client_fn.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("kwargs", "expected_field"),
+        [
+            ({"timeout_seconds": True}, "timeout_seconds"),
+            ({"timeout_seconds": False}, "timeout_seconds"),
+            ({"timeout_seconds": 10.5}, "timeout_seconds"),
+            ({"timeout_seconds": "600"}, "timeout_seconds"),
+            ({"timeout_seconds": None}, "timeout_seconds"),
+            ({"polling_interval": True}, "polling_interval"),
+            ({"polling_interval": False}, "polling_interval"),
+            ({"polling_interval": 2.5}, "polling_interval"),
+            ({"polling_interval": "5"}, "polling_interval"),
+            ({"polling_interval": None}, "polling_interval"),
+        ],
+    )
+    def test_invalid_wait_bound_types_rejected_before_namespace_and_breaker(
+        self, kwargs: dict[str, object], expected_field: str
+    ) -> None:
+        wrapped = _audit_wrap(wait_for_training)
+        breaker = get_breaker("wait_for_training")
+        with (
+            patch(PATCH_NS_CHECK) as mock_ns_check,
+            patch(PATCH_CLIENT) as mock_client_fn,
+        ):
+            for _ in range(5):
+                result = wrapped(name="my-job", **kwargs)
+                assert result["success"] is False
+                assert result["error_code"] == "VALIDATION_ERROR"
+                assert expected_field in result["error"]
+
+        mock_ns_check.assert_not_called()
+        mock_client_fn.assert_not_called()
+        assert breaker.state == CircuitState.CLOSED
+        assert breaker.failure_count == 0
+
+    def test_wait_bounds_checked_before_namespace_policy(self) -> None:
+        with (
+            patch(PATCH_NS_CHECK) as mock_ns_check,
+            patch(PATCH_CLIENT) as mock_client_fn,
+        ):
+            result = wait_for_training("my-job", timeout_seconds=0, polling_interval=2)
+
+        assert result["success"] is False
+        assert result["error_code"] == "VALIDATION_ERROR"
+        mock_ns_check.assert_not_called()
+        mock_client_fn.assert_not_called()
+
 
 @pytest.mark.parametrize("status", ["Created", "Running"])
 @pytest.mark.parametrize("blocked", [False, True])
@@ -1515,3 +1563,52 @@ def _offline_pod_diagnostics():
     """Pod detail parsing is exercised separately with Kubernetes model fixtures."""
     with patch("kubeflow_mcp.trainer.api.monitoring.get_training_pod_diagnostics", return_value={}):
         yield
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"timeout_seconds": True},
+        {"timeout_seconds": False},
+        {"timeout_seconds": "600"},
+        {"polling_interval": True},
+        {"polling_interval": False},
+        {"polling_interval": "15"},
+    ],
+)
+def test_wait_for_training_mcp_path_rejects_bool_and_str(kwargs: dict[str, Any]) -> None:
+    """FastMCP and dynamic execute_tool must reject bool/str before coercion or namespace checks."""
+    import asyncio
+
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ValidationError as FastMCPValidationError
+
+    from kubeflow_mcp.core import dynamic_tools
+
+    mcp = FastMCP("test-wait-training")
+    mcp.tool()(wait_for_training)
+
+    args: dict[str, Any] = {"name": "my-job", **kwargs}
+    prev_registry = dynamic_tools.TOOL_REGISTRY.copy()
+    prev_hierarchy = {k: list(v) for k, v in dynamic_tools.TOOL_HIERARCHY.items()}
+    try:
+        with (
+            patch(PATCH_NS_CHECK) as mock_ns,
+            patch(PATCH_CLIENT) as mock_client,
+        ):
+            with pytest.raises(FastMCPValidationError):
+                asyncio.run(mcp.call_tool("wait_for_training", args))
+            mock_ns.assert_not_called()
+            mock_client.assert_not_called()
+
+            dynamic_tools.init_dynamic_tools([wait_for_training], {})
+            result = dynamic_tools.execute_tool("wait_for_training", args)
+            assert result["error_code"] == "VALIDATION_ERROR"
+            assert "Invalid arguments for 'wait_for_training'" in result["error"]
+            mock_ns.assert_not_called()
+            mock_client.assert_not_called()
+    finally:
+        dynamic_tools.TOOL_REGISTRY.clear()
+        dynamic_tools.TOOL_REGISTRY.update(prev_registry)
+        dynamic_tools.TOOL_HIERARCHY.clear()
+        dynamic_tools.TOOL_HIERARCHY.update(prev_hierarchy)
