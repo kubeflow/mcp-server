@@ -22,6 +22,7 @@ from collections.abc import Callable
 from typing import Any
 
 from kubeflow.trainer.constants import constants as trainer_constants
+from pydantic import StrictInt
 
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.failures import extract_failure_hint
@@ -607,8 +608,8 @@ def wait_for_training(
     name: str,
     target_statuses: list[str] | str = "Complete",
     namespace: str | None = None,
-    timeout_seconds: int = 600,
-    polling_interval: int = 2,
+    timeout_seconds: StrictInt = 600,
+    polling_interval: StrictInt = 2,
 ) -> dict[str, Any]:
     """Wait for a job to reach one or more target statuses.
 

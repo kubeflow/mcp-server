@@ -29,6 +29,8 @@ import logging
 import time
 from typing import Any
 
+from pydantic import StrictInt
+
 from kubeflow_mcp.common.constants import ErrorCode
 from kubeflow_mcp.common.failures import extract_failure_hint
 from kubeflow_mcp.common.types import ToolError, ToolResponse
@@ -237,8 +239,8 @@ def get_suggestion(
 def wait_for_hpo_experiment(
     name: str,
     namespace: str | None = None,
-    timeout_seconds: int = 600,
-    polling_interval: int = 15,
+    timeout_seconds: StrictInt = 600,
+    polling_interval: StrictInt = 15,
 ) -> dict[str, Any]:
     """Block until experiment reaches terminal status (Complete/Failed).
 

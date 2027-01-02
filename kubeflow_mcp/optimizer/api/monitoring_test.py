@@ -15,6 +15,7 @@
 """Unit tests for optimizer monitoring tools, against a fake Katib cluster."""
 
 import itertools
+from typing import Any
 
 import pytest
 
@@ -539,3 +540,52 @@ def test_wait_checks_once_more_at_the_deadline(katib, clock, monkeypatch):
     ]
     assert data["reached"] is True
     assert clock == [15, 5]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"timeout_seconds": True},
+        {"timeout_seconds": False},
+        {"timeout_seconds": "600"},
+        {"polling_interval": True},
+        {"polling_interval": False},
+        {"polling_interval": "15"},
+    ],
+)
+def test_wait_for_hpo_experiment_mcp_path_rejects_bool_and_str(
+    katib: Any, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
+) -> None:
+    """FastMCP and dynamic execute_tool must reject bool/str before coercion or namespace checks."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ValidationError as FastMCPValidationError
+
+    from kubeflow_mcp.core import dynamic_tools
+
+    mcp = FastMCP("test-wait-hpo")
+    mcp.tool()(monitoring.wait_for_hpo_experiment)
+
+    mock_ns = MagicMock(return_value=None)
+    monkeypatch.setattr(monitoring, "check_optimizer_namespace", mock_ns)
+    args: dict[str, Any] = {"name": "exp-1", **kwargs}
+
+    prev_registry = dynamic_tools.TOOL_REGISTRY.copy()
+    prev_hierarchy = {k: list(v) for k, v in dynamic_tools.TOOL_HIERARCHY.items()}
+    try:
+        with pytest.raises(FastMCPValidationError):
+            asyncio.run(mcp.call_tool("wait_for_hpo_experiment", args))
+        mock_ns.assert_not_called()
+
+        dynamic_tools.init_dynamic_tools([monitoring.wait_for_hpo_experiment], {})
+        result = dynamic_tools.execute_tool("wait_for_hpo_experiment", args)
+        assert result["error_code"] == "VALIDATION_ERROR"
+        assert "Invalid arguments for 'wait_for_hpo_experiment'" in result["error"]
+        mock_ns.assert_not_called()
+    finally:
+        dynamic_tools.TOOL_REGISTRY.clear()
+        dynamic_tools.TOOL_REGISTRY.update(prev_registry)
+        dynamic_tools.TOOL_HIERARCHY.clear()
+        dynamic_tools.TOOL_HIERARCHY.update(prev_hierarchy)
